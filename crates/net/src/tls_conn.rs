@@ -1,0 +1,2574 @@
+use uws_content_format::Content;
+use uws_http::{
+    CachedResponse, PARSE_INCOMPLETE, authenticate_and_redact_origin_verify_ct,
+    parse_request_ranges, plan_cached_response_from_ranges_preauth_into,
+};
+use uws_tls::aead::{
+    ct_barrier_u8, ct_release_bool, ct_release_slice, ct_release_usize, zeroize_32, zeroize_64,
+    zeroize_slice,
+};
+use uws_tls::p384::build_self_signed_p384_cert_der;
+use uws_tls::{
+    TLS_CERT_KEY_P384, TLS_CONTENT_ALERT, TLS_CONTENT_APPLICATION_DATA,
+    TLS_CONTENT_CHANGE_CIPHER_SPEC, Tls13ResumableSessionKeys, check_record_complete,
+    parse_client_hello_record_into,
+};
+use vstd::prelude::*;
+
+#[cfg(verus_only)]
+use crate::MIN_TX_BUF_LEN;
+use crate::tcp::*;
+use crate::wire::*;
+
+verus! {
+
+pub const TLS_STAGE_WAIT_CLIENT_HELLO: u8 = 0;
+pub const TLS_STAGE_WAIT_CLIENT_FINISHED: u8 = 1;
+pub const TLS_STAGE_APP_DATA: u8 = 2;
+pub const TLS_STAGE_FATAL_ALERT: u8 = 3;
+
+pub const TLS_CH_MAX_RECORD: usize = 4096;
+pub const TLS_RX_CAP: usize = 16648;
+pub const TLS_HS_CAP: usize = 7680;
+pub const TLS_APP_RECORD_MAX_PT: usize = 1198;
+pub const TLS_APP_RECORD_MAX_ENC: usize = 1220;
+pub const MAX_CYCLE_AGE_TICKS: u16 = 60;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TlsServerConfig {
+    pub cert_der: [u8; 6144],
+    pub cert_len: usize,
+    pub server_random: [u8; 32],
+    pub vault: uws_tls::LongTermKeyVault,
+    pub cert_key_alg: u8,
+}
+
+impl TlsServerConfig {
+    pub open spec fn wf(&self) -> bool {
+        1 <= self.cert_len <= 6144 && self.cert_key_alg == TLS_CERT_KEY_P384
+    }
+
+    /// Configure an optional 64-byte `X-Origin-Verify` shared-secret token required
+    /// on all inbound HTTPS requests (`403 Forbidden` when missing or mismatched).
+    #[allow(clippy::manual_map)]
+    pub fn with_origin_verify_token(mut self, token: Option<[u8; 64]>) -> (out: TlsServerConfig)
+        ensures
+            out.wf() == self.wf(),
+    {
+        let secret_tok = match token {
+            Some(t) => Some(uws_tls::Secret::new(t)),
+            None => None,
+        };
+        self.vault.set_origin_verify_token(secret_tok);
+        self
+    }
+
+    /// Configure an optional 32-byte ChaCha20-Poly1305 STEK (`ticket_key`) enabling
+    /// stateless RFC 8446 `psk_dhe_ke` session resumption (`NewSessionTicket` + PSK binder).
+    #[allow(clippy::manual_map)]
+    #[inline(always)]
+    pub fn with_mlkem_encaps_m(mut self, m: [u8; 32]) -> (out: TlsServerConfig)
+        ensures
+            out.wf() == self.wf(),
+    {
+        self.vault.set_mlkem_encaps_m(uws_tls::Secret::new(m));
+        self
+    }
+
+    #[inline(always)]
+    pub fn set_mlkem_encaps_m(&mut self, m: [u8; 32]) {
+        self.vault.set_mlkem_encaps_m(uws_tls::Secret::new(m));
+    }
+
+    pub fn with_ticket_key(mut self, key: Option<[u8; 32]>) -> (out: TlsServerConfig)
+        ensures
+            out.wf() == self.wf(),
+    {
+        let secret_key = key.map(uws_tls::Secret::new);
+        self.vault.set_ticket_key(secret_key);
+        self
+    }
+
+    /// Rotate the stateless TLS 1.3 session-ticket encryption key (`STEK`), moving the
+    /// current `ticket_key` into `prev_ticket_key` so recently issued tickets continue to
+    /// resume across rotation while scrubbing any evicted `prev_ticket_key` in place.
+    pub fn rotate_ticket_key(&mut self, new_key: [u8; 32])
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        self.vault.rotate_ticket_key(uws_tls::Secret::new(new_key));
+    }
+
+    /// Scrub private keys, stateless ticket keys, and origin secret inside this `TlsServerConfig`.
+    pub fn zeroize_secrets(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        zeroize_32(&mut self.server_random);
+        self.vault.zeroize();
+    }
+
+    /// Construct a `TlsServerConfig` with a deterministic self-signed P-384 X.509v3
+    /// certificate for `CN=uws.test` (used when no external ACME cert is loaded yet).
+    pub fn new_self_signed_p384(
+        cert_p384_priv: [u8; 48],
+        x25519_priv: [u8; 32],
+        server_random: [u8; 32],
+    ) -> (cfg: TlsServerConfig)
+        ensures
+            cfg.wf(),
+    {
+        let mut cert_512 = [0u8; 512];
+        let raw_len = build_self_signed_p384_cert_der(&cert_p384_priv, &mut cert_512);
+        let clen = if raw_len == 0 {
+            1
+        } else if raw_len > 512 {
+            512
+        } else {
+            raw_len
+        };
+        let mut cert_der = [0u8; 6144];
+        let mut i: usize = 0;
+        while i < clen
+            invariant
+                0 <= i <= clen,
+                1 <= clen <= 512,
+            decreases clen - i,
+        {
+            cert_der[i] = cert_512[i];
+            i += 1;
+        }
+        TlsServerConfig {
+            cert_der,
+            cert_len: clen,
+            server_random,
+            vault: uws_tls::LongTermKeyVault::new(
+                uws_tls::Secret::new(cert_p384_priv),
+                uws_tls::Secret::new(x25519_priv),
+            ),
+            cert_key_alg: TLS_CERT_KEY_P384,
+        }
+    }
+
+    /// Construct a `TlsServerConfig` from an existing P-384 DER certificate or multi-cert
+    /// TLS 1.3 `CertificateEntry` list (`1 <= chain_entries.len() <= 6144`).
+    pub fn from_cert_chain_p384(
+        chain_entries: &[u8],
+        cert_p384_priv: [u8; 48],
+        x25519_priv: [u8; 32],
+        server_random: [u8; 32],
+    ) -> (res: Option<TlsServerConfig>)
+        ensures
+            res matches Some(cfg) ==> cfg.wf(),
+    {
+        let clen = chain_entries.len();
+        if clen == 0 || clen > 6144 {
+            return None;
+        }
+        let mut cert_der = [0u8; 6144];
+        let mut i: usize = 0;
+        while i < clen
+            invariant
+                0 <= i <= clen,
+                clen == chain_entries@.len(),
+                1 <= clen <= 6144,
+            decreases clen - i,
+        {
+            cert_der[i] = chain_entries[i];
+            i += 1;
+        }
+        Some(TlsServerConfig {
+            cert_der,
+            cert_len: clen,
+            server_random,
+            vault: uws_tls::LongTermKeyVault::new(
+                uws_tls::Secret::new(cert_p384_priv),
+                uws_tls::Secret::new(x25519_priv),
+            ),
+            cert_key_alg: TLS_CERT_KEY_P384,
+        })
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TlsTcpConn {
+    // Public packet & handshake staging prefix (`[0x0000..0x5f08)`): placed before all
+    // `M3_SECRET_FIELDS` ranges so `(off % stride) < 0x5f08` is immediately public in M3.
+    pub rx_buf: [u8; 16648],
+    pub hs_buf: [u8; 7680],
+    // Secret fields (`[0x5f08..0xa088)`): pinned by `crates/kernel/src/main.rs` layout asserts.
+    pub http_req_buf: [u8; 16384],
+    pub origin_verify_token_buf: [u8; 64],
+    pub keys: uws_tls::SessionKeyVault,
+    // Public connection metadata (`[0xa088..0xa2b0)`), ordered by alignment (`8 -> 4 -> 2 -> 1`).
+    pub rx_len: usize,
+    pub http_req_consumed: usize,
+    pub http_req_len: usize,
+    pub hs_len: usize,
+    pub http_enc_len: usize,
+    pub num_http_recs: usize,
+    pub tx_len: usize,
+    pub tx_sent: usize,
+    pub tx_acked: usize,
+    pub c_ap_seq: u64,
+    pub s_ap_seq_base: u64,
+    pub s_ap_seq: u64,
+    /// Packed into the 8-byte slot at `0xa0e8..0xa0f0` so `size_of::<TlsTcpConn>() == 0xa2b0`
+    /// and every other field offset remains unchanged.
+    pub idle_ticks: u16,
+    pub cycle_age_ticks: u16,
+    /// Highest relative TX byte offset ever transmitted (`SND.MAX`, preserved across Go-Back-N rewind).
+    pub tx_max_sent: u32,
+    pub cached_resp: CachedResponse,
+    pub iss: u32,
+    pub tx_base_seq: u32,
+    pub rcv_nxt: u32,
+    pub peer_port: u16,
+    pub local_port: u16,
+    pub resp_status: u16,
+    pub peer_wnd: u16,
+    pub state: u8,
+    pub tls_stage: u8,
+    pub peer_mac: [u8; 6],
+    pub peer_ip: [u8; 4],
+    pub has_origin_verify_token: bool,
+    pub resp_ready: bool,
+    pub resp_keep_alive: bool,
+    pub fin_sent: bool,
+    pub fin_acked: bool,
+    pub last_seg_flags: u8,
+    pub peer_fin_rcvd: bool,
+    /// Low nibble (`& 0x0f`): received ChangeCipherSpec count (`<= 2`);
+    /// High nibble (`>> 4`): ignored `user_canceled` alert count (`<= 2`).
+    pub ccs_rcvd: u8,
+}
+
+#[repr(C)]
+pub struct TcpSegHdr {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub window: u16,
+    pub flags: u8,
+    pub _pad: u8,
+}
+
+impl TlsTcpConn {
+    pub open spec fn wf(&self) -> bool {
+        &&& self.rx_len <= TLS_RX_CAP
+        &&& self.http_req_consumed <= self.http_req_len
+        &&& self.http_req_len <= 16384
+        &&& self.hs_len <= TLS_HS_CAP
+        &&& self.http_enc_len <= 0x0b00_0000
+        &&& self.num_http_recs <= 0x0010_0000
+        &&& self.s_ap_seq_base <= 0x1000_0000_0000_0000u64
+        &&& self.tx_acked <= self.tx_sent
+        &&& self.tx_sent <= (self.tx_max_sent as usize)
+        &&& (self.tx_max_sent as usize) <= self.tx_len
+        &&& self.tx_len <= 0x0b00_1000
+        &&& self.keys.wf()
+        &&& self.cached_resp.wf()
+        &&& (!self.resp_ready ==> !self.resp_keep_alive && self.tx_len == self.hs_len)
+        &&& (self.resp_ready && self.resp_keep_alive ==> self.tx_len == self.hs_len + self.http_enc_len)
+        &&& (self.resp_ready && !self.resp_keep_alive ==> self.tx_len == self.hs_len + self.http_enc_len + 24)
+    }
+
+    /// All-zero compile-time initializer suitable for static `.bss` placement.
+    pub const fn zeroed() -> (c: TlsTcpConn)
+        ensures
+            c.wf(),
+            c.state == TCP_CLOSED,
+    {
+        TlsTcpConn {
+            state: TCP_CLOSED,
+            tls_stage: TLS_STAGE_WAIT_CLIENT_HELLO,
+            peer_mac: [0, 0, 0, 0, 0, 0],
+            peer_ip: [0, 0, 0, 0],
+            peer_port: 0,
+            local_port: 0,
+            peer_wnd: 0,
+            iss: 0,
+            tx_base_seq: 0,
+            rcv_nxt: 0,
+            rx_buf: [0u8; 16648],
+            rx_len: 0,
+            http_req_buf: [0u8; 16384],
+            http_req_consumed: 0,
+            http_req_len: 0,
+            hs_buf: [0u8; 7680],
+            hs_len: 0,
+            http_enc_len: 0,
+            num_http_recs: 0,
+            tx_len: 0,
+            tx_sent: 0,
+            tx_acked: 0,
+            tx_max_sent: 0,
+            keys: uws_tls::SessionKeyVault::zeroed(),
+            has_origin_verify_token: false,
+            origin_verify_token_buf: [0u8; 64],
+            c_ap_seq: 0,
+            s_ap_seq_base: 0,
+            s_ap_seq: 0,
+            cached_resp: CachedResponse::zeroed(),
+            resp_ready: false,
+            resp_keep_alive: false,
+            resp_status: 0,
+            fin_sent: false,
+            fin_acked: false,
+            idle_ticks: 0,
+            cycle_age_ticks: 0,
+            last_seg_flags: 0,
+            peer_fin_rcvd: false,
+            ccs_rcvd: 0,
+        }
+    }
+
+    pub const fn new() -> (c: TlsTcpConn)
+        ensures
+            c.wf(),
+            c.state == TCP_CLOSED,
+    {
+        TlsTcpConn {
+            state: TCP_CLOSED,
+            tls_stage: TLS_STAGE_WAIT_CLIENT_HELLO,
+            peer_mac: [0, 0, 0, 0, 0, 0],
+            peer_ip: [0, 0, 0, 0],
+            peer_port: 0,
+            local_port: HTTPS_PORT,
+            peer_wnd: TCP_ADV_WND,
+            iss: 0,
+            tx_base_seq: 1,
+            rcv_nxt: 0,
+            rx_buf: [0u8; 16648],
+            rx_len: 0,
+            http_req_buf: [0u8; 16384],
+            http_req_consumed: 0,
+            http_req_len: 0,
+            hs_buf: [0u8; 7680],
+            hs_len: 0,
+            http_enc_len: 0,
+            num_http_recs: 0,
+            tx_len: 0,
+            tx_sent: 0,
+            tx_acked: 0,
+            tx_max_sent: 0,
+            keys: uws_tls::SessionKeyVault::zeroed(),
+            has_origin_verify_token: false,
+            origin_verify_token_buf: [0u8; 64],
+            c_ap_seq: 0,
+            s_ap_seq_base: 0,
+            s_ap_seq: 0,
+            cached_resp: CachedResponse::zeroed(),
+            resp_ready: false,
+            resp_keep_alive: false,
+            resp_status: 0,
+            fin_sent: false,
+            fin_acked: false,
+            idle_ticks: 0,
+            cycle_age_ticks: 0,
+            last_seg_flags: 0,
+            peer_fin_rcvd: false,
+            ccs_rcvd: 0,
+        }
+    }
+
+    /// Close this TLS connection and scrub all session traffic keys, plaintext HTTP
+    /// request buffers, RX buffers, cached HTTP plan, and cached origin-verify secret bytes.
+    #[inline(never)]
+    /// @ct_contract(id = ServerTlsCloseAndZeroize)
+    pub fn close_and_zeroize(&mut self)
+        ensures
+            final(self).wf(),
+            final(self).state == TCP_CLOSED,
+    {
+        self.state = TCP_CLOSED;
+        self.tls_stage = TLS_STAGE_WAIT_CLIENT_HELLO;
+        self.tx_base_seq = 1;
+        self.rx_len = 0;
+        self.http_req_consumed = 0;
+        self.http_req_len = 0;
+        self.hs_len = 0;
+        self.http_enc_len = 0;
+        self.num_http_recs = 0;
+        self.tx_len = 0;
+        self.tx_sent = 0;
+        self.tx_acked = 0;
+        self.tx_max_sent = 0;
+        self.c_ap_seq = 0;
+        self.s_ap_seq_base = 0;
+        self.s_ap_seq = 0;
+        self.cached_resp = CachedResponse::zeroed();
+        self.resp_ready = false;
+        self.resp_keep_alive = false;
+        self.resp_status = 0;
+        self.peer_wnd = 0;
+        self.fin_sent = false;
+        self.fin_acked = false;
+        self.idle_ticks = 0;
+        self.cycle_age_ticks = 0;
+        self.has_origin_verify_token = false;
+        self.peer_fin_rcvd = false;
+        self.ccs_rcvd = 0;
+        self.keys.zeroize_all();
+        zeroize_64(&mut self.origin_verify_token_buf);
+        zeroize_slice(&mut self.rx_buf);
+        zeroize_slice(&mut self.http_req_buf);
+    }
+
+    #[inline]
+    pub fn matches_peer(&self, peer_ip: &[u8; 4], peer_port: u16, local_port: u16) -> bool {
+        self.state != TCP_CLOSED
+            && ipv4_eq(&self.peer_ip, peer_ip)
+            && self.peer_port == peer_port
+            && self.local_port == local_port
+    }
+
+    #[inline]
+    pub fn is_reclaimable(&self) -> bool {
+        self.state == TCP_CLOSED || self.state == TCP_FIN_WAIT_2 || self.fin_acked
+    }
+
+    #[inline]
+    fn effective_send_wnd(&self) -> usize {
+        let pw = self.peer_wnd as usize;
+        if pw < TCP_SEND_WND {
+            pw
+        } else {
+            TCP_SEND_WND
+        }
+    }
+
+    /// Returns `true` when an established HTTP/1.1 keep-alive session is cleanly idle
+    /// between requests (`idle_ticks >= 1`), allowing new 3WHS-verified clients to
+    /// reclaim a slot when all 128 slots are occupied.
+    #[inline]
+    pub fn is_idle_keepalive(&self) -> bool {
+        self.state == TCP_ESTABLISHED
+            && self.tls_stage == TLS_STAGE_APP_DATA
+            && !self.resp_ready
+            && self.tx_len == 0
+            && self.rx_len == 0
+            && self.http_req_len == 0
+            && self.idle_ticks >= 1
+    }
+
+    /// Returns `true` when an uncompleted handshake has stalled for >= 3 ticks (~1.5s),
+    /// allowing a new 3WHS-verified client to evict slowloris / stalled handshakes
+    /// without disturbing active handshakes or streaming responses.
+    #[inline]
+    pub fn is_stale_handshake(&self) -> bool {
+        !self.resp_ready && self.idle_ticks >= 3
+    }
+
+    /// Returns `true` when a connection has made no forward progress for >= 6 ticks (~3s),
+    /// or has exceeded `MAX_CYCLE_AGE_TICKS` (~30s) in a single non-idle phase (Slowloris /
+    /// zero-window probe defense).
+    #[inline]
+    pub fn is_stalled_conn(&self) -> bool {
+        self.idle_ticks >= 6 || self.cycle_age_ticks >= MAX_CYCLE_AGE_TICKS
+    }
+
+    #[inline(never)]
+    pub fn consume_rx(&mut self, count: usize)
+        requires
+            old(self).wf(),
+            count <= old(self).rx_len,
+        ensures
+            final(self).wf(),
+            final(self).rx_len == old(self).rx_len - count,
+            final(self).hs_len == old(self).hs_len,
+            final(self).http_enc_len == old(self).http_enc_len,
+            final(self).num_http_recs == old(self).num_http_recs,
+            final(self).s_ap_seq_base == old(self).s_ap_seq_base,
+            final(self).tx_len == old(self).tx_len,
+            final(self).tx_sent == old(self).tx_sent,
+            final(self).tx_acked == old(self).tx_acked,
+            final(self).http_req_consumed == old(self).http_req_consumed,
+            final(self).http_req_len == old(self).http_req_len,
+            final(self).resp_ready == old(self).resp_ready,
+            final(self).resp_keep_alive == old(self).resp_keep_alive,
+    {
+        let rx_len = if self.rx_len <= TLS_RX_CAP {
+            self.rx_len
+        } else {
+            TLS_RX_CAP
+        };
+        let c = if count <= rx_len { count } else { rx_len };
+        let mut src: usize = c;
+        while src < rx_len
+            invariant
+                c <= src <= rx_len,
+                c == count,
+                rx_len == self.rx_len,
+                self.rx_len <= TLS_RX_CAP,
+                self.http_req_consumed == old(self).http_req_consumed,
+                self.http_req_len == old(self).http_req_len,
+                self.hs_len == old(self).hs_len,
+                self.http_enc_len == old(self).http_enc_len,
+                self.num_http_recs == old(self).num_http_recs,
+                self.s_ap_seq_base == old(self).s_ap_seq_base,
+                self.tx_acked == old(self).tx_acked,
+                self.tx_sent == old(self).tx_sent,
+                self.tx_max_sent == old(self).tx_max_sent,
+                self.tx_len == old(self).tx_len,
+                self.keys.wf(),
+                self.cached_resp.wf(),
+                self.resp_ready == old(self).resp_ready,
+                self.resp_keep_alive == old(self).resp_keep_alive,
+            decreases rx_len - src,
+        {
+            self.rx_buf[src - c] = ct_barrier_u8(self.rx_buf[src]);
+            src += 1;
+        }
+        self.rx_len = rx_len - c;
+    }
+
+    #[inline(never)]
+    pub fn consume_http_req(&mut self, count: usize)
+        requires
+            old(self).wf(),
+            count <= old(self).http_req_len,
+        ensures
+            final(self).wf(),
+            final(self).http_req_len == old(self).http_req_len - count,
+            final(self).http_req_consumed == 0,
+            final(self).rx_len == old(self).rx_len,
+            final(self).resp_ready == old(self).resp_ready,
+            final(self).resp_keep_alive == old(self).resp_keep_alive,
+    {
+        let req_len = if self.http_req_len <= 16384 {
+            self.http_req_len
+        } else {
+            16384
+        };
+        let c = if count <= req_len { count } else { req_len };
+        let mut src: usize = c;
+        while src < req_len
+            invariant
+                c <= src <= req_len,
+                c == count,
+                req_len == self.http_req_len,
+                self.http_req_len <= 16384,
+                self.rx_len == old(self).rx_len,
+                self.hs_len == old(self).hs_len,
+                self.http_enc_len == old(self).http_enc_len,
+                self.num_http_recs == old(self).num_http_recs,
+                self.s_ap_seq_base == old(self).s_ap_seq_base,
+                self.tx_acked == old(self).tx_acked,
+                self.tx_sent == old(self).tx_sent,
+                self.tx_max_sent == old(self).tx_max_sent,
+                self.tx_len == old(self).tx_len,
+                self.keys.wf(),
+                self.cached_resp.wf(),
+                self.resp_ready == old(self).resp_ready,
+                self.resp_keep_alive == old(self).resp_keep_alive,
+            decreases req_len - src,
+        {
+            self.http_req_buf[src - c] = ct_barrier_u8(self.http_req_buf[src]);
+            src += 1;
+        }
+        let rem = req_len - c;
+        let mut z = rem;
+        while z < 16384
+            invariant
+                rem <= z <= 16384,
+                rem <= 16384,
+                self.rx_len == old(self).rx_len,
+                self.hs_len == old(self).hs_len,
+                self.http_enc_len == old(self).http_enc_len,
+                self.num_http_recs == old(self).num_http_recs,
+                self.s_ap_seq_base == old(self).s_ap_seq_base,
+                self.tx_acked == old(self).tx_acked,
+                self.tx_sent == old(self).tx_sent,
+                self.tx_max_sent == old(self).tx_max_sent,
+                self.tx_len == old(self).tx_len,
+                self.keys.wf(),
+                self.cached_resp.wf(),
+                self.resp_ready == old(self).resp_ready,
+                self.resp_keep_alive == old(self).resp_keep_alive,
+            decreases 16384 - z,
+        {
+            // CT: prevent compiler eliding or vectorizing secret HTTP request buffer zeroization.
+            self.http_req_buf[z] = ct_barrier_u8(0u8);
+            z += 1;
+        }
+        self.http_req_len = rem;
+        self.http_req_consumed = 0;
+    }
+
+    /// Initialize this slot in `TCP_ESTABLISHED` upon receiving a valid completing `ACK`
+    /// for a stateless SHA-256 SYN cookie.
+    pub fn accept_syn_cookie(
+        &mut self,
+        peer_mac: &[u8; 6],
+        peer_ip: &[u8; 4],
+        peer_port: u16,
+        local_port: u16,
+        cookie_iss: u32,
+        client_next_seq: u32,
+    )
+        ensures
+            final(self).wf(),
+            final(self).state == TCP_ESTABLISHED,
+    {
+        self.close_and_zeroize();
+        self.state = TCP_ESTABLISHED;
+        self.tls_stage = TLS_STAGE_WAIT_CLIENT_HELLO;
+        self.peer_mac = *peer_mac;
+        self.peer_ip = *peer_ip;
+        self.peer_port = peer_port;
+        self.local_port = local_port;
+        self.peer_wnd = TCP_ADV_WND;
+        self.iss = cookie_iss;
+        self.tx_base_seq = seq_add(cookie_iss, 1);
+        self.rcv_nxt = client_next_seq;
+    }
+
+    pub fn accept_syn(
+        &mut self,
+        peer_mac: &[u8; 6],
+        peer_ip: &[u8; 4],
+        peer_port: u16,
+        local_port: u16,
+        peer_isn: u32,
+        iss: u32,
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        tx: &mut [u8],
+    ) -> (n: usize)
+        requires
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            n <= final(tx)@.len(),
+    {
+        self.close_and_zeroize();
+        self.state = TCP_SYN_RCVD;
+        self.tls_stage = TLS_STAGE_WAIT_CLIENT_HELLO;
+        self.peer_mac = *peer_mac;
+        self.peer_ip = *peer_ip;
+        self.peer_port = peer_port;
+        self.local_port = local_port;
+        self.peer_wnd = TCP_ADV_WND;
+        self.iss = iss;
+        self.tx_base_seq = seq_add(iss, 1);
+        self.rcv_nxt = seq_add(peer_isn, 1);
+
+        let empty: [u8; 0] = [];
+        write_tcp_ipv4_frame(
+            tx,
+            &self.peer_mac,
+            my_mac,
+            my_ip,
+            &self.peer_ip,
+            ip_id,
+            self.local_port,
+            self.peer_port,
+            self.iss,
+            self.rcv_nxt,
+            TCP_SYN | TCP_ACK,
+            TCP_ADV_WND,
+            true,
+            &empty,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::implicit_saturating_sub)]
+    fn compute_wnd_cap(&self, allow_zwp: bool) -> (cap: usize)
+        requires
+            self.wf(),
+        ensures
+            cap <= TCP_MSS,
+    {
+        let eff_wnd = self.effective_send_wnd();
+        let in_flight = self.tx_sent - self.tx_acked;
+        let avail_wnd = if eff_wnd > in_flight {
+            eff_wnd - in_flight
+        } else {
+            0
+        };
+        let eff_avail = if avail_wnd == 0 && allow_zwp && in_flight == 0 {
+            1
+        } else {
+            avail_wnd
+        };
+        if eff_avail < TCP_MSS {
+            eff_avail
+        } else {
+            TCP_MSS
+        }
+    }
+
+    fn send_next_hs_chunk(
+        &mut self,
+        max_send: usize,
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        tx: &mut [u8],
+    ) -> (n: usize)
+        requires
+            old(self).wf(),
+            !old(self).fin_sent,
+            old(self).tx_sent < old(self).hs_len,
+            old(self).tx_sent < old(self).tx_len,
+            1 <= max_send <= TCP_MSS,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            n <= final(tx)@.len(),
+    {
+        let hs_len = if self.hs_len <= TLS_HS_CAP {
+            self.hs_len
+        } else {
+            TLS_HS_CAP
+        };
+        let start = if self.tx_sent < hs_len {
+            self.tx_sent
+        } else {
+            0
+        };
+        let rem = hs_len - start;
+        let chunk = if rem < max_send { rem } else { max_send };
+        let seq = seq_add(self.tx_base_seq, start as u32);
+        self.tx_sent = start + chunk;
+        if self.tx_sent > self.tx_max_sent as usize {
+            self.tx_max_sent = self.tx_sent as u32;
+        }
+        let is_last_close = ((self.resp_ready && !self.resp_keep_alive)
+            || self.tls_stage == TLS_STAGE_FATAL_ALERT
+            || self.peer_fin_rcvd)
+            && self.tx_sent >= self.tx_len;
+        let flags = if is_last_close {
+            self.fin_sent = true;
+            self.state = if self.peer_fin_rcvd {
+                TCP_LAST_ACK
+            } else {
+                TCP_FIN_WAIT_1
+            };
+            TCP_FIN | TCP_PSH | TCP_ACK
+        } else {
+            TCP_PSH | TCP_ACK
+        };
+        write_tcp_ipv4_frame(
+            tx,
+            &self.peer_mac,
+            my_mac,
+            my_ip,
+            &self.peer_ip,
+            ip_id,
+            self.local_port,
+            self.peer_port,
+            seq,
+            self.rcv_nxt,
+            flags,
+            TCP_ADV_WND,
+            false,
+            &self.hs_buf[start..start + chunk],
+        )
+    }
+
+    fn send_next_app_chunk<'a>(
+        &mut self,
+        content: &Content<'a>,
+        app_off: usize,
+        max_send: usize,
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            !old(self).fin_sent,
+            old(self).resp_ready,
+            old(self).tx_sent >= old(self).hs_len,
+            old(self).tx_sent < old(self).tx_len,
+            app_off == old(self).tx_sent - old(self).hs_len,
+            app_off < old(self).http_enc_len,
+            1 <= max_send <= TCP_MSS,
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        let rec_idx = app_off / TLS_APP_RECORD_MAX_ENC;
+        let in_rec = app_off % TLS_APP_RECORD_MAX_ENC;
+        if rec_idx > 0x0010_0000 {
+            self.fin_sent = true;
+            self.state = TCP_FIN_WAIT_1;
+            return None;
+        }
+        let pt_off = rec_idx * TLS_APP_RECORD_MAX_PT;
+        let total_http = self.cached_resp.len();
+        if pt_off >= total_http {
+            self.fin_sent = true;
+            self.state = TCP_FIN_WAIT_1;
+            return None;
+        }
+        let rem_http = total_http - pt_off;
+        let max_pt = if rem_http < TLS_APP_RECORD_MAX_PT {
+            rem_http
+        } else {
+            TLS_APP_RECORD_MAX_PT
+        };
+        let mut pt_chunk = [0u8; TLS_APP_RECORD_MAX_PT];
+        let written =
+            self.cached_resp
+                .copy_range(content, pt_off, &mut pt_chunk[..max_pt]);
+        if written == 0 || written > max_pt {
+            self.fin_sent = true;
+            self.state = TCP_FIN_WAIT_1;
+            return None;
+        }
+        let mut rec_out = [0u8; TLS_APP_RECORD_MAX_ENC];
+        let rec_n = self.keys.seal_app_record(
+            self.s_ap_seq_base + (rec_idx as u64),
+            TLS_CONTENT_APPLICATION_DATA,
+            &pt_chunk[..written],
+            &mut rec_out,
+        );
+        if rec_n > TLS_APP_RECORD_MAX_ENC || in_rec >= rec_n {
+            self.fin_sent = true;
+            self.state = TCP_FIN_WAIT_1;
+            return None;
+        }
+        let avail = rec_n - in_rec;
+        let rem_tx = self.tx_len - self.tx_sent;
+        let limit = if rem_tx < max_send { rem_tx } else { max_send };
+        let send_len = if avail < limit { avail } else { limit };
+        let seq = seq_add(self.tx_base_seq, self.tx_sent as u32);
+        self.tx_sent = self.tx_sent + send_len;
+        if self.tx_sent > self.tx_max_sent as usize {
+            self.tx_max_sent = self.tx_sent as u32;
+        }
+        let is_last_close = !self.resp_keep_alive && self.tx_sent >= self.tx_len;
+        let flags = if is_last_close {
+            self.fin_sent = true;
+            self.state = if self.peer_fin_rcvd {
+                TCP_LAST_ACK
+            } else {
+                TCP_FIN_WAIT_1
+            };
+            TCP_FIN | TCP_PSH | TCP_ACK
+        } else {
+            TCP_PSH | TCP_ACK
+        };
+        let n = write_tcp_ipv4_frame(
+            tx,
+            &self.peer_mac,
+            my_mac,
+            my_ip,
+            &self.peer_ip,
+            ip_id,
+            self.local_port,
+            self.peer_port,
+            seq,
+            self.rcv_nxt,
+            flags,
+            TCP_ADV_WND,
+            false,
+            &rec_out[in_rec..in_rec + send_len],
+        );
+        Some(n)
+    }
+
+    fn send_next_alert_chunk(
+        &mut self,
+        app_off: usize,
+        max_send: usize,
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            !old(self).fin_sent,
+            old(self).resp_ready,
+            old(self).tx_sent >= old(self).hs_len,
+            old(self).tx_sent < old(self).tx_len,
+            app_off == old(self).tx_sent - old(self).hs_len,
+            app_off >= old(self).http_enc_len,
+            1 <= max_send <= TCP_MSS,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        let in_alert = app_off - self.http_enc_len;
+        let close_notify: [u8; 2] = [0x01, 0x00];
+        let mut alert_rec = [0u8; 32];
+        let alert_n = self.keys.seal_app_record(
+            self.s_ap_seq_base + (self.num_http_recs as u64),
+            TLS_CONTENT_ALERT,
+            &close_notify,
+            &mut alert_rec,
+        );
+        if alert_n > 32 || in_alert >= alert_n {
+            self.fin_sent = true;
+            self.state = TCP_FIN_WAIT_1;
+            return None;
+        }
+        let avail = alert_n - in_alert;
+        let rem_tx = self.tx_len - self.tx_sent;
+        let limit = if rem_tx < max_send { rem_tx } else { max_send };
+        let send_len = if avail < limit { avail } else { limit };
+        let seq = seq_add(self.tx_base_seq, self.tx_sent as u32);
+        self.tx_sent = self.tx_sent + send_len;
+        if self.tx_sent > self.tx_max_sent as usize {
+            self.tx_max_sent = self.tx_sent as u32;
+        }
+        let is_last = self.tx_sent >= self.tx_len;
+        let flags = if is_last {
+            self.fin_sent = true;
+            self.state = if self.peer_fin_rcvd {
+                TCP_LAST_ACK
+            } else {
+                TCP_FIN_WAIT_1
+            };
+            TCP_FIN | TCP_PSH | TCP_ACK
+        } else {
+            TCP_PSH | TCP_ACK
+        };
+        let n = write_tcp_ipv4_frame(
+            tx,
+            &self.peer_mac,
+            my_mac,
+            my_ip,
+            &self.peer_ip,
+            ip_id,
+            self.local_port,
+            self.peer_port,
+            seq,
+            self.rcv_nxt,
+            flags,
+            TCP_ADV_WND,
+            false,
+            &alert_rec[in_alert..in_alert + send_len],
+        );
+        Some(n)
+    }
+
+    pub fn send_next_chunk<'a>(
+        &mut self,
+        content: &Content<'a>,
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        self.send_next_chunk_inner(content, my_mac, my_ip, ip_id, tx, false)
+    }
+
+    fn send_next_chunk_inner<'a>(
+        &mut self,
+        content: &Content<'a>,
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        tx: &mut [u8],
+        allow_zwp: bool,
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        if self.fin_sent || self.tx_sent >= self.tx_len {
+            return None;
+        }
+        let max_send = self.compute_wnd_cap(allow_zwp);
+        if max_send == 0 {
+            return None;
+        }
+
+        // 1. Handshake flight region: `0 .. self.hs_len`
+        let hs_len = if self.hs_len <= TLS_HS_CAP {
+            self.hs_len
+        } else {
+            TLS_HS_CAP
+        };
+        if self.tx_sent < hs_len {
+            let n = self.send_next_hs_chunk(max_send, my_mac, my_ip, ip_id, tx);
+            return Some(n);
+        }
+
+        if !self.resp_ready {
+            return None;
+        }
+
+        let app_off = self.tx_sent - hs_len;
+
+        // 2. Encrypted HTTP response region: `0 .. self.http_enc_len`
+        //    Each full TLS 1.3 record is `1198 + 22 == 1220 == TCP_MSS` bytes (1:1 segment framing),
+        //    and plaintext chunks stream directly from `self.cached_resp` in O(1).
+        if app_off < self.http_enc_len {
+            return self.send_next_app_chunk(content, app_off, max_send, my_mac, my_ip, ip_id, tx);
+        }
+
+        // 3. Final 24-byte encrypted `close_notify` alert record (`!self.resp_keep_alive`)
+        self.send_next_alert_chunk(app_off, max_send, my_mac, my_ip, ip_id, tx)
+    }
+
+    #[inline(never)]
+    /// @ct_contract(id = ServerPlanHttp, content, ret = u64)
+    fn try_plan_buffered_http<'a>(&mut self, content: &Content<'a>) -> (planned: usize)
+        requires
+            old(self).wf(),
+            !old(self).resp_ready,
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+        ensures
+            final(self).wf(),
+    {
+        if self.http_req_len == 0 || self.http_req_len > 16384 {
+            return 0;
+        }
+        let req_len = self.http_req_len;
+        let (raw_release_len, origin_ok) = authenticate_and_redact_origin_verify_ct(
+            &mut self.http_req_buf,
+            req_len,
+            &self.origin_verify_token_buf,
+        );
+        let release_len_raw = ct_release_usize(raw_release_len);
+        let release_len = if release_len_raw <= req_len {
+            release_len_raw
+        } else {
+            req_len
+        };
+        if release_len == 0 {
+            return 0;
+        }
+        ct_release_slice(&self.http_req_buf[..release_len]);
+        let parsed = parse_request_ranges(&self.http_req_buf[..release_len]);
+        if parsed.status == PARSE_INCOMPLETE {
+            return 0;
+        }
+        self.http_req_consumed = parsed.header_bytes;
+        plan_cached_response_from_ranges_preauth_into(
+            content,
+            &self.http_req_buf[..release_len],
+            &parsed,
+            self.has_origin_verify_token,
+            origin_ok,
+            &mut self.cached_resp,
+        );
+        let total_http = self.cached_resp.len();
+        self.resp_status = self.cached_resp.status_code;
+
+        let raw_full = total_http / TLS_APP_RECORD_MAX_PT;
+        let full_recs = if raw_full > 0x0002_0000 {
+            0x0002_0000
+        } else {
+            raw_full
+        };
+        let rem_pt = total_http % TLS_APP_RECORD_MAX_PT;
+        let clamped_rem = if rem_pt >= TLS_APP_RECORD_MAX_PT {
+            0
+        } else {
+            rem_pt
+        };
+        let last_enc = if clamped_rem > 0 { clamped_rem + 22 } else { 0 };
+        let http_enc = full_recs * TLS_APP_RECORD_MAX_ENC + last_enc;
+        let n_recs = if clamped_rem > 0 { full_recs + 1 } else { full_recs };
+        let can_keep_alive = !self.peer_fin_rcvd
+            && self.cached_resp.keep_alive
+            && self.s_ap_seq_base <= 0x0fff_fffe_0000_0000u64;
+
+        self.http_enc_len = http_enc;
+        self.num_http_recs = n_recs;
+        self.resp_keep_alive = can_keep_alive;
+        if can_keep_alive {
+            self.tx_len = self.hs_len + http_enc;
+            self.s_ap_seq = self.s_ap_seq_base + (n_recs as u64);
+        } else {
+            self.tx_len = self.hs_len + http_enc + 24;
+            self.s_ap_seq = self.s_ap_seq_base + ((n_recs + 1) as u64);
+            self.keys.zeroize_client_app_keys();
+        }
+        self.resp_ready = true;
+        self.cycle_age_ticks = 0;
+        1
+    }
+
+    #[inline(never)]
+    fn copy_server_keys_into(
+        &mut self,
+        keys: &Tls13ResumableSessionKeys,
+        cipher_suite: u16,
+        buf_len: usize,
+        total_bytes: u64,
+        resumed: bool,
+    )
+        requires
+            old(self).wf(),
+            buf_len < 64,
+        ensures
+            final(self).wf(),
+            final(self).rx_len == old(self).rx_len,
+            final(self).rx_buf@ == old(self).rx_buf@,
+            final(self).tls_stage == old(self).tls_stage,
+            final(self).tx_len == old(self).tx_len,
+    {
+        self.keys.install_handshake_keys(keys, cipher_suite, buf_len, total_bytes, resumed);
+    }
+
+    #[inline(never)]
+    /// @ct_contract(id = ServerParseChPadded, cap(buf = 4352), range(ch_rec_len = 0..=4096), entry_pub(buf), exit_pub(out), ret = bool_split)
+    fn parse_ch_from_padded_buf(
+        buf: &[u8; 4352],
+        ch_rec_len: usize,
+        out: &mut uws_tls::ClientHelloParsed,
+    ) -> (ok: bool)
+        requires
+            ch_rec_len <= 4096,
+        ensures
+            ok ==> final(out).session_id_len <= 32,
+    {
+        parse_client_hello_record_into(&buf[..ch_rec_len], out)
+    }
+
+    #[allow(clippy::match_as_ref)]
+    /// @ct_contract(id = ServerProcessRx, content, ret = u32)
+    pub fn process_rx_records<'a>(
+        &mut self,
+        content: &Content<'a>,
+        tls_cfg: &TlsServerConfig,
+        ticket_epoch_secs: u32,
+    ) -> (res: (bool, bool, bool, bool))
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            tls_cfg.wf(),
+        ensures
+            final(self).wf(),
+    {
+        let mut just_planned = false;
+        let mut hs_started = false;
+        let mut hs_resumed = false;
+
+        if self.tls_stage == TLS_STAGE_FATAL_ALERT {
+            return (true, false, false, false);
+        }
+
+        if self.tls_stage == TLS_STAGE_WAIT_CLIENT_HELLO {
+            let rx_len0 = if self.rx_len <= TLS_RX_CAP {
+                self.rx_len
+            } else {
+                TLS_RX_CAP
+            };
+            let Some(ch_rec_len) = check_record_complete(&self.rx_buf[..rx_len0]) else {
+                if rx_len0 >= 5 && (uws_tls::read_u16_be(&self.rx_buf, 3) as usize) > 4091 {
+                    return (false, false, false, false);
+                }
+                return (true, false, false, false);
+            };
+            if ch_rec_len < 5 || ch_rec_len > rx_len0 || ch_rec_len > TLS_CH_MAX_RECORD {
+                return (false, false, false, false);
+            }
+            let mut ch_rx = [0u8; 4352];
+            let mut ci: usize = 0;
+            while ci < 4096
+                invariant
+                    ci <= 4096,
+                    ch_rx@.len() == 4352,
+                    self.wf(),
+                decreases 4096 - ci,
+            {
+                ch_rx[ci] = self.rx_buf[ci];
+                ci = ci + 1;
+            }
+            let mut ti: usize = 0;
+            while ti < 256
+                invariant
+                    ti <= 256,
+                    ch_rx@.len() == 4352,
+                    self.wf(),
+                decreases 256 - ti,
+            {
+                ch_rx[4096 + ti] = 0;
+                ti = ti + 1;
+            }
+            let mut ch = uws_tls::ClientHelloParsed::empty();
+            if !Self::parse_ch_from_padded_buf(&ch_rx, ch_rec_len, &mut ch) {
+                return (false, false, false, false);
+            }
+            if tls_cfg.cert_len == 0 || tls_cfg.cert_len > 6144 {
+                return (false, false, false, false);
+            }
+            let cert_len = tls_cfg.cert_len;
+            let mut flight_keys = uws_tls::Tls13ResumableSessionKeys::zeroed();
+            let flight_res = tls_cfg.vault.build_server_handshake_flight(
+                &self.rx_buf[5..ch_rec_len],
+                &ch,
+                &tls_cfg.server_random,
+                &tls_cfg.cert_der[..cert_len],
+                tls_cfg.cert_key_alg,
+                ticket_epoch_secs,
+                &mut flight_keys,
+                &mut self.hs_buf,
+            );
+            let flight_len = flight_res.flight_len;
+            hs_started = true;
+            hs_resumed = flight_res.resumed;
+            if flight_len == 0 {
+                flight_keys.zeroize();
+                return (false, false, hs_started, false);
+            }
+            if flight_len == 7 && self.hs_buf[0] == TLS_CONTENT_ALERT {
+                flight_keys.zeroize();
+                self.hs_len = 7;
+                self.http_enc_len = 0;
+                self.num_http_recs = 0;
+                self.cached_resp = CachedResponse::zeroed();
+                self.resp_ready = false;
+                self.resp_keep_alive = false;
+                self.tx_len = 7;
+                self.tx_sent = 0;
+                self.tx_acked = 0;
+                self.tx_max_sent = 0;
+                self.keys = uws_tls::SessionKeyVault::zeroed();
+                self.tls_stage = TLS_STAGE_FATAL_ALERT;
+                self.consume_rx(ch_rec_len);
+                return (true, false, hs_started, false);
+            }
+            let flen = if flight_len <= TLS_HS_CAP {
+                flight_len
+            } else {
+                TLS_HS_CAP
+            };
+            self.hs_len = flen;
+            self.http_enc_len = 0;
+            self.num_http_recs = 0;
+            self.cached_resp = CachedResponse::zeroed();
+            self.resp_ready = false;
+            self.resp_keep_alive = false;
+            self.tx_len = flen;
+            self.tx_sent = 0;
+            self.tx_acked = 0;
+            self.tx_max_sent = 0;
+            self.copy_server_keys_into(
+                &flight_keys,
+                ch.cipher_suite,
+                flight_res.transcript_buf_len,
+                flight_res.transcript_total_bytes,
+                flight_res.resumed,
+            );
+            flight_keys.zeroize();
+            if tls_cfg.vault.copy_origin_verify_token_into(&mut self.origin_verify_token_buf) {
+                self.has_origin_verify_token = true;
+            } else {
+                zeroize_64(&mut self.origin_verify_token_buf);
+                self.has_origin_verify_token = false;
+            }
+            self.tls_stage = TLS_STAGE_WAIT_CLIENT_FINISHED;
+            self.consume_rx(ch_rec_len);
+        }
+
+        if self.tls_stage == TLS_STAGE_APP_DATA && !self.resp_ready && self.http_req_len > 0 {
+            if self.try_plan_buffered_http(content) != 0 {
+                just_planned = true;
+            }
+        }
+
+        let mut iter: usize = 0;
+        while iter < 33 && self.tls_stage != TLS_STAGE_WAIT_CLIENT_HELLO && !self.resp_ready
+            invariant
+                0 <= iter <= 33,
+                self.wf(),
+                content.wf(),
+                content.bytes().len() <= 0x0800_0000,
+            decreases 33 - iter,
+        {
+            iter += 1;
+            let cur_rx_len = if self.rx_len <= TLS_RX_CAP {
+                self.rx_len
+            } else {
+                TLS_RX_CAP
+            };
+            let Some(rec_len) = check_record_complete(&self.rx_buf[..cur_rx_len]) else {
+                if cur_rx_len >= 5 && (uws_tls::read_u16_be(&self.rx_buf, 3) as usize) > 16640 {
+                    return (false, false, hs_started, hs_resumed);
+                }
+                break;
+            };
+            if iter > 32 {
+                return (false, false, hs_started, hs_resumed);
+            }
+            if rec_len > cur_rx_len {
+                return (false, false, hs_started, hs_resumed);
+            }
+            let rtype = self.rx_buf[0];
+            if rtype == TLS_CONTENT_CHANGE_CIPHER_SPEC {
+                let ccs_cnt = self.ccs_rcvd & 0x0fu8;
+                if self.tls_stage == TLS_STAGE_WAIT_CLIENT_FINISHED
+                    && rec_len == 6
+                    && self.rx_buf[5] == 0x01
+                    && ccs_cnt < 2
+                {
+                    self.ccs_rcvd = (self.ccs_rcvd & 0xf0u8) | (ccs_cnt + 1);
+                    self.consume_rx(rec_len);
+                } else {
+                    return (false, false, hs_started, hs_resumed);
+                }
+            } else if rtype == TLS_CONTENT_APPLICATION_DATA {
+                if self.tls_stage == TLS_STAGE_WAIT_CLIENT_FINISHED {
+                    if rec_len > 2048
+                        || !Self::process_rx_wait_client_finished(
+                            rec_len,
+                            ticket_epoch_secs,
+                            self,
+                            tls_cfg,
+                        )
+                    {
+                        return (false, false, hs_started, hs_resumed);
+                    }
+                } else {
+                    if self.c_ap_seq == 0xffff_ffff_ffff_ffff {
+                        return (false, false, hs_started, hs_resumed);
+                    }
+                    let mut pt = [0u8; 16640];
+                    let Some((inner_type, pt_len)) = self.keys.open_app_record(
+                        self.c_ap_seq,
+                        &self.rx_buf[..rec_len],
+                        &mut pt,
+                    ) else {
+                        zeroize_slice(&mut pt);
+                        return (false, false, hs_started, hs_resumed);
+                    };
+                    self.c_ap_seq += 1;
+                    self.consume_rx(rec_len);
+
+                    if inner_type == TLS_CONTENT_APPLICATION_DATA {
+                        let req_len = if self.http_req_len <= 16384 {
+                            self.http_req_len
+                        } else {
+                            16384
+                        };
+                        let avail = 16384 - req_len;
+                        if pt_len > avail {
+                            zeroize_slice(&mut pt);
+                            return (false, false, hs_started, hs_resumed);
+                        }
+                        let copy_len = pt_len;
+                        let mut k: usize = 0;
+                        while k < copy_len
+                            invariant
+                                0 <= k <= copy_len,
+                                copy_len == pt_len,
+                                pt_len <= avail,
+                                pt_len <= 16640,
+                                pt.len() == 16640,
+                                req_len == self.http_req_len,
+                                self.http_req_consumed <= self.http_req_len,
+                                req_len + copy_len <= 16384,
+                                self.rx_len <= TLS_RX_CAP,
+                                self.hs_len <= TLS_HS_CAP,
+                                self.http_enc_len <= 0x0b00_0000,
+                                self.num_http_recs <= 0x0010_0000,
+                                self.s_ap_seq_base <= 0x1000_0000_0000_0000u64,
+                                self.tx_acked <= self.tx_sent,
+                                self.tx_sent <= (self.tx_max_sent as usize),
+                                (self.tx_max_sent as usize) <= self.tx_len,
+                                self.tx_len <= 0x0b00_1000,
+                                self.keys.wf(),
+                                self.cached_resp.wf(),
+                                !self.resp_ready,
+                                !self.resp_keep_alive,
+                                self.tx_len == self.hs_len,
+                            decreases copy_len - k,
+                        {
+                            let dst_idx = req_len + k;
+                            proof {
+                                assert((dst_idx & 0x3fffusize) == dst_idx) by (bit_vector)
+                                    requires
+                                        dst_idx < 16384;
+                            }
+                            // CT: prevent compiler unrolling/vectorizing secret HTTP request copy.
+                            self.http_req_buf[dst_idx & 0x3fffusize] = ct_barrier_u8(pt[k]);
+                            k += 1;
+                        }
+                        zeroize_slice(&mut pt);
+                        self.http_req_len = req_len + copy_len;
+
+                        if self.try_plan_buffered_http(content) != 0 {
+                            just_planned = true;
+                        }
+                    } else if inner_type == TLS_CONTENT_ALERT {
+                        let (is_close_notify, is_user_canceled) = if pt_len == 2 {
+                            // CT: prevent secret-dependent branch or compiler folding.
+                            let level = ct_barrier_u8(pt[0]);
+                            let desc = ct_barrier_u8(pt[1]);
+                            let is_l1 = (level == 1u8) as u8;
+                            let is_l2 = (level == 2u8) as u8;
+                            let is_d0 = (desc == 0x00u8) as u8;
+                            let is_d90 = (desc == 90u8) as u8;
+                            let cn = ct_release_bool(((is_l1 | is_l2) & is_d0) != 0);
+                            let uc = ct_release_bool((is_l1 & is_d90) != 0);
+                            (cn, uc)
+                        } else {
+                            (false, false)
+                        };
+                        zeroize_slice(&mut pt);
+                        if is_close_notify {
+                            self.http_enc_len = 0;
+                            self.num_http_recs = 0;
+                            self.cached_resp = CachedResponse::zeroed();
+                            self.resp_keep_alive = false;
+                            self.tx_len = self.hs_len + 24;
+                            self.s_ap_seq = self.s_ap_seq_base + 1;
+                            self.resp_ready = true;
+                            self.keys.zeroize_client_app_keys();
+                        } else if is_user_canceled {
+                            // RFC 8446 §6.1: ignore up to 2 warning `user_canceled` (`[1, 90]`) alerts per connection.
+                            let uc_cnt = self.ccs_rcvd >> 4;
+                            if uc_cnt < 2 {
+                                self.ccs_rcvd = ((uc_cnt + 1) << 4) | (self.ccs_rcvd & 0x0fu8);
+                            } else {
+                                return (false, false, hs_started, hs_resumed);
+                            }
+                        } else {
+                            return (false, false, hs_started, hs_resumed);
+                        }
+                    } else {
+                        zeroize_slice(&mut pt);
+                        return (false, false, hs_started, hs_resumed);
+                    }
+                }
+            } else {
+                return (false, false, hs_started, hs_resumed);
+            }
+        }
+
+        (true, just_planned, hs_started, hs_resumed)
+    }
+
+    fn append_rx_payload(&mut self, payload: &[u8]) -> (copied: usize)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            copied <= payload@.len(),
+            final(self).rx_len == old(self).rx_len + copied,
+            final(self).resp_ready == old(self).resp_ready,
+            final(self).resp_keep_alive == old(self).resp_keep_alive,
+    {
+        let rx_len = if self.rx_len <= TLS_RX_CAP {
+            self.rx_len
+        } else {
+            TLS_RX_CAP
+        };
+        let avail = TLS_RX_CAP - rx_len;
+        let copy_len = if payload.len() < avail {
+            payload.len()
+        } else {
+            avail
+        };
+        let mut i: usize = 0;
+        while i < copy_len
+            invariant
+                0 <= i <= copy_len,
+                rx_len == self.rx_len,
+                self.rx_len + copy_len <= TLS_RX_CAP,
+                copy_len <= payload@.len(),
+                self.http_req_consumed == old(self).http_req_consumed,
+                self.http_req_len == old(self).http_req_len,
+                self.hs_len == old(self).hs_len,
+                self.http_enc_len == old(self).http_enc_len,
+                self.num_http_recs == old(self).num_http_recs,
+                self.s_ap_seq_base == old(self).s_ap_seq_base,
+                self.tx_acked == old(self).tx_acked,
+                self.tx_sent == old(self).tx_sent,
+                self.tx_max_sent == old(self).tx_max_sent,
+                self.tx_len == old(self).tx_len,
+                self.keys.wf(),
+                self.cached_resp.wf(),
+                self.resp_ready == old(self).resp_ready,
+                self.resp_keep_alive == old(self).resp_keep_alive,
+            decreases copy_len - i,
+        {
+            self.rx_buf[rx_len + i] = payload[i];
+            i += 1;
+        }
+        self.rx_len = rx_len + copy_len;
+        copy_len
+    }
+
+    #[inline(never)]
+    fn write_syn_ack_retransmit(
+        &self,
+        src_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        tx: &mut [u8],
+    ) -> (n: usize)
+        requires
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(tx)@.len() == old(tx)@.len(),
+            n <= final(tx)@.len(),
+    {
+        let empty: [u8; 0] = [];
+        write_tcp_ipv4_frame(
+            tx,
+            src_mac,
+            my_mac,
+            my_ip,
+            &self.peer_ip,
+            ip_id,
+            self.local_port,
+            self.peer_port,
+            self.iss,
+            self.rcv_nxt,
+            TCP_SYN | TCP_ACK,
+            TCP_ADV_WND,
+            true,
+            &empty,
+        )
+    }
+
+    #[inline(never)]
+    fn write_challenge_ack(
+        &self,
+        src_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        my_seq: u32,
+        tx: &mut [u8],
+    ) -> (n: usize)
+        requires
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(tx)@.len() == old(tx)@.len(),
+            n <= final(tx)@.len(),
+    {
+        let empty: [u8; 0] = [];
+        write_tcp_ipv4_frame(
+            tx,
+            src_mac,
+            my_mac,
+            my_ip,
+            &self.peer_ip,
+            ip_id,
+            self.local_port,
+            self.peer_port,
+            my_seq,
+            self.rcv_nxt,
+            TCP_ACK,
+            TCP_ADV_WND,
+            false,
+            &empty,
+        )
+    }
+
+    fn handle_rst_or_syn(
+        &mut self,
+        src_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        seg: &TcpSegment<'_>,
+        tx: &mut [u8],
+    ) -> (r: Option<Option<usize>>)
+        requires
+            old(self).wf(),
+            old(self).state != TCP_CLOSED,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(Some(n)) ==> n <= final(tx)@.len(),
+            r is None ==> {
+                &&& final(self).state != TCP_CLOSED
+                &&& (seg.flags & TCP_RST) == 0
+                &&& (seg.flags & TCP_SYN) == 0
+            },
+    {
+        let fin_off_cur: u32 = if self.fin_sent { 1 } else { 0 };
+        let cur_my_seq = if self.state == TCP_SYN_RCVD {
+            seq_add(self.iss, 1)
+        } else {
+            seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, fin_off_cur))
+        };
+        if (seg.flags & TCP_RST) != 0 {
+            if seg.seq == self.rcv_nxt {
+                self.close_and_zeroize();
+                return Some(None);
+            }
+            if seq_in_rcv_window(seg.seq, self.rcv_nxt) {
+                let n = self.write_challenge_ack(src_mac, my_mac, my_ip, ip_id, cur_my_seq, tx);
+                return Some(Some(n));
+            }
+            return Some(None);
+        }
+        if (seg.flags & TCP_SYN) != 0 {
+            if self.state == TCP_SYN_RCVD
+                && (seg.flags & TCP_ACK) == 0
+                && seq_add(seg.seq, 1) == self.rcv_nxt
+            {
+                let n = self.write_syn_ack_retransmit(src_mac, my_mac, my_ip, ip_id, tx);
+                return Some(Some(n));
+            }
+            let n = self.write_challenge_ack(src_mac, my_mac, my_ip, ip_id, cur_my_seq, tx);
+            return Some(Some(n));
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn send_rst_and_close(
+        &mut self,
+        src_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        my_seq: u32,
+        tx: &mut [u8],
+    ) -> (n: usize)
+        requires
+            old(self).wf(),
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            n <= final(tx)@.len(),
+    {
+        let empty: [u8; 0] = [];
+        let peer_ip = self.peer_ip;
+        let local_port = self.local_port;
+        let peer_port = self.peer_port;
+        let rcv_nxt = self.rcv_nxt;
+        self.close_and_zeroize();
+        write_tcp_ipv4_frame(
+            tx,
+            src_mac,
+            my_mac,
+            my_ip,
+            &peer_ip,
+            ip_id,
+            local_port,
+            peer_port,
+            my_seq,
+            rcv_nxt,
+            TCP_RST | TCP_ACK,
+            0,
+            false,
+            &empty,
+        )
+    }
+
+    fn handle_ack_and_keepalive<'a>(
+        &mut self,
+        content: &Content<'a>,
+        tls_cfg: &TlsServerConfig,
+        ticket_epoch_secs: u32,
+        src_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        seg: &TcpSegment<'_>,
+        tx: &mut [u8],
+    ) -> (r: (bool, bool, bool, Option<usize>))
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            tls_cfg.wf(),
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r.3 matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        let mut planned_ka = false;
+        let mut hs_started = false;
+        let mut hs_resumed = false;
+        if (self.tx_len > 0 || self.fin_sent) && (seg.flags & TCP_ACK) != 0 {
+            let base = self.tx_base_seq;
+            let acked_rel = seq_sub(seg.ack, base) as usize;
+            let snd_max = self.tx_max_sent as usize;
+            if acked_rel <= snd_max {
+                if acked_rel > self.tx_acked {
+                    self.tx_acked = acked_rel;
+                    if self.tx_acked > self.tx_sent {
+                        self.tx_sent = self.tx_acked;
+                    }
+                }
+            } else if self.fin_sent
+                && self.tx_sent == self.tx_len
+                && acked_rel == self.tx_len + 1
+            {
+                self.tx_acked = self.tx_len;
+                self.fin_acked = true;
+                self.cached_resp = CachedResponse::zeroed();
+                self.keys.zeroize_all();
+                zeroize_64(&mut self.origin_verify_token_buf);
+                zeroize_slice(&mut self.http_req_buf);
+                if self.state == TCP_LAST_ACK || self.peer_fin_rcvd {
+                    self.close_and_zeroize();
+                } else if self.state == TCP_FIN_WAIT_1 {
+                    self.state = TCP_FIN_WAIT_2;
+                }
+            }
+        }
+
+        if !self.resp_ready
+            && self.tls_stage == TLS_STAGE_APP_DATA
+            && self.tx_len > 0
+            && self.tx_acked == self.tx_len
+        {
+            self.tx_base_seq = seq_add(self.tx_base_seq, self.tx_len as u32);
+            self.hs_len = 0;
+            self.tx_len = 0;
+            self.tx_sent = 0;
+            self.tx_acked = 0;
+            self.tx_max_sent = 0;
+        }
+
+        if self.resp_ready && self.resp_keep_alive && self.tx_acked == self.tx_len {
+            self.tx_base_seq = seq_add(self.tx_base_seq, self.tx_len as u32);
+            if self.s_ap_seq_base <= 0x0fff_fffe_0000_0000u64 {
+                self.s_ap_seq_base = self.s_ap_seq_base + (self.num_http_recs as u64);
+            }
+            self.s_ap_seq = self.s_ap_seq_base;
+            let consumed = self.http_req_consumed;
+            self.hs_len = 0;
+            self.http_enc_len = 0;
+            self.num_http_recs = 0;
+            self.tx_len = 0;
+            self.tx_sent = 0;
+            self.tx_acked = 0;
+            self.tx_max_sent = 0;
+            self.cached_resp = CachedResponse::zeroed();
+            self.resp_ready = false;
+            self.resp_keep_alive = false;
+            self.cycle_age_ticks = 0;
+            self.consume_http_req(consumed);
+
+            if self.rx_len > 0 || self.http_req_len > 0 {
+                let (ok, planned, hs, resumed) =
+                    self.process_rx_records(content, tls_cfg, ticket_epoch_secs);
+                if hs {
+                    hs_started = true;
+                }
+                if resumed {
+                    hs_resumed = true;
+                }
+                if planned {
+                    planned_ka = true;
+                }
+                if !ok {
+                    let my_seq = self.tx_base_seq;
+                    let n = self.send_rst_and_close(src_mac, my_mac, my_ip, ip_id, my_seq, tx);
+                    return (false, hs_started, hs_resumed, Some(n));
+                }
+            }
+        }
+        (planned_ka, hs_started, hs_resumed, None)
+    }
+
+    #[inline(never)]
+    fn write_fin_ack_reply(
+        src_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        peer_ip: &[u8; 4],
+        ip_id: u16,
+        local_port: u16,
+        peer_port: u16,
+        my_seq: u32,
+        rcv_nxt: u32,
+        tx: &mut [u8],
+    ) -> (n: usize)
+        requires
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(tx)@.len() == old(tx)@.len(),
+            n <= final(tx)@.len(),
+    {
+        let empty: [u8; 0] = [];
+        write_tcp_ipv4_frame(
+            tx,
+            src_mac,
+            my_mac,
+            my_ip,
+            peer_ip,
+            ip_id,
+            local_port,
+            peer_port,
+            my_seq,
+            rcv_nxt,
+            TCP_FIN | TCP_ACK,
+            TCP_ADV_WND,
+            false,
+            &empty,
+        )
+    }
+
+    #[inline(never)]
+    fn write_plain_ack_reply(
+        src_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        peer_ip: &[u8; 4],
+        ip_id: u16,
+        local_port: u16,
+        peer_port: u16,
+        my_seq: u32,
+        rcv_nxt: u32,
+        tx: &mut [u8],
+    ) -> (n: usize)
+        requires
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(tx)@.len() == old(tx)@.len(),
+            n <= final(tx)@.len(),
+    {
+        let empty: [u8; 0] = [];
+        write_tcp_ipv4_frame(
+            tx,
+            src_mac,
+            my_mac,
+            my_ip,
+            peer_ip,
+            ip_id,
+            local_port,
+            peer_port,
+            my_seq,
+            rcv_nxt,
+            TCP_ACK,
+            TCP_ADV_WND,
+            false,
+            &empty,
+        )
+    }
+
+    #[inline(never)]
+    fn handle_incoming_fin(
+        &mut self,
+        src_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        seg: &TcpSegment<'_>,
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+            seg.seq.wrapping_add(seg.payload@.len() as u32) != old(self).rcv_nxt
+                && (!old(self).fin_sent
+                    || seg.seq.wrapping_add(seg.payload@.len() as u32).wrapping_add(1) != old(self).rcv_nxt)
+                ==> (*final(self) == *old(self) && r is None),
+    {
+        let fin_seq = seq_add(seg.seq, seg.payload.len() as u32);
+        if fin_seq != self.rcv_nxt {
+            if self.fin_sent && seq_add(fin_seq, 1) == self.rcv_nxt {
+                let my_seq = seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, 1));
+                let peer_ip = self.peer_ip;
+                let local_port = self.local_port;
+                let peer_port = self.peer_port;
+                let rcv_nxt = self.rcv_nxt;
+                if self.fin_acked {
+                    self.close_and_zeroize();
+                }
+                let empty: [u8; 0] = [];
+                let n = write_tcp_ipv4_frame(
+                    tx,
+                    src_mac,
+                    my_mac,
+                    my_ip,
+                    &peer_ip,
+                    ip_id,
+                    local_port,
+                    peer_port,
+                    my_seq,
+                    rcv_nxt,
+                    TCP_ACK,
+                    TCP_ADV_WND,
+                    false,
+                    &empty,
+                );
+                return Some(n);
+            }
+            return None;
+        }
+        self.rcv_nxt = seq_add(self.rcv_nxt, 1);
+        self.peer_fin_rcvd = true;
+        if self.resp_ready && self.resp_keep_alive && self.tx_len <= 0x0b00_1000 - 24 {
+            self.resp_keep_alive = false;
+            self.tx_len = self.hs_len + self.http_enc_len + 24;
+            self.s_ap_seq = self.s_ap_seq_base + ((self.num_http_recs + 1) as u64);
+            self.keys.zeroize_client_app_keys();
+        }
+        if !self.resp_ready && self.tx_len == 0 {
+            let fin_off: u32 = if self.fin_sent { 1 } else { 0 };
+            let my_seq = seq_add(self.tx_base_seq, fin_off);
+            let peer_ip = self.peer_ip;
+            let local_port = self.local_port;
+            let peer_port = self.peer_port;
+            let rcv_nxt = self.rcv_nxt;
+            let send_fin = !self.fin_sent;
+            if send_fin {
+                self.fin_sent = true;
+                self.state = TCP_LAST_ACK;
+                self.keys.zeroize_all();
+                zeroize_64(&mut self.origin_verify_token_buf);
+                zeroize_slice(&mut self.http_req_buf);
+                self.has_origin_verify_token = false;
+            }
+            if self.fin_acked {
+                self.close_and_zeroize();
+            }
+            let n = if send_fin {
+                Self::write_fin_ack_reply(
+                    src_mac, my_mac, my_ip, &peer_ip, ip_id, local_port, peer_port, my_seq,
+                    rcv_nxt, tx,
+                )
+            } else {
+                Self::write_plain_ack_reply(
+                    src_mac, my_mac, my_ip, &peer_ip, ip_id, local_port, peer_port, my_seq,
+                    rcv_nxt, tx,
+                )
+            };
+            return Some(n);
+        }
+        if self.tx_sent >= self.tx_len || self.fin_sent {
+            let fin_off: u32 = if self.fin_sent { 1 } else { 0 };
+            let my_seq = seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, fin_off));
+            let peer_ip = self.peer_ip;
+            let local_port = self.local_port;
+            let peer_port = self.peer_port;
+            let rcv_nxt = self.rcv_nxt;
+            let send_fin = !self.fin_sent;
+            if send_fin {
+                self.fin_sent = true;
+                self.state = TCP_LAST_ACK;
+            }
+            if self.fin_acked {
+                self.close_and_zeroize();
+            }
+            let n = if send_fin {
+                Self::write_fin_ack_reply(
+                    src_mac, my_mac, my_ip, &peer_ip, ip_id, local_port, peer_port, my_seq,
+                    rcv_nxt, tx,
+                )
+            } else {
+                Self::write_plain_ack_reply(
+                    src_mac, my_mac, my_ip, &peer_ip, ip_id, local_port, peer_port, my_seq,
+                    rcv_nxt, tx,
+                )
+            };
+            return Some(n);
+        }
+        None
+    }
+
+    #[inline(never)]
+    pub fn handle_segment<'a>(
+        &mut self,
+        content: &Content<'a>,
+        tls_cfg: &TlsServerConfig,
+        ticket_epoch_secs: u32,
+        src_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        seg: &TcpSegment<'_>,
+        tx: &mut [u8],
+    ) -> (r: (Option<usize>, bool, bool, bool))
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            tls_cfg.wf(),
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r.0 matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        let hdr = TcpSegHdr {
+            src_port: seg.src_port,
+            dst_port: seg.dst_port,
+            seq: seg.seq,
+            ack: seg.ack,
+            window: seg.window,
+            flags: seg.flags,
+            _pad: 0,
+        };
+        let r = self.handle_segment_parts(
+            content,
+            tls_cfg,
+            ticket_epoch_secs,
+            src_mac,
+            my_mac,
+            my_ip,
+            ip_id,
+            &hdr,
+            seg.payload,
+            tx,
+        );
+        let flags = self.last_seg_flags;
+        (r, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0)
+    }
+
+    #[inline(never)]
+    fn process_rx_wait_client_finished(
+        rec_len: usize,
+        ticket_epoch_secs: u32,
+        conn: &mut TlsTcpConn,
+        tls_cfg: &TlsServerConfig,
+    ) -> (ok: bool)
+        requires
+            old(conn).wf(),
+            !old(conn).resp_ready,
+            rec_len <= old(conn).rx_len,
+            rec_len <= 2048,
+        ensures
+            final(conn).wf(),
+    {
+        let base_hs = conn.hs_len;
+        let nst_opt = conn.keys.verify_client_finished_and_append_nst(
+            &tls_cfg.vault,
+            &conn.rx_buf[..rec_len],
+            &tls_cfg.server_random,
+            ticket_epoch_secs,
+            &mut conn.hs_buf,
+            base_hs,
+        );
+        if let Some(nst_len) = nst_opt {
+            if nst_len > 0 && nst_len <= 128 && base_hs <= TLS_HS_CAP && 117 <= TLS_HS_CAP - base_hs
+            {
+                conn.hs_len = base_hs + 117;
+                conn.tx_len = base_hs + 117;
+                conn.s_ap_seq_base = 1;
+                conn.s_ap_seq = 1;
+            } else {
+                conn.s_ap_seq_base = 0;
+                conn.s_ap_seq = 0;
+                if nst_len == 0 && conn.tx_acked == conn.tx_len {
+                    conn.tx_base_seq = seq_add(conn.tx_base_seq, conn.tx_len as u32);
+                    conn.hs_len = 0;
+                    conn.tx_len = 0;
+                    conn.tx_sent = 0;
+                    conn.tx_acked = 0;
+                    conn.tx_max_sent = 0;
+                }
+            }
+        }
+        if nst_opt.is_none() {
+            return false;
+        }
+        conn.consume_rx(rec_len);
+        conn.tls_stage = TLS_STAGE_APP_DATA;
+        conn.c_ap_seq = 0;
+        true
+    }
+
+    fn handle_rx_payload<'a>(
+        &mut self,
+        content: &Content<'a>,
+        tls_cfg: &TlsServerConfig,
+        ticket_epoch_secs: u32,
+        src_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        seg: &TcpSegment<'_>,
+        tx: &mut [u8],
+    ) -> (r: (bool, Option<usize>))
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            tls_cfg.wf(),
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+            seg.payload@.len() > 0,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r.1 matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        let already_rcvd = seq_sub(self.rcv_nxt, seg.seq) as usize;
+        if already_rcvd < seg.payload.len() {
+            let new_payload = &seg.payload[already_rcvd..];
+            if !self.resp_ready {
+                let prev_stage = self.tls_stage;
+                let prev_http_req_len = self.http_req_len;
+                let copied = self.append_rx_payload(new_payload);
+                self.rcv_nxt = seq_add(self.rcv_nxt, copied as u32);
+
+                let (ok, planned, hs, resumed) =
+                    self.process_rx_records(content, tls_cfg, ticket_epoch_secs);
+                self.last_seg_flags = self.last_seg_flags
+                    | (planned as u8)
+                    | ((hs as u8) << 1)
+                    | ((resumed as u8) << 2);
+                if !ok {
+                    let f = self.last_seg_flags & !1u8;
+                    let my_seq = seq_add(self.tx_base_seq, self.tx_sent as u32);
+                    let n = self.send_rst_and_close(src_mac, my_mac, my_ip, ip_id, my_seq, tx);
+                    self.last_seg_flags = f;
+                    return (false, Some(n));
+                }
+                let rx_progress =
+                    self.tls_stage != prev_stage || self.http_req_len > prev_http_req_len;
+                (rx_progress, None)
+            } else if self.resp_keep_alive {
+                if self.rx_len <= TLS_RX_CAP
+                    && new_payload.len() <= TLS_RX_CAP - self.rx_len
+                {
+                    let copied = self.append_rx_payload(new_payload);
+                    self.rcv_nxt = seq_add(self.rcv_nxt, copied as u32);
+                }
+                (false, None)
+            } else if self.fin_sent && ((seg.flags & TCP_FIN) == 0 || self.peer_fin_rcvd) {
+                let f = self.last_seg_flags & !1u8;
+                let my_seq = seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, 1));
+                let n = self.send_rst_and_close(src_mac, my_mac, my_ip, ip_id, my_seq, tx);
+                self.last_seg_flags = f;
+                (false, Some(n))
+            } else {
+                self.rcv_nxt = seq_add(self.rcv_nxt, new_payload.len() as u32);
+                (false, None)
+            }
+        } else {
+            let fin_off: u32 = if self.fin_sent { 1 } else { 0 };
+            let my_seq = seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, fin_off));
+            let n = self.write_challenge_ack(src_mac, my_mac, my_ip, ip_id, my_seq, tx);
+            self.last_seg_flags = self.last_seg_flags & !1u8;
+            (false, Some(n))
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[verifier::rlimit(30)]
+    /// @ct_contract(id = ServerTlsHandleSegment, content, dae(out_flags), len(payload = 0..=2048), tx_modes(tx, sink_pub_secret), dae_len(tx = 1514), alt_untouched(tx), ret = opt_usize(0..=1514))
+    pub fn handle_segment_parts<'a>(
+        &mut self,
+        content: &Content<'a>,
+        tls_cfg: &TlsServerConfig,
+        ticket_epoch_secs: u32,
+        src_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        hdr: &TcpSegHdr,
+        payload: &[u8],
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            tls_cfg.wf(),
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        self.last_seg_flags = 0;
+        let seg = TcpSegment {
+            src_port: hdr.src_port,
+            dst_port: hdr.dst_port,
+            seq: hdr.seq,
+            ack: hdr.ack,
+            flags: hdr.flags,
+            window: hdr.window,
+            payload,
+        };
+        if self.state == TCP_CLOSED {
+            return None;
+        }
+        if let Some(early) = self.handle_rst_or_syn(src_mac, my_mac, my_ip, ip_id, &seg, tx) {
+            return early;
+        }
+
+        if (seg.flags & TCP_ACK) == 0 {
+            return None;
+        }
+
+        if self.state == TCP_SYN_RCVD {
+            if seg.ack == seq_add(self.iss, 1) {
+                self.state = TCP_ESTABLISHED;
+                self.idle_ticks = 0;
+            } else {
+                return None;
+            }
+        }
+
+        // RFC 793 §3.9: reject premature future ACKs (`SEG.ACK > SND.MAX`) without
+        // advancing state, updating peer metadata, or resetting `idle_ticks`.
+        // Accepting up to `tx_max_sent` (`SND.MAX`) preserves cumulative ACKs that arrive
+        // after a Go-Back-N retransmit rewinds `tx_sent`.
+        let snd_max_chk = self.tx_max_sent as usize;
+        let acked_rel_chk = seq_sub(seg.ack, self.tx_base_seq) as usize;
+        let valid_fin_ack_chk = self.fin_sent
+            && self.tx_sent == self.tx_len
+            && acked_rel_chk == self.tx_len + 1;
+        if acked_rel_chk > snd_max_chk && !valid_fin_ack_chk && acked_rel_chk < 0x8000_0000 {
+            return None;
+        }
+
+        let seq_valid = seq_in_rcv_window(seg.seq, self.rcv_nxt)
+            || (seg.payload.len() > 0
+                && (seq_sub(self.rcv_nxt, seg.seq) as usize) < seg.payload.len());
+        let had_pending_tx = self.resp_ready || self.tx_sent > self.tx_acked;
+        let prev_tx_acked = self.tx_acked;
+        let prev_tx_base = self.tx_base_seq;
+        let prev_fin_acked = self.fin_acked;
+
+        if seq_valid {
+            self.peer_mac = *src_mac;
+            self.peer_wnd = seg.window;
+
+            let (jp0, hs0, hr0, early_rst) = self.handle_ack_and_keepalive(
+                content,
+                tls_cfg,
+                ticket_epoch_secs,
+                src_mac,
+                my_mac,
+                my_ip,
+                ip_id,
+                &seg,
+                tx,
+            );
+            self.last_seg_flags = (jp0 as u8) | ((hs0 as u8) << 1) | ((hr0 as u8) << 2);
+            if let Some(n) = early_rst {
+                self.last_seg_flags = self.last_seg_flags & !1u8;
+                return Some(n);
+            }
+            if self.state == TCP_CLOSED {
+                return None;
+            }
+        }
+        let ack_progress = seq_valid
+            && (self.tx_acked > prev_tx_acked
+                || self.tx_base_seq != prev_tx_base
+                || (self.fin_acked && !prev_fin_acked));
+        let mut rx_progress = false;
+
+        // 2. Accumulate incoming TCP payload when in-order (including RFC 793 §3.3 overlapping
+        //    coalesced retransmissions that start before `rcv_nxt` and extend past `rcv_nxt`).
+        if seg.payload.len() > 0 {
+            let (prog, early_reply) = self.handle_rx_payload(
+                content,
+                tls_cfg,
+                ticket_epoch_secs,
+                src_mac,
+                my_mac,
+                my_ip,
+                ip_id,
+                &seg,
+                tx,
+            );
+            rx_progress = !had_pending_tx && prog;
+            if let Some(n) = early_reply {
+                return Some(n);
+            }
+        }
+
+        if seq_valid && (ack_progress || rx_progress) {
+            self.idle_ticks = 0;
+        }
+
+        // 3. Handle incoming FIN.
+        if (seg.flags & TCP_FIN) != 0 {
+            if let Some(n) = self.handle_incoming_fin(src_mac, my_mac, my_ip, ip_id, &seg, tx) {
+                return Some(n);
+            }
+        }
+
+        // 4. Send next encrypted segment if we have unsent bytes within peer's receive window.
+        let eff_wnd = self.effective_send_wnd();
+        if !self.fin_sent && self.tx_sent < self.tx_len && self.tx_sent - self.tx_acked < eff_wnd {
+            return self.send_next_chunk(content, my_mac, my_ip, ip_id, tx);
+        }
+
+        // 5. If client sent payload (e.g. Finished or partial record) and we have no new data to send yet, ACK it.
+        if seg.payload.len() > 0 {
+            let fin_off: u32 = if self.fin_sent { 1 } else { 0 };
+            let my_seq = seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, fin_off));
+            let empty: [u8; 0] = [];
+            let n = write_tcp_ipv4_frame(
+                tx,
+                src_mac,
+                my_mac,
+                my_ip,
+                &self.peer_ip,
+                ip_id,
+                self.local_port,
+                self.peer_port,
+                my_seq,
+                self.rcv_nxt,
+                TCP_ACK,
+                TCP_ADV_WND,
+                false,
+                &empty,
+            );
+            return Some(n);
+        }
+
+        None
+    }
+
+    pub fn poll_tx<'a>(
+        &mut self,
+        content: &Content<'a>,
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        let eff_wnd = self.effective_send_wnd();
+        if self.state != TCP_CLOSED
+            && !self.fin_sent
+            && self.tx_sent < self.tx_len
+            && self.tx_sent - self.tx_acked < eff_wnd
+        {
+            self.send_next_chunk(content, my_mac, my_ip, ip_id, tx)
+        } else {
+            None
+        }
+    }
+
+    /// Advance idle timer by 1 tick (~500 ms) and close + zeroize idle or completed sessions.
+    pub fn tick_idle(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        if self.state == TCP_CLOSED {
+            return;
+        }
+        if self.state == TCP_FIN_WAIT_2 || self.fin_acked {
+            self.close_and_zeroize();
+            return;
+        }
+        if self.idle_ticks < 0xffff {
+            self.idle_ticks += 1;
+        }
+        let in_clean_idle = self.tls_stage == TLS_STAGE_APP_DATA
+            && !self.resp_ready
+            && self.tx_len == 0
+            && self.rx_len == 0
+            && self.http_req_len == self.http_req_consumed;
+        if !in_clean_idle {
+            if self.cycle_age_ticks < 0xffff {
+                self.cycle_age_ticks += 1;
+            }
+            if self.cycle_age_ticks >= MAX_CYCLE_AGE_TICKS {
+                self.close_and_zeroize();
+                return;
+            }
+        }
+        if self.tls_stage == TLS_STAGE_APP_DATA
+            && !self.resp_ready
+            && self.tx_len == 0
+            && self.state == TCP_ESTABLISHED
+            && !self.fin_sent
+        {
+            if self.idle_ticks > 30 {
+                // Stage encrypted `close_notify` + `FIN` (`hs_len == 0`, `http_enc_len == 0`)
+                // while retaining `s_ap_keys` / `s_ap_seq_base` until `poll_tcp_tx` transmits it.
+                self.http_enc_len = 0;
+                self.num_http_recs = 0;
+                self.tx_acked = 0;
+                self.tx_sent = 0;
+                self.tx_max_sent = 0;
+                self.tx_len = 24;
+                self.s_ap_seq = self.s_ap_seq_base + 1;
+                self.cached_resp = CachedResponse::zeroed();
+                self.resp_keep_alive = false;
+                self.resp_ready = true;
+                self.idle_ticks = 0;
+                self.cycle_age_ticks = 0;
+                self.rx_len = 0;
+                self.http_req_consumed = 0;
+                self.http_req_len = 0;
+                self.has_origin_verify_token = false;
+                zeroize_64(&mut self.origin_verify_token_buf);
+                zeroize_slice(&mut self.rx_buf);
+                zeroize_slice(&mut self.http_req_buf);
+                self.keys.zeroize_handshake_and_client_keys();
+            }
+            return;
+        }
+        if self.idle_ticks > 6 {
+            self.close_and_zeroize();
+        }
+    }
+
+    /// Emit a retransmission frame if this connection still has unacknowledged SYN-ACK or TLS data.
+    pub fn emit_retransmit<'a>(
+        &mut self,
+        content: &Content<'a>,
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        if self.state == TCP_CLOSED {
+            return None;
+        }
+        if self.state == TCP_SYN_RCVD {
+            let empty: [u8; 0] = [];
+            let n = write_tcp_ipv4_frame(
+                tx,
+                &self.peer_mac,
+                my_mac,
+                my_ip,
+                &self.peer_ip,
+                ip_id,
+                self.local_port,
+                self.peer_port,
+                self.iss,
+                self.rcv_nxt,
+                TCP_SYN | TCP_ACK,
+                TCP_ADV_WND,
+                true,
+                &empty,
+            );
+            return Some(n);
+        }
+        if self.tx_acked < self.tx_len && !self.fin_acked {
+            self.tx_sent = self.tx_acked;
+            // Preserve `self.tx_max_sent` (SND.MAX) across Go-Back-N rewind.
+            self.fin_sent = false;
+            self.state = TCP_ESTABLISHED;
+            return self.send_next_chunk_inner(content, my_mac, my_ip, ip_id, tx, true);
+        }
+        None
+    }
+
+    #[inline(never)]
+    pub fn emit_last_ack_fin(
+        &self,
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        if (self.state != TCP_LAST_ACK && self.state != TCP_FIN_WAIT_1)
+            || !self.fin_sent
+            || self.fin_acked
+            || self.tx_acked != self.tx_len
+        {
+            return None;
+        }
+        let my_seq = seq_add(self.tx_base_seq, self.tx_len as u32);
+        let empty: [u8; 0] = [];
+        let n = write_tcp_ipv4_frame(
+            tx,
+            &self.peer_mac,
+            my_mac,
+            my_ip,
+            &self.peer_ip,
+            ip_id,
+            self.local_port,
+            self.peer_port,
+            my_seq,
+            self.rcv_nxt,
+            TCP_FIN | TCP_ACK,
+            TCP_ADV_WND,
+            false,
+            &empty,
+        );
+        Some(n)
+    }
+
+    pub fn poll_retransmit<'a>(
+        &mut self,
+        content: &Content<'a>,
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        self.tick_idle();
+        if let Some(n) = self.emit_retransmit(content, my_mac, my_ip, ip_id, tx) {
+            return Some(n);
+        }
+        self.emit_last_ack_fin(my_mac, my_ip, ip_id, tx)
+    }
+}
+
+} // verus!

@@ -1,0 +1,15 @@
+[package]
+name = "uws-ct-explorer"
+version = "0.1.0"
+description = "x86_64 symbolic explorer, contract IR/binder, certificate codec, and cache for uws."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+uws-x86-ct.workspace = true
+uws-ct-dag.workspace = true
+uws-tls.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+/target
+/build
+/.tools
+/.uws.env
+/.uws-sb
+/.claude/
+cert-cache/
+.DS_Store
+/infra/.terraform
+/infra/.build
+/infra/*.tfvars
+/infra/*.auto.tfvars.json
+*.tfplan
+.verus-log/
+.verus-solver-log/
+__pycache__/

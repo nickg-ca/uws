@@ -1,0 +1,13 @@
+[package]
+name = "uws-site-build"
+version = "0.1.0"
+description = "Minimal static site generator for the example lorem-ipsum blog (host tool)."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+
+[lints]
+workspace = true

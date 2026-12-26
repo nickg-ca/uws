@@ -1,0 +1,16 @@
+[package]
+name = "uws-content-gen"
+version = "0.1.0"
+description = "Turns a static site directory into the uws content table (host tool)."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+uws-content-format = { workspace = true, features = ["alloc"] }
+brotli = "8"
+flate2 = "1"
+sha2 = "0.10"
+
+[lints]
+workspace = true

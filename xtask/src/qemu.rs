@@ -1,0 +1,192 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use std::{env, fs, thread};
+
+use crate::Opts;
+use crate::Result;
+use crate::build::image;
+use crate::util::{build_dir, format_command_redacted};
+
+const QEMU_TEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// `isa-debug-exit` status for `arch::QEMU_EXIT_SUCCESS` (0x10 << 1 | 1).
+pub(crate) const QEMU_SUCCESS_STATUS: i32 = 33;
+
+fn find_ovmf() -> Result<PathBuf> {
+    if let Ok(p) = env::var("UWS_OVMF") {
+        return Ok(PathBuf::from(p));
+    }
+    const CANDIDATES: &[&str] = &[
+        "/opt/homebrew/share/qemu/edk2-x86_64-code.fd",
+        "/usr/local/share/qemu/edk2-x86_64-code.fd",
+        "/usr/share/OVMF/OVMF_CODE.fd",
+        "/usr/share/OVMF/OVMF_CODE_4M.fd",
+        "/usr/share/edk2/x64/OVMF_CODE.fd",
+        "/usr/share/qemu/edk2-x86_64-code.fd",
+    ];
+    CANDIDATES
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+        .ok_or_else(|| "OVMF firmware not found; set UWS_OVMF".into())
+}
+
+/// The vars store matching a split OVMF code image, if one exists alongside it.
+fn ovmf_vars(code: &Path) -> Option<PathBuf> {
+    let name = code.file_name()?.to_str()?;
+    let vars = name.replace("CODE", "VARS").replace("code", "vars");
+    let path = code.with_file_name(vars);
+    (path != code && path.exists()).then_some(path)
+}
+
+pub(crate) fn assert_qemu_selftest_markers(
+    kernel_output: &str,
+    expected_virtio_marker: &str,
+    log: &Path,
+) -> Result {
+    let required = [
+        expected_virtio_marker,
+        "uws: HTTP/1.1 + TCP self-test OK",
+        "uws: TLS 1.3 + HTTPS keep-alive self-test OK",
+        "uws: UWSTLS02 bundle",
+        "uws: gateway ping reply received from",
+        "uws: boot self-test passed; halting",
+    ];
+    for marker in required {
+        if !kernel_output.contains(marker) {
+            return Err(format!(
+                "QEMU boot test missing expected serial marker `{marker}`; full log in {}",
+                log.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn qemu(opts: &Opts) -> Result {
+    let disk_raw = image(opts, opts.test)?;
+    let virtio_dev = if opts.legacy_virtio {
+        "virtio-net-pci,netdev=n0,disable-modern=on"
+    } else {
+        "virtio-net-pci,netdev=n0"
+    };
+    if !opts.test {
+        let mut c = qemu_base_command_with_net_device(
+            &disk_raw,
+            "user,id=n0,hostfwd=tcp:127.0.0.1:18080-:80,hostfwd=tcp:127.0.0.1:18443-:443",
+            virtio_dev,
+        )?;
+        eprintln!("xtask: $ {}", format_command_redacted(&c));
+        let status = c.status().map_err(|e| e.to_string())?;
+        return match status.code() {
+            Some(QEMU_SUCCESS_STATUS) | Some(0) => Ok(()),
+            _ => Err(format!("qemu exited with {status}")),
+        };
+    }
+
+    let (log, expected_marker, pass_msg) = if opts.legacy_virtio {
+        (
+            build_dir().join("qemu-legacy.log"),
+            "initialized (legacy I/O",
+            "xtask: QEMU legacy virtio-net boot test passed",
+        )
+    } else {
+        (
+            build_dir().join("qemu.log"),
+            "initialized (modern MMIO",
+            "xtask: QEMU boot test passed",
+        )
+    };
+    let kernel_output = run_qemu_test_disk_with_device(&disk_raw, &log, virtio_dev)?;
+    assert_qemu_selftest_markers(&kernel_output, expected_marker, &log)?;
+    eprint!("{kernel_output}");
+    eprintln!("{pass_msg}");
+    Ok(())
+}
+
+pub(crate) fn qemu_base_command(disk_raw: &Path, netdev: &str) -> Result<Command> {
+    qemu_base_command_with_net_device(disk_raw, netdev, "virtio-net-pci,netdev=n0")
+}
+
+pub(crate) fn qemu_base_command_with_net_device(
+    disk_raw: &Path,
+    netdev: &str,
+    virtio_net_device: &str,
+) -> Result<Command> {
+    let ovmf = find_ovmf()?;
+    let mut c = Command::new("qemu-system-x86_64");
+    c.args([
+        "-machine",
+        "q35",
+        "-cpu",
+        "qemu64,+rdrand,+rdseed,+smep,+smap",
+        "-m",
+        "256M",
+        "-display",
+        "none",
+        "-serial",
+        "stdio",
+    ])
+    .args(["-no-reboot"])
+    .args(["-netdev", netdev, "-device", virtio_net_device])
+    .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
+    .arg("-drive")
+    .arg(format!(
+        "if=pflash,format=raw,readonly=on,file={}",
+        ovmf.display()
+    ));
+    if let Some(vars) = ovmf_vars(&ovmf) {
+        let copy = build_dir().join("ovmf-vars.fd");
+        fs::copy(&vars, &copy).map_err(|e| format!("copy {}: {e}", vars.display()))?;
+        c.arg("-drive")
+            .arg(format!("if=pflash,format=raw,file={}", copy.display()));
+    }
+    c.arg("-drive")
+        .arg(format!("format=raw,file={}", disk_raw.display()));
+    Ok(c)
+}
+
+pub(crate) fn run_qemu_test_disk_with_device(
+    disk_raw: &Path,
+    log: &Path,
+    virtio_net_device: &str,
+) -> Result<String> {
+    let mut c = qemu_base_command_with_net_device(disk_raw, "user,id=n0", virtio_net_device)?;
+    eprintln!("xtask: $ {}", format_command_redacted(&c));
+    let log_file = fs::File::create(log).map_err(|e| e.to_string())?;
+    let mut child = c
+        .stdin(Stdio::null())
+        .stdout(log_file.try_clone().map_err(|e| e.to_string())?)
+        .stderr(log_file)
+        .spawn()
+        .map_err(|e| format!("spawn qemu: {e}"))?;
+    let deadline = Instant::now() + QEMU_TEST_TIMEOUT;
+    let status = loop {
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            break Some(s);
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let output = fs::read_to_string(log).unwrap_or_default();
+    let kernel_output: String = output
+        .lines()
+        .skip_while(|l| !l.starts_with("uws "))
+        .map(|l| format!("  | {}\n", l.trim_end_matches('\r')))
+        .collect();
+    match status {
+        Some(s) if s.code() == Some(QEMU_SUCCESS_STATUS) => Ok(kernel_output),
+        Some(s) => Err(format!(
+            "QEMU boot test failed ({s}); full log in {}",
+            log.display()
+        )),
+        None => Err(format!(
+            "QEMU boot test timed out; full log in {}",
+            log.display()
+        )),
+    }
+}

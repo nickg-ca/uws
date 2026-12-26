@@ -1,0 +1,5 @@
+functions-framework==3.*
+google-auth==2.*
+google-cloud-billing==1.*
+google-cloud-compute==1.*
+requests==2.*

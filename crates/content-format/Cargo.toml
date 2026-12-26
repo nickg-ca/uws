@@ -1,0 +1,20 @@
+[package]
+name = "uws-content-format"
+version = "0.1.0"
+description = "Binary format for the static content table baked into the uws kernel image (verified with Verus)."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Enables the (unverified, host-only) encoder.
+alloc = []
+
+[dependencies]
+vstd.workspace = true
+
+[package.metadata.verus]
+verify = true
+
+[lints]
+workspace = true

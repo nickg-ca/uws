@@ -1,0 +1,17 @@
+[package]
+name = "uws-gcp-codecs"
+version = "0.1.0"
+description = "Verus-verified constant-time Base64 decoder, JSON extractor, TlsSecretBundle v2 (UWSTLS02) codec, HTTP/1.1 response de-framer, and GCP Metadata/Secret Manager HTTP builders for uws."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vstd.workspace = true
+uws-tls.workspace = true
+
+[package.metadata.verus]
+verify = true
+
+[lints]
+workspace = true

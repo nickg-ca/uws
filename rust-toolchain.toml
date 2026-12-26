@@ -1,0 +1,6 @@
+# Must match the toolchain required by the pinned Verus release (.tools/verus).
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy", "rust-src"]
+targets = ["x86_64-unknown-uefi"]
+profile = "minimal"

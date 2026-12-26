@@ -1,0 +1,19 @@
+[package]
+name = "uws-http"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+uws-content-format.workspace = true
+vstd.workspace = true
+
+[dev-dependencies]
+uws-content-format = { workspace = true, features = ["alloc"] }
+
+[package.metadata.verus]
+verify = true
+
+[lints]
+workspace = true

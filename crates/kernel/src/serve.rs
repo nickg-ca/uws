@@ -1,0 +1,805 @@
+//! Steady-state network serving, DHCP/ARP boot phase, and live secret lifecycle.
+
+use core::mem::MaybeUninit;
+use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicU64, Ordering, compiler_fence};
+
+use uws_content_format::Content;
+use uws_net::{MIN_TX_BUF_LEN, NetState, PHASE_BOUND, TLS_POOL_SIZE, TlsServerConfig};
+
+use crate::arch;
+use crate::client;
+use crate::println;
+use crate::serial;
+use crate::virtio_net::VirtioNet;
+
+/// Live server TLS configuration and TCP/TLS connection pool in `.bss` so
+/// CPU exception handlers (`0..31`) and `panic!` can deterministically scrub
+/// all private keys, session traffic keys, and origin tokens before resetting.
+static mut LIVE_TLS_CFG: MaybeUninit<TlsServerConfig> = MaybeUninit::zeroed();
+pub(crate) static mut LIVE_NET: NetState = NetState::zeroed();
+static LAST_TLS_HANDSHAKES_STARTED: AtomicU64 = AtomicU64::new(0);
+static EPHEMERAL_RNG_COUNTER: AtomicU64 = AtomicU64::new(5);
+
+#[inline(always)]
+pub(crate) fn rotate_tls_ephemeral_if_needed(
+    mac: &[u8; 6],
+    net: &NetState,
+    tls_cfg: &mut TlsServerConfig,
+) {
+    let cur = net.tls_handshakes_started;
+    if cur != LAST_TLS_HANDSHAKES_STARTED.load(Ordering::Relaxed) {
+        LAST_TLS_HANDSHAKES_STARTED.store(cur, Ordering::Relaxed);
+        let c1 = EPHEMERAL_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut x25519_priv = arch::hardware_entropy_32(b"uws-x255", mac, c1);
+        tls_cfg
+            .vault
+            .set_x25519_priv(uws_tls::Secret::new(x25519_priv));
+        uws_tls::aead::zeroize_32(&mut x25519_priv);
+        let c2 = EPHEMERAL_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut server_random = arch::hardware_entropy_32(b"uws-srnd", mac, c2);
+        tls_cfg.server_random = server_random;
+        uws_tls::aead::zeroize_32(&mut server_random);
+        let c3 = EPHEMERAL_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut mlkem_encaps_m = arch::hardware_entropy_32(b"uws-mlkm", mac, c3);
+        tls_cfg.set_mlkem_encaps_m(mlkem_encaps_m);
+        uws_tls::aead::zeroize_32(&mut mlkem_encaps_m);
+    }
+}
+
+/// Scrub all live server cryptographic secrets in `.bss` (including all `0..TLS_POOL_SIZE`
+/// TLS 1.3 connection slots) before resetting/halting on fault/panic.
+#[inline(never)]
+pub fn scrub_live_secrets() {
+    // SAFETY: called from diverging (`-> !`) panic/exception paths (or post-self-test cleanup)
+    // with interrupts disabled; raw-pointer `write_volatile` byte loops avoid creating aliasing
+    // `&mut` references to `LIVE_NET` or `LIVE_TLS_CFG` if an exception interrupted live borrows,
+    // and scrub each M2/M3 static region (`LIVE_NET.head`, `LIVE_NET.tls`, `LIVE_TLS_CFG`) within
+    // its own bounds.
+    unsafe {
+        let isn_ptr = addr_of_mut!(LIVE_NET.isn_secret).cast::<u8>();
+        let mut k = 0usize;
+        while k < 32 {
+            core::ptr::write_volatile(isn_ptr.add(k), 0);
+            k += 1;
+        }
+        let tls_ptr = addr_of_mut!(LIVE_NET.tls).cast::<u8>();
+        let mut i = 0usize;
+        while i < size_of::<[uws_net::TlsTcpConn; uws_net::TLS_POOL_SIZE]>() {
+            core::ptr::write_volatile(tls_ptr.add(i), 0);
+            i += 1;
+        }
+        let cfg_ptr = addr_of_mut!(LIVE_TLS_CFG).cast::<u8>();
+        let mut j = 0usize;
+        while j < size_of::<TlsServerConfig>() {
+            core::ptr::write_volatile(cfg_ptr.add(j), 0);
+            j += 1;
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Scrub all live secrets and trigger a fatal reset/halt when boot-phase synchronization fails.
+#[inline(never)]
+pub(crate) fn fatal_boot_sync_abort() -> ! {
+    scrub_live_secrets();
+    arch::fatal_reboot_or_halt()
+}
+
+// M3-B compile-time secret layout pins — MUST stay in exact lockstep with
+// `crates/ct-contracts/src/secrecy_policy.rs` (`M3_SECRET_FIELDS`) so any compiler or
+// struct-layout change fails the kernel build rather than silently shifting secret ranges.
+// Exact `Some` payload offset (`== 1`) is asserted without `unsafe` in `crates/ct-contracts/tests/fault_handoff.rs`
+// because `offset_of!` on enum variants is unstable (E0658).
+const _: () = {
+    use core::mem::{MaybeUninit, align_of, offset_of, size_of};
+    use uws_gcp_codecs::HttpFramingDesc;
+    use uws_net::{NetState, TLS_POOL_SIZE, TlsServerConfig, TlsTcpConn};
+    use uws_tls::{Tls13ResumableSessionKeys, TrafficKeys};
+
+    // 1. `RAW_ORIGIN_VERIFY_TOKEN` (.rdata) & `HttpFramingDesc`
+    assert!(size_of::<[u8; 64]>() == 64);
+    assert!(crate::RAW_ORIGIN_VERIFY_TOKEN.len() == 64);
+    assert!(size_of::<HttpFramingDesc>() == 552);
+
+    // 2. `LIVE_TLS_CFG` (`MaybeUninit<TlsServerConfig>`)
+    assert!(size_of::<TlsServerConfig>() == 0x1920);
+    assert!(size_of::<MaybeUninit<TlsServerConfig>>() == 0x1920);
+    assert!(offset_of!(TlsServerConfig, vault) == 0x1828);
+    assert!(size_of::<uws_tls::LongTermKeyVault>() == 243);
+    assert!(size_of::<uws_tls::SessionKeyVault>() == 0x140);
+    assert!(size_of::<Option<uws_tls::Secret<[u8; 64]>>>() == 65);
+    assert!(align_of::<Option<uws_tls::Secret<[u8; 64]>>>() == 1);
+    assert!(size_of::<Option<uws_tls::Secret<[u8; 32]>>>() == 33);
+    assert!(align_of::<Option<uws_tls::Secret<[u8; 32]>>>() == 1);
+
+    // 3. `LIVE_NET` (`NetState`, `TlsTcpConn`, `TcpConn`, `Tls13ResumableSessionKeys`, `TrafficKeys`)
+    assert!(TLS_POOL_SIZE == 128);
+    assert!(size_of::<NetState>() == 0x51dc60);
+    assert!(offset_of!(NetState, isn_secret) == 0x00);
+    assert!(offset_of!(NetState, tls) == 0x68);
+    assert!(size_of::<TlsTcpConn>() == 0xa2b0);
+    assert!(size_of::<[TlsTcpConn; TLS_POOL_SIZE]>() == 128 * 0xa2b0);
+    assert!(offset_of!(NetState, tcp0) == 0x515868);
+    assert!(offset_of!(NetState, tcp1) == 0x519a48);
+    assert!(size_of::<uws_net::TcpConn>() == 0x41e0);
+    assert!(offset_of!(uws_net::TcpConn, rx_len) == 0x4000);
+    // `NetState` scalar metadata spans `[0x20..0x68)` and `[0x51dc28..0x51dc60)`, disjoint from
+    // `isn_secret` (`[0x00..0x20)`) and `tls` (`[0x68..0x515868)`).
+    assert!(
+        offset_of!(NetState, active_tx_slot) >= 0x20 && offset_of!(NetState, active_tx_slot) < 0x68
+    );
+
+    assert!(offset_of!(TlsTcpConn, rx_buf) == 0x00);
+    assert!(offset_of!(TlsTcpConn, hs_buf) == 0x4108);
+    assert!(offset_of!(TlsTcpConn, http_req_buf) == 0x5f08);
+    assert!(offset_of!(TlsTcpConn, origin_verify_token_buf) == 0x9f08);
+    assert!(offset_of!(TlsTcpConn, keys) == 0x9f48);
+
+    assert!(size_of::<Tls13ResumableSessionKeys>() == 0x140);
+    assert!(offset_of!(Tls13ResumableSessionKeys, expected_client_verify_data) == 0x00);
+    assert!(offset_of!(Tls13ResumableSessionKeys, master_secret) == 0x20);
+    assert!(offset_of!(Tls13ResumableSessionKeys, transcript_after_sfin) == 0x40);
+    assert!(offset_of!(Tls13ResumableSessionKeys, c_hs_keys) == 0xb0);
+    assert!(offset_of!(Tls13ResumableSessionKeys, c_ap_keys) == 0xde);
+    assert!(offset_of!(Tls13ResumableSessionKeys, s_ap_keys) == 0x10c);
+
+    assert!(size_of::<uws_tls::sha256::Sha256>() == 0x70);
+    assert!(offset_of!(uws_tls::sha256::Sha256, buf) == 0x00);
+    assert!(offset_of!(uws_tls::sha256::Sha256, state) == 0x40);
+    assert!(offset_of!(uws_tls::sha256::Sha256, buf_len) == 0x60);
+    assert!(offset_of!(uws_tls::sha256::Sha256, total_bytes) == 0x68);
+
+    assert!(size_of::<TrafficKeys>() == 46);
+    assert!(offset_of!(TrafficKeys, key) == 0);
+    assert!(offset_of!(TrafficKeys, iv) == 32);
+    assert!(offset_of!(TrafficKeys, cipher_suite) == 44);
+};
+
+#[inline(never)]
+fn init_network_state(nic: &mut VirtioNet, tx_frame: &mut [u8; MIN_TX_BUF_LEN]) {
+    let mut xid_ent = arch::hardware_entropy_32(b"uws-dhcp", &nic.mac, 0);
+    let xid = u32::from_le_bytes([xid_ent[0], xid_ent[1], xid_ent[2], xid_ent[3]]) | 0x0100_0000;
+    arch::zeroize_bytes(&mut xid_ent);
+    let mut cert_seed_lo = arch::hardware_entropy_32(b"uws-c384", &nic.mac, 0);
+    let mut cert_seed_hi = arch::hardware_entropy_32(b"uws-c385", &nic.mac, 1);
+    let mut cert_seed = [0u8; 48];
+    cert_seed[..32].copy_from_slice(&cert_seed_lo);
+    cert_seed[32..48].copy_from_slice(&cert_seed_hi[..16]);
+    arch::zeroize_bytes(&mut cert_seed_lo);
+    arch::zeroize_bytes(&mut cert_seed_hi);
+    let mut cert_priv = uws_tls::p384::p384_keygen_from_seed(&cert_seed);
+    uws_tls::p384::zeroize_u8_48(&mut cert_seed);
+    let mut x25519_priv = arch::hardware_entropy_32(b"uws-x255", &nic.mac, 2);
+    let mut server_random = arch::hardware_entropy_32(b"uws-srnd", &nic.mac, 3);
+    let mut isn_secret = arch::hardware_entropy_32(b"uws-isns", &nic.mac, 4);
+    let mut ticket_key = arch::hardware_entropy_32(b"uws-tckt", &nic.mac, 5);
+    let mut mlkem_encaps_m = arch::hardware_entropy_32(b"uws-mlkm", &nic.mac, 6);
+    EPHEMERAL_RNG_COUNTER.store(7, Ordering::Relaxed);
+    let mut origin_token = crate::parse_origin_verify_token();
+
+    // SAFETY: single-threaded unikernel; `LIVE_TLS_CFG` and `LIVE_NET` (in `.bss`, reset in-place
+    // with zero stack copy) are initialized once here for the server loop.
+    let (tls_cfg, net) = unsafe {
+        let cfg_slot = &mut *addr_of_mut!(LIVE_TLS_CFG);
+        let tls_cfg = cfg_slot.write(
+            TlsServerConfig::new_self_signed_p384(cert_priv, x25519_priv, server_random)
+                .with_mlkem_encaps_m(mlkem_encaps_m)
+                .with_origin_verify_token(origin_token)
+                .with_ticket_key(Some(ticket_key)),
+        );
+        let net = &mut *addr_of_mut!(LIVE_NET);
+        net.reset_in_place(nic.mac, xid);
+        (tls_cfg, net)
+    };
+    net.set_isn_secret(isn_secret);
+    net.set_syn_cookie_epoch((arch::unix_time_secs() >> 6) as u32);
+    uws_tls::p384::zeroize_u8_48(&mut cert_priv);
+    arch::zeroize_bytes(&mut x25519_priv);
+    arch::zeroize_bytes(&mut mlkem_encaps_m);
+    arch::zeroize_bytes(&mut server_random);
+    arch::zeroize_bytes(&mut isn_secret);
+    arch::zeroize_bytes(&mut ticket_key);
+    if let Some(ref mut tok) = origin_token {
+        arch::zeroize_bytes(tok);
+    }
+
+    let allow_plaintext_http = cfg!(any(feature = "qemu-exit", feature = "allow-plaintext-http"));
+    net.set_allow_plaintext_http(allow_plaintext_http);
+
+    println!(
+        "uws: TLS 1.3 X.509v3 P-384 certificate ready (",
+        tls_cfg.cert_len,
+        " bytes DER; origin-verify=",
+        if tls_cfg.vault.has_origin_verify_token() {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        ")"
+    );
+
+    let n = net.write_discover(tx_frame);
+    println!(
+        "uws: sending DHCP DISCOVER (xid ",
+        serial::Hex08Prefix(xid),
+        ")"
+    );
+    if n <= tx_frame.len() {
+        nic.send(&tx_frame[..n]);
+    }
+    LAST_TLS_HANDSHAKES_STARTED.store(net.tls_handshakes_started, Ordering::Relaxed);
+}
+
+/// Zeroize all `0..TLS_POOL_SIZE` inbound TLS connection slots in `LIVE_NET.tls` and
+/// rotate in a fresh 32-byte STEK (scrubbing both old `ticket_key` and `prev_ticket_key`)
+/// at the `boot_phase -> serve_loop` boundary (`[H-4]`, `[#13]`) so no inbound TLS state,
+/// session keys, or boot-phase ticket keys can survive into `serve_loop`.
+///
+/// Preserves `LIVE_NET.isn_secret`, DHCP/ARP metadata, and the active `LIVE_TLS_CFG` cert/key.
+#[inline(never)]
+fn scrub_live_tls_slots_before_serve(nic: &VirtioNet, tls_cfg: &mut TlsServerConfig) {
+    // SAFETY: single-threaded unikernel at the `boot_phase -> serve_loop` transition with no
+    // active references to `LIVE_NET`; all-zero bytes is a valid `TlsTcpConn` (`TCP_CLOSED`, all
+    // keys/buffers zeroed), matching `NetState::zeroed()`.
+    unsafe {
+        let tls_ptr = addr_of_mut!(LIVE_NET.tls).cast::<u8>();
+        let mut i = 0usize;
+        while i < size_of::<[uws_net::TlsTcpConn; uws_net::TLS_POOL_SIZE]>() {
+            core::ptr::write_volatile(tls_ptr.add(i), 0);
+            i += 1;
+        }
+        let net = &mut *addr_of_mut!(LIVE_NET);
+        net.https_requests_served = 0;
+        net.last_https_status = 0;
+        LAST_TLS_HANDSHAKES_STARTED.store(net.tls_handshakes_started, Ordering::Relaxed);
+    }
+    let seq = EPHEMERAL_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut fresh_stek = arch::hardware_entropy_32(b"uws-tckt", &nic.mac, seq);
+    tls_cfg
+        .vault
+        .set_ticket_key(Some(uws_tls::Secret::new(fresh_stek)));
+    arch::zeroize_bytes(&mut fresh_stek);
+    compiler_fence(Ordering::SeqCst);
+}
+
+#[inline(never)]
+fn drain_rx_boot(
+    nic: &mut VirtioNet,
+    net: &mut NetState,
+    tx_frame: &mut [u8; MIN_TX_BUF_LEN],
+) -> u64 {
+    let mut got_any: u64 = 0;
+    for _ in 0..64usize {
+        let mut reply_len = None;
+        let had_pkt = nic.poll_rx(|rx_frame| {
+            reply_len = net.handle_frame(rx_frame, tx_frame);
+        });
+        if !had_pkt {
+            break;
+        }
+        got_any = 1;
+        if let Some(n) = reply_len
+            && n <= tx_frame.len()
+        {
+            nic.send(&tx_frame[..n]);
+        }
+    }
+    got_any
+}
+
+#[inline(never)]
+fn drain_rx_and_tx(
+    nic: &mut VirtioNet,
+    net: &mut NetState,
+    content: &Content<'static>,
+    tls_cfg: &mut TlsServerConfig,
+    tx_frame: &mut [u8; MIN_TX_BUF_LEN],
+) -> u64 {
+    let mut got_any: u64 = 0;
+    for _ in 0..64usize {
+        let mut reply_len = None;
+        let had_pkt = nic.poll_rx(|rx_frame| {
+            reply_len = net.handle_frame_https(content, tls_cfg, rx_frame, tx_frame);
+        });
+        if !had_pkt {
+            break;
+        }
+        got_any = 1;
+        if let Some(n) = reply_len
+            && n <= tx_frame.len()
+        {
+            nic.send(&tx_frame[..n]);
+        }
+        rotate_tls_ephemeral_if_needed(&nic.mac, net, tls_cfg);
+        while let Some(n) = net.poll_tcp_tx(content, tx_frame) {
+            if n <= tx_frame.len() {
+                nic.send(&tx_frame[..n]);
+            }
+        }
+    }
+    got_any
+}
+
+#[inline(never)]
+fn log_dhcp_bound(net: &NetState) {
+    println!(
+        "uws: DHCP bound: ip ",
+        net.ip[0],
+        ".",
+        net.ip[1],
+        ".",
+        net.ip[2],
+        ".",
+        net.ip[3],
+        " mask ",
+        net.subnet_mask[0],
+        ".",
+        net.subnet_mask[1],
+        ".",
+        net.subnet_mask[2],
+        ".",
+        net.subnet_mask[3],
+        " router ",
+        net.router[0],
+        ".",
+        net.router[1],
+        ".",
+        net.router[2],
+        ".",
+        net.router[3],
+        " dns ",
+        net.dns[0],
+        ".",
+        net.dns[1],
+        ".",
+        net.dns[2],
+        ".",
+        net.dns[3],
+        " mtu ",
+        net.mtu
+    );
+}
+
+#[inline(never)]
+fn log_gateway_ready(net: &NetState) {
+    println!(
+        "uws: gateway ARP resolved: ",
+        net.router[0],
+        ".",
+        net.router[1],
+        ".",
+        net.router[2],
+        ".",
+        net.router[3],
+        " -> ",
+        serial::Hex02(net.router_mac[0]),
+        ":",
+        serial::Hex02(net.router_mac[1]),
+        ":",
+        serial::Hex02(net.router_mac[2]),
+        ":",
+        serial::Hex02(net.router_mac[3]),
+        ":",
+        serial::Hex02(net.router_mac[4]),
+        ":",
+        serial::Hex02(net.router_mac[5])
+    );
+    println!(
+        "uws: network ready; serving ARP and ICMP Echo on ",
+        net.ip[0], ".", net.ip[1], ".", net.ip[2], ".", net.ip[3]
+    );
+    if net.allow_plaintext_http {
+        println!(
+            "uws: HTTP/1.1 server ready on ",
+            net.ip[0], ".", net.ip[1], ".", net.ip[2], ".", net.ip[3], ":80"
+        );
+    } else {
+        println!("uws: plaintext TCP :80 disabled (HTTPS-only origin mode)");
+    }
+    println!(
+        "uws: TLS 1.3 HTTPS server ready on ",
+        net.ip[0],
+        ".",
+        net.ip[1],
+        ".",
+        net.ip[2],
+        ".",
+        net.ip[3],
+        ":443 (",
+        TLS_POOL_SIZE,
+        "-slot keep-alive pool + SYN cookies)"
+    );
+}
+
+#[inline(never)]
+fn log_gateway_pong(net: &NetState) {
+    println!(
+        "uws: gateway ping reply received from ",
+        net.router[0],
+        ".",
+        net.router[1],
+        ".",
+        net.router[2],
+        ".",
+        net.router[3],
+        " (",
+        serial::Hex02(net.router_mac[0]),
+        ":",
+        serial::Hex02(net.router_mac[1]),
+        ":",
+        serial::Hex02(net.router_mac[2]),
+        ":",
+        serial::Hex02(net.router_mac[3]),
+        ":",
+        serial::Hex02(net.router_mac[4]),
+        ":",
+        serial::Hex02(net.router_mac[5]),
+        ")"
+    );
+}
+
+#[inline(never)]
+fn try_send_gateway_ping(
+    nic: &mut VirtioNet,
+    net: &mut NetState,
+    tx_frame: &mut [u8; MIN_TX_BUF_LEN],
+) -> u64 {
+    if let Some(n) = net.write_router_ping(tx_frame, 0x7577, 1, b"uws-gateway-ping") {
+        if n <= tx_frame.len() {
+            nic.send(&tx_frame[..n]);
+        }
+        return 1;
+    }
+    0
+}
+
+#[inline(never)]
+fn poll_retransmit_and_tx(
+    nic: &mut VirtioNet,
+    net: &mut NetState,
+    content: &Content<'static>,
+    tx_frame: &mut [u8; MIN_TX_BUF_LEN],
+) {
+    if let Some(n) = net.poll_tcp_retransmit(content, tx_frame)
+        && n <= tx_frame.len()
+    {
+        nic.send(&tx_frame[..n]);
+        let mut rem = uws_net::TLS_POOL_SIZE - 1;
+        for _ in 0..15 {
+            if rem == 0 {
+                break;
+            }
+            let Some(n2) = net.poll_tcp_retransmit_only(&mut rem, content, tx_frame) else {
+                break;
+            };
+            if n2 <= tx_frame.len() {
+                nic.send(&tx_frame[..n2]);
+            }
+        }
+    }
+    while let Some(n) = net.poll_tcp_tx(content, tx_frame) {
+        if n <= tx_frame.len() {
+            nic.send(&tx_frame[..n]);
+        }
+    }
+}
+
+#[inline(never)]
+fn handle_idle_tick(
+    nic: &mut VirtioNet,
+    net: &mut NetState,
+    content: &Content<'static>,
+    tx_frame: &mut [u8; MIN_TX_BUF_LEN],
+    ticks: u64,
+) {
+    if ticks.is_multiple_of(500) {
+        poll_retransmit_and_tx(nic, net, content, tx_frame);
+    }
+    // Retry DHCP DISCOVER/REQUEST or gateway ARP every ~1500 ticks (~1.5 s) if still waiting.
+    if ticks.is_multiple_of(1500) {
+        if let Some(n) = net.write_dhcp_retry(tx_frame) {
+            if n <= tx_frame.len() {
+                nic.send(&tx_frame[..n]);
+            }
+        } else if net.phase == PHASE_BOUND && !net.router_mac_known {
+            let n = net.write_router_arp_request(tx_frame);
+            if n <= tx_frame.len() {
+                nic.send(&tx_frame[..n]);
+            }
+        }
+    }
+    // Prevent sibling/tail-call `jmp VirtioNet::send` so compositional M2/M3 boundary
+    // interception always sees `call VirtioNet::send`.
+    // SAFETY: empty `asm!` emits zero instructions and has no side effects.
+    unsafe {
+        core::arch::asm!(
+            "/* keep-call-frame */",
+            options(nomem, nostack, preserves_flags)
+        )
+    };
+}
+
+#[inline(never)]
+fn read_utc_and_update_syn_epoch(net: &mut NetState) -> u64 {
+    let now_unix = arch::unix_time_secs();
+    net.set_syn_cookie_epoch((now_unix >> 6) as u32);
+    now_unix
+}
+
+#[inline(never)]
+fn rotate_session_ticket_key(nic: &VirtioNet, tls_cfg: &mut TlsServerConfig) {
+    let seq = EPHEMERAL_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut next_tk = arch::hardware_entropy_32(b"uws-tckt", &nic.mac, seq);
+    tls_cfg.rotate_ticket_key(next_tk);
+    arch::zeroize_bytes(&mut next_tk);
+    println!("uws: rotated stateless TLS 1.3 session-ticket key (6h schedule)");
+}
+
+const FLAG_SENT_GATEWAY_PING: u64 = 1 << 2;
+const FLAG_LOGGED_GATEWAY_PONG: u64 = 1 << 3;
+
+#[inline(never)]
+fn serve_loop_step_ping(
+    nic: &mut VirtioNet,
+    net: &mut NetState,
+    tx_frame: &mut [u8; MIN_TX_BUF_LEN],
+    mut flags: u64,
+) -> u64 {
+    if net.phase == PHASE_BOUND
+        && net.router_mac_known
+        && (flags & FLAG_SENT_GATEWAY_PING) == 0
+        && try_send_gateway_ping(nic, net, tx_frame) != 0
+    {
+        flags |= FLAG_SENT_GATEWAY_PING;
+    }
+
+    if net.icmp_echo_replies_rcvd > 0 && (flags & FLAG_LOGGED_GATEWAY_PONG) == 0 {
+        log_gateway_pong(net);
+        #[cfg(feature = "qemu-exit")]
+        {
+            println!("uws: boot self-test passed; halting");
+            arch::qemu_exit(arch::QEMU_EXIT_SUCCESS);
+            arch::halt_forever();
+        }
+        #[cfg(not(feature = "qemu-exit"))]
+        {
+            flags |= FLAG_LOGGED_GATEWAY_PONG;
+        }
+    }
+
+    flags
+}
+
+#[inline(never)]
+fn serve_loop_step_stek(
+    nic: &VirtioNet,
+    tls_cfg: &mut TlsServerConfig,
+    now_unix: u64,
+    last_stek_rot_unix: u64,
+) -> u64 {
+    if now_unix.saturating_sub(last_stek_rot_unix) >= 21_600 {
+        rotate_session_ticket_key(nic, tls_cfg);
+        return now_unix;
+    }
+    last_stek_rot_unix
+}
+
+#[inline(never)]
+fn serve_loop_step_dhcp(
+    nic: &mut VirtioNet,
+    net: &mut NetState,
+    tx_frame: &mut [u8; MIN_TX_BUF_LEN],
+    now_unix: u64,
+    last_dhcp_bound_unix: &mut u64,
+    last_dhcp_renew_tx_unix: &mut u64,
+    last_dhcp_lease_gen: &mut u8,
+) {
+    if net.dhcp_lease_gen != *last_dhcp_lease_gen {
+        *last_dhcp_lease_gen = net.dhcp_lease_gen;
+        *last_dhcp_bound_unix = now_unix;
+        *last_dhcp_renew_tx_unix = 0;
+        return;
+    }
+    let lease_secs = net.dhcp_lease_secs;
+    if lease_secs == 0 || lease_secs == u32::MAX {
+        return;
+    }
+    let t1 = (lease_secs / 2) as u64;
+    let t2 = (lease_secs - lease_secs / 8) as u64;
+    let age = now_unix.saturating_sub(*last_dhcp_bound_unix);
+    if age >= t1 && now_unix.saturating_sub(*last_dhcp_renew_tx_unix) >= 60 {
+        let rebind = age >= t2;
+        if let Some(n) = net.write_dhcp_renew(tx_frame, rebind)
+            && n <= tx_frame.len()
+        {
+            nic.send(&tx_frame[..n]);
+            *last_dhcp_renew_tx_unix = now_unix;
+        }
+    }
+}
+
+#[cfg(any(feature = "qemu-exit", feature = "verbose-serial"))]
+#[inline(never)]
+fn serve_loop_log_verbose(net: &NetState, last_counts: &mut [u64; 3]) {
+    if net.icmp_echo_replies_sent != last_counts[0] {
+        last_counts[0] = net.icmp_echo_replies_sent;
+        println!("uws: ICMP echo reply #", last_counts[0], " sent");
+    }
+    if net.http_requests_served != last_counts[1] {
+        last_counts[1] = net.http_requests_served;
+        println!(
+            "uws: HTTP request #",
+            last_counts[1], " served (status ", net.last_http_status, ")"
+        );
+    }
+    if net.https_requests_served != last_counts[2] {
+        last_counts[2] = net.https_requests_served;
+        println!(
+            "uws: HTTPS request #",
+            last_counts[2], " served (status ", net.last_https_status, ")"
+        );
+    }
+}
+
+#[inline(never)]
+fn serve_loop_step_heartbeat(
+    nic: &mut VirtioNet,
+    net: &mut NetState,
+    content: &Content<'static>,
+    tls_cfg: &mut TlsServerConfig,
+    not_after_unix: u64,
+    now_unix: u64,
+    last_hb_unix: u64,
+) -> u64 {
+    if now_unix.saturating_sub(last_hb_unix) >= 120 {
+        client::gcp_send_heartbeat(nic, net, content, tls_cfg, not_after_unix);
+        return now_unix;
+    }
+    last_hb_unix
+}
+
+/// Boot phase: initialize network state, acquire DHCP lease + gateway ARP,
+/// and fetch the `UWSTLS02` certificate bundle from GCP Secret Manager (on GCE).
+/// Resets via `arch::fatal_reboot_or_halt()` on persistent failure.
+#[inline(never)]
+fn boot_phase(nic: &mut VirtioNet, content: &Content<'static>) -> u64 {
+    let mut tx_frame = [0u8; MIN_TX_BUF_LEN];
+    init_network_state(nic, &mut tx_frame);
+
+    // SAFETY: `init_network_state` just initialized `LIVE_TLS_CFG` and `LIVE_NET` in `.bss`.
+    let (tls_cfg, net) = unsafe {
+        (
+            (*addr_of_mut!(LIVE_TLS_CFG)).assume_init_mut(),
+            &mut *addr_of_mut!(LIVE_NET),
+        )
+    };
+
+    const BOOT_PHASE_DEADLINE_SECS: u64 = 120;
+    const BOOT_PHASE_MAX_TICKS: u64 = 120_000;
+    let boot_start_unix = arch::unix_time_secs();
+    let mut logged_bound = false;
+    let mut ticks: u64 = 0;
+    let mut outer_iters: u64 = 0;
+    loop {
+        outer_iters = outer_iters.wrapping_add(1);
+        let got_any = drain_rx_boot(nic, net, &mut tx_frame) != 0;
+        if net.phase == PHASE_BOUND && !logged_bound {
+            logged_bound = true;
+            log_dhcp_bound(net);
+        }
+        if net.phase == PHASE_BOUND && net.router_mac_known {
+            log_gateway_ready(net);
+            let not_after_unix = client::gcp_boot_sync(nic, net, content, tls_cfg);
+            // [H-4]/[13]: zeroize all inbound TLS slots and rotate STEK before entering `serve_loop`.
+            scrub_live_tls_slots_before_serve(nic, tls_cfg);
+            return not_after_unix;
+        }
+        if !got_any {
+            arch::idle_wait();
+        }
+        if !got_any || outer_iters.is_multiple_of(64) {
+            ticks = ticks.wrapping_add(1);
+            if ticks >= BOOT_PHASE_MAX_TICKS
+                || (boot_start_unix > 0
+                    && (ticks.is_multiple_of(1000) || outer_iters.is_multiple_of(4096))
+                    && arch::unix_time_secs().saturating_sub(boot_start_unix)
+                        >= BOOT_PHASE_DEADLINE_SECS)
+            {
+                println!(
+                    "uws: FATAL: boot_phase DHCP/ARP deadline exceeded; scrubbing secrets and resetting"
+                );
+                fatal_boot_sync_abort();
+            }
+            handle_idle_tick(nic, net, content, &mut tx_frame, ticks);
+        }
+    }
+}
+
+/// Steady-state serve loop (M3 root): serves HTTPS/ICMP/ARP/DHCP renewals, rotates
+/// session-ticket keys, and sends plain-HTTP guest-attribute heartbeats (public data only).
+/// Never calls the TLS client, DNS, or Secret Manager.
+#[inline(never)]
+extern "C" fn serve_loop(
+    nic: &mut VirtioNet,
+    content: &Content<'static>,
+    not_after_unix: u64,
+) -> ! {
+    let mut tx_frame = [0u8; MIN_TX_BUF_LEN];
+    // SAFETY: `boot_phase` initialized `LIVE_TLS_CFG` and `LIVE_NET` in `.bss`.
+    let (tls_cfg, net) = unsafe {
+        (
+            (*addr_of_mut!(LIVE_TLS_CFG)).assume_init_mut(),
+            &mut *addr_of_mut!(LIVE_NET),
+        )
+    };
+
+    let mut flags: u64 = 0;
+    #[cfg(any(feature = "qemu-exit", feature = "verbose-serial"))]
+    let mut verbose_last_counts = [0u64; 3];
+    let mut ticks: u64 = 0;
+    let mut outer_iters: u64 = 0;
+    let now_u = arch::unix_time_secs();
+    let mut last_hb_unix: u64 = now_u;
+    let mut last_stek_rot_unix: u64 = now_u;
+    let mut last_retransmit_unix: u64 = now_u;
+    let mut last_dhcp_bound_unix: u64 = now_u;
+    let mut last_dhcp_renew_tx_unix: u64 = 0;
+    let mut last_dhcp_lease_gen: u8 = net.dhcp_lease_gen;
+
+    loop {
+        outer_iters = outer_iters.wrapping_add(1);
+        let got_any = drain_rx_and_tx(nic, net, content, tls_cfg, &mut tx_frame) != 0;
+
+        flags = serve_loop_step_ping(nic, net, &mut tx_frame, flags);
+
+        #[cfg(any(feature = "qemu-exit", feature = "verbose-serial"))]
+        serve_loop_log_verbose(net, &mut verbose_last_counts);
+
+        if !got_any {
+            arch::idle_wait();
+            ticks = ticks.wrapping_add(1);
+            handle_idle_tick(nic, net, content, &mut tx_frame, ticks);
+        }
+
+        if (!got_any && ticks.is_multiple_of(1000)) || outer_iters.is_multiple_of(4096) {
+            let now_unix = read_utc_and_update_syn_epoch(net);
+            if now_unix > 0 {
+                if (got_any || !ticks.is_multiple_of(500)) && now_unix != last_retransmit_unix {
+                    poll_retransmit_and_tx(nic, net, content, &mut tx_frame);
+                    last_retransmit_unix = now_unix;
+                } else if !got_any && ticks.is_multiple_of(500) {
+                    last_retransmit_unix = now_unix;
+                }
+                last_stek_rot_unix =
+                    serve_loop_step_stek(nic, tls_cfg, now_unix, last_stek_rot_unix);
+                serve_loop_step_dhcp(
+                    nic,
+                    net,
+                    &mut tx_frame,
+                    now_unix,
+                    &mut last_dhcp_bound_unix,
+                    &mut last_dhcp_renew_tx_unix,
+                    &mut last_dhcp_lease_gen,
+                );
+                last_hb_unix = serve_loop_step_heartbeat(
+                    nic,
+                    net,
+                    content,
+                    tls_cfg,
+                    not_after_unix,
+                    now_unix,
+                    last_hb_unix,
+                );
+            } else if got_any && outer_iters.is_multiple_of(65_536) {
+                poll_retransmit_and_tx(nic, net, content, &mut tx_frame);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) extern "C" fn run_network(nic: &mut VirtioNet, content: &Content<'static>) -> ! {
+    let not_after_unix = boot_phase(nic, content);
+    serve_loop(nic, content, not_after_unix)
+}

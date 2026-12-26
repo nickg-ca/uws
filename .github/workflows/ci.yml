@@ -1,0 +1,233 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks-and-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install QEMU + OVMF
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: checks-e2e-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Install Python 3.13 (for E2E TLS verification & renewer tests)
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - name: Install Python Cloud Function dependencies (--require-hashes)
+        run: |
+          python3 -m pip install --no-cache-dir --require-hashes -r infra/functions/renewer/requirements.txt
+          python3 -m pip install --no-cache-dir --require-hashes -r infra/functions/watchdog/requirements.txt
+          python3 -m pip install --no-cache-dir --require-hashes -r infra/functions/budget-guard/requirements.txt
+      - name: Renewer, watchdog & budget-guard unit tests
+        run: |
+          python3 -m unittest discover -s infra/functions/renewer
+          python3 -m unittest discover -s infra/functions/watchdog
+          python3 -m unittest discover -s infra/functions/budget-guard
+      - name: fmt, clippy, tests, fuzz, M1 CT proofs, QEMU & E2E
+        run: cargo xtask ci --skip-verus --skip-m2 --skip-m3
+        env:
+          UWS_OVMF: /usr/share/OVMF/OVMF_CODE_4M.fd
+
+  verify-m2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Enable 8 GiB swap for M2 bundle synthesis
+        run: |
+          swap_path=/mnt/swapfile
+          avail_mb="$(df -Pm /mnt 2>/dev/null | awk 'NR==2 {print $4}')"
+          if [[ -z "$avail_mb" || "$avail_mb" -lt 9000 ]]; then
+            swap_path=/swapfile
+          fi
+          sudo fallocate -l 8G "$swap_path"
+          sudo chmod 600 "$swap_path"
+          sudo mkswap "$swap_path"
+          sudo swapon "$swap_path"
+          free -h
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: verify-m2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Verify M2 steady-state bundle
+        run: cargo xtask verify-m2 --skip-verus
+        env:
+          UWS_M2_WORKERS: "1"
+
+  verify-m3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      UWS_M3_MODULE_TIMEOUT_SECS: "600"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Enable 8 GiB swap for M3 bundle synthesis
+        run: |
+          swap_path=/mnt/swapfile
+          avail_mb="$(df -Pm /mnt 2>/dev/null | awk 'NR==2 {print $4}')"
+          if [[ -z "$avail_mb" || "$avail_mb" -lt 9000 ]]; then
+            swap_path=/swapfile
+          fi
+          sudo fallocate -l 8G "$swap_path"
+          sudo chmod 600 "$swap_path"
+          sudo mkswap "$swap_path"
+          sudo swapon "$swap_path"
+          free -h
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: verify-m3-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Verify M3 steady-state secrecy bundle
+        run: cargo xtask verify-m3
+        env:
+          UWS_M3_WORKERS: "2"
+
+  verus-crates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            .tools
+          key: verus-crates-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'scripts/install-verus.sh') }}
+      - name: Install Verus
+        run: scripts/install-verus.sh
+      - name: Verus verify content-format, http, mmu, tls, net, gcp-codecs
+        run: |
+          export PATH="$PWD/.tools/verus:$PATH"
+          threads="$(nproc)"
+          for krate in crates/content-format crates/http crates/mmu crates/tls crates/net crates/gcp-codecs; do
+            echo "=== Verus: $krate (--num-threads $threads) ==="
+            (cd "$krate" && cargo-verus verus verify -- --num-threads "$threads")
+          done
+
+  verus-x86-ct:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: core
+            args: --verify-module concrete::verifier --verify-module isa::decoder --verify-module isa::model --verify-module isa::refinement --verify-module isa::semantics --verify-module symbolic::cert --verify-module symbolic::exec
+          - shard: domain
+            args: --verify-module symbolic::domain::dag --verify-module symbolic::domain::invariants --verify-module symbolic::domain::proof_lemmas --verify-module symbolic::domain::proof_rules_adv --verify-module symbolic::domain::proof_rules_basic --verify-module symbolic::domain::regions --verify-module symbolic::edge
+          - shard: step_core_alu
+            args: --verify-module symbolic::step::state --verify-module symbolic::step::mem --verify-module symbolic::step::operands --verify-module symbolic::step::mov_alu
+          - shard: step_bit_dispatch
+            args: --verify-module symbolic::step::bit_mul --verify-module symbolic::step::dispatch
+          - shard: step_precise_release
+            args: --verify-module symbolic::step_precise --verify-module symbolic::release
+          - shard: term_rep
+            args: --verify-module symbolic::term_rep
+          - shard: call
+            args: --verify-module symbolic::call::bind --verify-module symbolic::call::transfer --verify-module symbolic::call::release_entry --verify-module symbolic::call::release_wipe --verify-module symbolic::call::release_ret
+          - shard: block
+            args: --verify-module symbolic::block
+          - shard: bundle_term_theorems
+            args: --verify-module symbolic::bundle --verify-module symbolic::term --verify-module symbolic::theorems::handoff --verify-module symbolic::theorems::leaf_ct --verify-module symbolic::theorems::safety_cfi --verify-module symbolic::theorems::secrecy
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Verify shard coverage of every verus! module in crates/x86-ct/src
+        if: matrix.shard == 'core'
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          src = pathlib.Path("crates/x86-ct/src")
+          errors = []
+
+          # 1. lib.rs and all mod.rs files must contain ZERO verus! blocks.
+          for p in [src / "lib.rs", *sorted(src.rglob("mod.rs"))]:
+              if p.exists() and "verus!" in p.read_text():
+                  errors.append(f"forbidden verus! block in {p}")
+
+          # 2. Discover every .rs file containing verus! under src/ (excluding tests/).
+          actual = set()
+          for p in sorted(src.rglob("*.rs")):
+              rel = p.relative_to(src)
+              if rel.parts[0] == "tests":
+                  continue
+              if "verus!" in p.read_text():
+                  mod = "::".join(rel.with_suffix("").parts)
+                  actual.add(mod)
+
+          # 3. Extract the union of --verify-module entries from verus-x86-ct in ci.yml.
+          ci_text = pathlib.Path(".github/workflows/ci.yml").read_text()
+          m = re.search(r"  verus-x86-ct:\n(.*?)(?:\n  [a-z]|\Z)", ci_text, re.S)
+          if not m:
+              sys.exit("verus-x86-ct job not found in ci.yml")
+          section = m.group(1)
+          listed = []
+          for line in section.splitlines():
+              if "args:" in line:
+                  listed.extend(re.findall(r"--verify-module\s+([a-z0-9_:]+)", line))
+          listed_set = set(listed)
+          if len(listed) != len(listed_set):
+              errors.append(f"duplicate --verify-module entries: {sorted(listed)}")
+
+          missing = sorted(actual - listed_set)
+          extra = sorted(listed_set - actual)
+          if missing:
+              errors.append(f"missing from CI shards: {missing}")
+          if extra:
+              errors.append(f"stale in CI shards: {extra}")
+
+          if errors:
+              for e in errors:
+                  print(f"ERROR: {e}", file=sys.stderr)
+              sys.exit(1)
+          print(f"OK: {len(actual)} verus! modules covered exactly once across verus-x86-ct shards.")
+          PY
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            .tools
+          key: verus-x86-ct-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'scripts/install-verus.sh') }}
+      - name: Install Verus
+        run: scripts/install-verus.sh
+      - name: Verus verify crates/x86-ct (${{ matrix.shard }})
+        run: |
+          export PATH="$PWD/.tools/verus:$PATH"
+          threads="$(nproc)"
+          echo "=== Verus: crates/x86-ct shard=${{ matrix.shard }} (--num-threads $threads) ==="
+          (cd crates/x86-ct && cargo-verus verus focus -- --num-threads "$threads" ${{ matrix.args }})

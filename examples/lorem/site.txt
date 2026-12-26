@@ -1,0 +1,4 @@
+title: Lorem Ipsum Quarterly
+author: Example Author
+base_url: https://example.com
+description: A placeholder blog used to develop and test uws. Real content comes later.

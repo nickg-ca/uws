@@ -1,0 +1,16 @@
+[package]
+name = "uws-x86-ct"
+version = "0.1.0"
+description = "Verus-verified x86_64 machine-code constant-time (non-interference) decoder and relational verifier for uws."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vstd.workspace = true
+
+[package.metadata.verus]
+verify = true
+
+[lints]
+workspace = true

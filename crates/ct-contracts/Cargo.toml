@@ -1,0 +1,21 @@
+[package]
+name = "uws-ct-contracts"
+version = "0.1.0"
+description = "M1, M2, and M3 declared module contracts and policy gates for uws."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+uws-x86-ct.workspace = true
+uws-ct-dag.workspace = true
+uws-ct-explorer.workspace = true
+uws-tls.workspace = true
+uws-net.workspace = true
+uws-gcp-codecs.workspace = true
+
+[dev-dependencies]
+uws-http.workspace = true
+
+[lints]
+workspace = true
