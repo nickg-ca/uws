@@ -18,10 +18,17 @@ use uws_http::{
     plan_cached_response_authenticated,
 };
 use uws_net::{
-    ARP_OP_REQUEST, ClientTcpAssembler, EthFrame, HTTPS_PORT, IPV4_PROTO_ICMP, IPV4_PROTO_UDP,
-    Ipv4Packet, MIN_TX_BUF_LEN, NetState, PHASE_BOUND, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN,
-    TlsServerConfig, internet_checksum, seq_add, write_arp_frame, write_ipv4_header,
-    write_tcp_ipv4_frame,
+    ARP_OP_REQUEST, ClientTcpAssembler, DHCPV6_ADVERTISE, DHCPV6_CLIENT_PORT, DHCPV6_IAID,
+    DHCPV6_OPT_CLIENTID, DHCPV6_OPT_IA_NA, DHCPV6_OPT_IAADDR, DHCPV6_OPT_SERVERID, DHCPV6_REPLY,
+    DHCPV6_SERVER_PORT, ETH_HDR_LEN, ETHERTYPE_IPV6, EthFrame, HTTPS_PORT,
+    ICMPV6_TYPE_ECHO_REQUEST, ICMPV6_TYPE_NS, ICMPV6_TYPE_RA, IPV4_PROTO_ICMP, IPV4_PROTO_UDP,
+    IPV6_ALL_NODES_LL, IPV6_HDR_LEN, IPV6_PROTO_ICMPV6, Ipv4Packet, Ipv6Packet,
+    MAC_ALL_NODES_MCAST, MIN_TX_BUF_LEN, NDP_OPT_SLLA, NetState, PHASE_BOUND, TCP_ACK, TCP_FIN,
+    TCP_PSH, TCP_RST, TCP_SYN, TlsServerConfig, derive_eui64_link_local, internet_checksum,
+    ipv6_upper_checksum, parse_dhcpv6_reply, parse_icmpv6_ra, seq_add, solicited_node_mcast_mac,
+    solicited_node_multicast, udp_ipv6_checksum, write_arp_frame, write_eth_header,
+    write_ipv4_header, write_ipv6_addr, write_ipv6_header, write_mac, write_tcp_ipv4_frame,
+    write_tcp_ipv6_frame, write_u16_be, write_u32_be,
 };
 use uws_tls::aead::{TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256};
 use uws_tls::p256::p256_ecdsa_verify_der;
@@ -1810,10 +1817,247 @@ fn fuzz_client_tcp_and_http_framing(rng: &mut Rng, iters: usize) -> Result<(usiz
     Ok((ops, corpus.discovered_states()))
 }
 
+/// Target 8: Adversarial IPv6 / ICMPv6 / NDP (incl. opt_len==0) / DHCPv6 / TCPv6 fuzzing.
+fn fuzz_ipv6_stack(rng: &mut Rng, iters: usize) -> Result<(usize, usize)> {
+    let blob = build_sample_content_blob();
+    let content = Content::parse(&blob).ok_or("parse sample content")?;
+    let tls_cfg = TlsServerConfig::new_self_signed_p384([0x41u8; 48], [0x42u8; 32], [0x43u8; 32])
+        .with_ticket_key(Some([0x44u8; 32]));
+
+    let my_mac = [0x42, 0x01, 0x0a, 0x80, 0x00, 0x02];
+    let peer_mac = [0x42, 0x01, 0x0a, 0x80, 0x00, 0x01];
+    let my_ll = derive_eui64_link_local(&my_mac);
+    let peer_ll = [
+        0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x40, 0x01, 0x0a, 0xff, 0xfe, 0x80, 0x00, 0x01,
+    ];
+    let my_gua = [
+        0x26, 0x00, 0x19, 0x00, 0x40, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x02,
+    ];
+    let peer_gua = [
+        0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x88,
+        0x88,
+    ];
+
+    let mut state = super::alloc_boxed_net_state();
+    state.reset_in_place(my_mac, 0x1122_3344);
+    state.set_ipv6_prefix_len(96);
+    state.set_isn_secret([0x77u8; 32]);
+    state.set_syn_cookie_epoch(28_000_000);
+    state.ipv6.router_known = true;
+    state.ipv6.router_mac = peer_mac;
+    state.ipv6.router_ll = peer_ll;
+    state.ipv6.addr = my_gua;
+    state.ipv6.addr_valid = true;
+
+    let mut tx = [0u8; MIN_TX_BUF_LEN];
+    let mut ops = 0usize;
+
+    let mut seeds: Vec<Vec<u8>> = Vec::new();
+    // Seed 1: RA with SLLA
+    {
+        let mut f = vec![0u8; ETH_HDR_LEN + IPV6_HDR_LEN + 24];
+        write_eth_header(&mut f, &MAC_ALL_NODES_MCAST, &peer_mac, ETHERTYPE_IPV6);
+        write_ipv6_header(
+            &mut f,
+            ETH_HDR_LEN,
+            IPV6_PROTO_ICMPV6,
+            255,
+            &peer_ll,
+            &IPV6_ALL_NODES_LL,
+            24,
+        );
+        let off = ETH_HDR_LEN + IPV6_HDR_LEN;
+        f[off] = ICMPV6_TYPE_RA;
+        write_u16_be(&mut f, off + 6, 1800);
+        f[off + 16] = NDP_OPT_SLLA;
+        f[off + 17] = 1;
+        write_mac(&mut f, off + 18, &peer_mac);
+        let c = ipv6_upper_checksum(&peer_ll, &IPV6_ALL_NODES_LL, IPV6_PROTO_ICMPV6, &f[off..]);
+        write_u16_be(&mut f, off + 2, c);
+        seeds.push(f);
+    }
+    // Seed 2: Multicast NS with opt_len == 0 (DoS regression)
+    {
+        let sn = solicited_node_multicast(&my_gua);
+        let sn_mac = solicited_node_mcast_mac(&my_gua);
+        let mut f = vec![0u8; ETH_HDR_LEN + IPV6_HDR_LEN + 32];
+        write_eth_header(&mut f, &sn_mac, &peer_mac, ETHERTYPE_IPV6);
+        write_ipv6_header(
+            &mut f,
+            ETH_HDR_LEN,
+            IPV6_PROTO_ICMPV6,
+            255,
+            &peer_ll,
+            &sn,
+            32,
+        );
+        let off = ETH_HDR_LEN + IPV6_HDR_LEN;
+        f[off] = ICMPV6_TYPE_NS;
+        write_ipv6_addr(&mut f, off + 8, &my_gua);
+        f[off + 24] = NDP_OPT_SLLA;
+        f[off + 25] = 0; // malicious opt_len == 0
+        let c = ipv6_upper_checksum(&peer_ll, &sn, IPV6_PROTO_ICMPV6, &f[off..]);
+        write_u16_be(&mut f, off + 2, c);
+        seeds.push(f);
+    }
+    // Seed 3: ICMPv6 Echo Request
+    {
+        let mut f = vec![0u8; ETH_HDR_LEN + IPV6_HDR_LEN + 20];
+        write_eth_header(&mut f, &my_mac, &peer_mac, ETHERTYPE_IPV6);
+        write_ipv6_header(
+            &mut f,
+            ETH_HDR_LEN,
+            IPV6_PROTO_ICMPV6,
+            64,
+            &peer_gua,
+            &my_gua,
+            20,
+        );
+        let off = ETH_HDR_LEN + IPV6_HDR_LEN;
+        f[off] = ICMPV6_TYPE_ECHO_REQUEST;
+        let c = ipv6_upper_checksum(&peer_gua, &my_gua, IPV6_PROTO_ICMPV6, &f[off..]);
+        write_u16_be(&mut f, off + 2, c);
+        seeds.push(f);
+    }
+    // Seed 4 & 5: DHCPv6 ADVERTISE & REPLY with nested IA_NA / IAADDR TLVs
+    for msg_type in [DHCPV6_ADVERTISE, DHCPV6_REPLY] {
+        let mut f = vec![0u8; 256];
+        let off = ETH_HDR_LEN + IPV6_HDR_LEN + 8;
+        let server_duid = [0x00, 0x03, 0x00, 0x01, 0xaa, 0xbb];
+        f[off] = msg_type;
+        f[off + 1..off + 4].copy_from_slice(&state.ipv6.xid);
+        let mut pos = off + 4;
+        write_u16_be(&mut f, pos, DHCPV6_OPT_CLIENTID);
+        write_u16_be(&mut f, pos + 2, 10);
+        write_u16_be(&mut f, pos + 4, 3);
+        write_u16_be(&mut f, pos + 6, 1);
+        write_mac(&mut f, pos + 8, &my_mac);
+        pos += 14;
+        write_u16_be(&mut f, pos, DHCPV6_OPT_SERVERID);
+        write_u16_be(&mut f, pos + 2, server_duid.len() as u16);
+        f[pos + 4..pos + 4 + server_duid.len()].copy_from_slice(&server_duid);
+        pos += 4 + server_duid.len();
+        write_u16_be(&mut f, pos, DHCPV6_OPT_IA_NA);
+        write_u16_be(&mut f, pos + 2, 40);
+        write_u32_be(&mut f, pos + 4, DHCPV6_IAID);
+        write_u32_be(&mut f, pos + 8, 150);
+        write_u32_be(&mut f, pos + 12, 240);
+        pos += 16;
+        write_u16_be(&mut f, pos, DHCPV6_OPT_IAADDR);
+        write_u16_be(&mut f, pos + 2, 24);
+        write_ipv6_addr(&mut f, pos + 4, &my_gua);
+        write_u32_be(&mut f, pos + 20, 300);
+        write_u32_be(&mut f, pos + 24, 600);
+        pos += 28;
+        let udp_len = pos - (ETH_HDR_LEN + IPV6_HDR_LEN);
+        write_eth_header(&mut f, &my_mac, &peer_mac, ETHERTYPE_IPV6);
+        write_ipv6_header(
+            &mut f,
+            ETH_HDR_LEN,
+            IPV4_PROTO_UDP,
+            64,
+            &peer_ll,
+            &my_ll,
+            udp_len,
+        );
+        let uoff = ETH_HDR_LEN + IPV6_HDR_LEN;
+        write_u16_be(&mut f, uoff, DHCPV6_SERVER_PORT);
+        write_u16_be(&mut f, uoff + 2, DHCPV6_CLIENT_PORT);
+        write_u16_be(&mut f, uoff + 4, udp_len as u16);
+        let c = udp_ipv6_checksum(&peer_ll, &my_ll, &f[uoff..pos]);
+        write_u16_be(&mut f, uoff + 6, c);
+        f.truncate(pos);
+        seeds.push(f);
+    }
+    // Seed 6: TCPv6 SYN to :443
+    {
+        let mut f = vec![0u8; 128];
+        let n = write_tcp_ipv6_frame(
+            &mut f,
+            &my_mac,
+            &peer_mac,
+            &peer_gua,
+            &my_gua,
+            54321,
+            HTTPS_PORT,
+            0x1000,
+            0,
+            TCP_SYN,
+            65535,
+            true,
+            &[],
+        );
+        f.truncate(n);
+        seeds.push(f);
+    }
+
+    let mut corpus = FeedbackCorpus::from_seeds(seeds, 256);
+    let mut mutated = Vec::with_capacity(1600);
+    for i in 0..iters {
+        let seed = corpus.pick(rng);
+        rng.mutate(seed, &mut mutated, 1514);
+        // Optional IPv6 payload_len / checksum fixup to penetrate deep into NDP/DHCPv6/TCPv6.
+        if (i & 1) == 0 && mutated.len() >= ETH_HDR_LEN + IPV6_HDR_LEN {
+            let plen = (mutated.len() - ETH_HDR_LEN - IPV6_HDR_LEN).min(0xffff);
+            write_u16_be(&mut mutated, ETH_HDR_LEN + 4, plen as u16);
+            let nh = mutated[ETH_HDR_LEN + 6];
+            if nh == IPV6_PROTO_ICMPV6 && plen >= 4 {
+                let mut src = [0u8; 16];
+                let mut dst = [0u8; 16];
+                src.copy_from_slice(&mutated[ETH_HDR_LEN + 8..ETH_HDR_LEN + 24]);
+                dst.copy_from_slice(&mutated[ETH_HDR_LEN + 24..ETH_HDR_LEN + 40]);
+                let off = ETH_HDR_LEN + IPV6_HDR_LEN;
+                write_u16_be(&mut mutated, off + 2, 0);
+                let c =
+                    ipv6_upper_checksum(&src, &dst, IPV6_PROTO_ICMPV6, &mutated[off..off + plen]);
+                write_u16_be(&mut mutated, off + 2, c);
+            }
+        }
+
+        // Direct parser fuzzing
+        let mut p_tag = 0u64;
+        if let Some(eth) = EthFrame::parse(&mutated)
+            && let Some(ip6) = Ipv6Packet::parse(eth.payload)
+        {
+            p_tag = ip6.next_header as u64;
+            if ip6.next_header == IPV6_PROTO_ICMPV6 {
+                let _ = parse_icmpv6_ra(&ip6);
+            } else if ip6.next_header == IPV4_PROTO_UDP && ip6.payload.len() >= 8 {
+                let _ = parse_dhcpv6_reply(&ip6.payload[8..], &state.ipv6.xid, &my_mac);
+            }
+        }
+
+        let r1 = state.handle_frame(&mutated, &mut tx);
+        let r2 = state.handle_frame_https(&content, &tls_cfg, &mutated, &mut tx);
+        if let Some(n) = r1 {
+            assert!(n <= tx.len());
+        }
+        if let Some(n) = r2 {
+            assert!(n <= tx.len());
+        }
+        corpus.record_state(
+            mix_sig(
+                8,
+                &[
+                    p_tag,
+                    u64::from(r1.is_some()),
+                    u64::from(r2.is_some()),
+                    state.ipv6.phase as u64,
+                    u64::from(state.ipv6.router_known),
+                ],
+            ),
+            &mutated,
+        );
+        ops += 1;
+    }
+    Ok((ops, corpus.discovered_states()))
+}
+
 pub fn run_fuzz_campaign(total_iters: usize, seed: u64, quiet: bool) -> Result {
     let started = Instant::now();
     let mut rng = Rng::new(seed);
-    let per_target = (total_iters / 7).max(250);
+    let per_target = (total_iters / 8).max(250);
 
     let (n_net, s_net) = fuzz_net_stack(&mut rng, per_target)?;
     let (n_srv, s_srv) = fuzz_tls13_server_and_tickets(&mut rng, per_target)?;
@@ -1822,9 +2066,10 @@ pub fn run_fuzz_campaign(total_iters: usize, seed: u64, quiet: bool) -> Result {
     let (n_cnt, s_cnt) = fuzz_content_format(&mut rng, per_target)?;
     let (n_acme, s_acme) = fuzz_acme_parsers(&mut rng, per_target)?;
     let (n_tcp, s_tcp) = fuzz_client_tcp_and_http_framing(&mut rng, per_target)?;
+    let (n_v6, s_v6) = fuzz_ipv6_stack(&mut rng, per_target)?;
 
-    let total_ops = n_net + n_srv + n_cli + n_http + n_cnt + n_acme + n_tcp;
-    let total_states = s_net + s_srv + s_cli + s_http + s_cnt + s_acme + s_tcp;
+    let total_ops = n_net + n_srv + n_cli + n_http + n_cnt + n_acme + n_tcp + n_v6;
+    let total_states = s_net + s_srv + s_cli + s_http + s_cnt + s_acme + s_tcp + s_v6;
     let elapsed = started.elapsed();
     let secs = elapsed.as_secs_f64().max(1e-6);
 
@@ -1860,6 +2105,10 @@ pub fn run_fuzz_campaign(total_iters: usize, seed: u64, quiet: bool) -> Result {
             n_tcp, s_tcp
         );
         println!(
+            "  [PASS] IPv6 + ICMPv6/NDP (opt_len=0) + DHCPv6 + TCPv6 dual-stack  : {:>9} cases ({:>3} states)",
+            n_v6, s_v6
+        );
+        println!(
             "Total verified hostile inputs: {} ({} distinct state tuples) in {:.2} s ({:.0} inputs/sec, 0 panics, 0 invariant violations)",
             total_ops,
             total_states,
@@ -1868,7 +2117,7 @@ pub fn run_fuzz_campaign(total_iters: usize, seed: u64, quiet: bool) -> Result {
         );
     } else {
         eprintln!(
-            "xtask: state-guided fuzz gate passed ({} hostile inputs, {} state tuples across 7 targets in {} ms)",
+            "xtask: state-guided fuzz gate passed ({} hostile inputs, {} state tuples across 8 targets in {} ms)",
             total_ops,
             total_states,
             elapsed.as_millis()

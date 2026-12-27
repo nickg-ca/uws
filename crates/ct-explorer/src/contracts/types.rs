@@ -441,12 +441,34 @@ define_boundary_modules!(
         "https_tls13_exchange_once"
     ),
     // Layer 2 — Steady-state unikernel modules & orchestrators
+    (NetWriteConnTcp, "L1/L2", true, "write_conn_tcp_frame"),
+    (
+        NetWriteConnTcpCtrl,
+        "L1/L2",
+        true,
+        "write_conn_tcp_ctrl_frame"
+    ),
+    (
+        ServerTlsSendChunk,
+        "L1/L2",
+        true,
+        "TlsTcpConn::send_next_chunk_inner"
+    ),
     (
         ServerTlsHandleSegment,
         "L1/L2",
         true,
         "handle_segment_parts"
     ),
+    (ServerHandleDhcpv6, "L1/L2", true, "handle_dhcpv6_frame"),
+    (
+        ServerHandleV6Control,
+        "L1/L2",
+        true,
+        "handle_ipv6_control_frame"
+    ),
+    (ServerHandleFrameV6, "L1/L2", true, "handle_frame_v6_https"),
+    (ServerHandleFrameV4, "L1/L2", true, "handle_https_v4_frame"),
     (ServerHandleFrame, "L1/L2", true, "handle_frame_https"),
     (ServerPollTx, "L1/L2", true, "poll_tcp_tx"),
     (ServerPollRetransmit, "L1/L2", true, "poll_tcp_retransmit"),

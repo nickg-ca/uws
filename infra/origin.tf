@@ -13,28 +13,53 @@ resource "google_compute_subnetwork" "uws" {
   region                   = var.region
   network                  = google_compute_network.uws.id
   private_ip_google_access = true
+  stack_type               = var.enable_ipv6 ? "IPV4_IPV6" : "IPV4_ONLY"
+  ipv6_access_type         = var.enable_ipv6 ? "EXTERNAL" : null
+}
+
+locals {
+  ping_cidrs_v4        = [for c in distinct(var.ping_source_cidrs) : c if !can(regex(":", c))]
+  ping_cidrs_v6        = [for c in distinct(var.ping_source_cidrs) : c if can(regex(":", c))]
+  https_cidrs_v4       = [for c in distinct(var.https_source_cidrs) : c if !can(regex(":", c))]
+  https_cidrs_v6       = [for c in distinct(var.https_source_cidrs) : c if can(regex(":", c))]
+  https_cidr_chunks_v4 = var.enable_public_ipv4 ? chunklist(local.https_cidrs_v4, 250) : []
+  https_cidr_chunks_v6 = var.enable_ipv6 ? chunklist(local.https_cidrs_v6, 250) : []
 }
 
 # All ingress rules on uws-net are prefixed with "uws-" so uws-budget-guard
 # disables them automatically if the monthly budget is reached.
+moved {
+  from = google_compute_firewall.allow_icmp
+  to   = google_compute_firewall.allow_icmp[0]
+}
+
 resource "google_compute_firewall" "allow_icmp" {
+  count         = var.enable_public_ipv4 && length(local.ping_cidrs_v4) > 0 ? 1 : 0
   name          = "uws-allow-icmp"
   network       = google_compute_network.uws.name
   direction     = "INGRESS"
-  source_ranges = var.ping_source_cidrs
+  source_ranges = local.ping_cidrs_v4
 
   allow {
     protocol = "icmp"
   }
 }
 
-locals {
-  https_cidr_chunks = chunklist(distinct(var.https_source_cidrs), 250)
+resource "google_compute_firewall" "allow_icmpv6" {
+  count         = var.enable_ipv6 && length(local.ping_cidrs_v6) > 0 ? 1 : 0
+  name          = "uws-allow-icmpv6"
+  network       = google_compute_network.uws.name
+  direction     = "INGRESS"
+  source_ranges = local.ping_cidrs_v6
+
+  allow {
+    protocol = "58"
+  }
 }
 
 resource "google_compute_firewall" "allow_https" {
   for_each = {
-    for idx, cidrs in local.https_cidr_chunks : tostring(idx) => cidrs
+    for idx, cidrs in local.https_cidr_chunks_v4 : tostring(idx) => cidrs
   }
   name          = "uws-allow-https-${each.key}"
   network       = google_compute_network.uws.name
@@ -45,12 +70,20 @@ resource "google_compute_firewall" "allow_https" {
     protocol = "tcp"
     ports    = ["443"]
   }
+}
 
-  lifecycle {
-    precondition {
-      condition     = length(var.https_source_cidrs) > 0
-      error_message = "https_source_cidrs must contain at least one CIDR."
-    }
+resource "google_compute_firewall" "allow_https_v6" {
+  for_each = {
+    for idx, cidrs in local.https_cidr_chunks_v6 : tostring(idx) => cidrs
+  }
+  name          = "uws-allow-https-v6-${each.key}"
+  network       = google_compute_network.uws.name
+  direction     = "INGRESS"
+  source_ranges = each.value
+
+  allow {
+    protocol = "tcp"
+    ports    = ["443"]
   }
 }
 
@@ -137,8 +170,35 @@ resource "google_compute_instance" "origin" {
   network_interface {
     subnetwork = google_compute_subnetwork.uws.id
     nic_type   = "VIRTIO_NET"
-    access_config {
-      network_tier = "PREMIUM"
+    stack_type = var.enable_ipv6 ? "IPV4_IPV6" : "IPV4_ONLY"
+
+    dynamic "access_config" {
+      for_each = var.enable_public_ipv4 ? [1] : []
+      content {
+        network_tier = "PREMIUM"
+      }
+    }
+
+    dynamic "ipv6_access_config" {
+      for_each = var.enable_ipv6 ? [1] : []
+      content {
+        network_tier = "PREMIUM"
+      }
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = var.enable_ipv6 || var.enable_public_ipv4
+      error_message = "At least one of enable_ipv6 or enable_public_ipv4 must be true."
+    }
+    precondition {
+      condition     = !var.enable_public_ipv4 || length(local.https_cidrs_v4) > 0
+      error_message = "https_source_cidrs must contain at least one IPv4 CIDR when enable_public_ipv4 is true."
+    }
+    precondition {
+      condition     = var.enable_public_ipv4 || length(local.https_cidrs_v6) > 0
+      error_message = "https_source_cidrs must contain at least one IPv6 CIDR when enable_public_ipv4 is false (IPv6-only mode)."
     }
   }
 

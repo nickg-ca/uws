@@ -587,21 +587,21 @@ pub fn collect_steady_state_globals(
         StaticGlobalRegion {
             name: "LIVE_NET.tls",
             base: live_net_base,
-            len: 0x515868,
+            len: 0x516c68,
             is_dma: false,
             is_sink: false,
         },
         StaticGlobalRegion {
             name: "LIVE_NET.tcp",
-            base: live_net_base + 0x515868,
-            len: 0x51dc28 - 0x515868,
+            base: live_net_base + 0x516c68,
+            len: 0x51f068 - 0x516c68,
             is_dma: false,
             is_sink: false,
         },
         StaticGlobalRegion {
             name: "LIVE_NET.meta",
-            base: live_net_base + 0x51dc28,
-            len: live_net_len.saturating_sub(0x51dc28),
+            base: live_net_base + 0x51f068,
+            len: live_net_len.saturating_sub(0x51f068),
             is_dma: false,
             is_sink: false,
         },
@@ -1108,7 +1108,7 @@ pub fn build_steady_state_layout(
         mk_wr(nic_ro_txq, 0x10, Width::W32, 0, 65536), // `txq.avail_off` (32-bit, `+0x58`)
         mk_wr(nic_ro_txq, 0x18, Width::W64, 0, 81920), // `txq.used_off` (64-bit, `+0x60`)
         mk_wr(nic_ro_txq, 0x18, Width::W32, 0, 81920), // `txq.used_off` (32-bit, `+0x60`)
-        // `LIVE_NET.tcp0` (offset `0x000` in `LIVE_NET.tcp`, size `0x41e0`): `rx_len <= 16384` at `+0x4000`.
+        // `LIVE_NET.tcp0` (offset `0x000` in `LIVE_NET.tcp`, size `0x4200`): `rx_len <= 16384` at `+0x4000`.
         RegionValInv {
             region_idx: live_net_ridx,
             start_off: 0x4000,
@@ -1121,11 +1121,11 @@ pub fn build_steady_state_layout(
                 hi: 16384,
             },
         },
-        // `LIVE_NET.tcp1` (offset `0x41e0` in `LIVE_NET.tcp`, size `0x41e0`): `rx_len <= 16384` at `+0x4000`.
+        // `LIVE_NET.tcp1` (offset `0x4200` in `LIVE_NET.tcp`, size `0x4200`): `rx_len <= 16384` at `+0x4000`.
         RegionValInv {
             region_idx: live_net_ridx,
-            start_off: 0x81e0,
-            end_off: 0x81e8,
+            start_off: 0x8200,
+            end_off: 0x8208,
             stride: 8,
             field_off: 0,
             kind: RegionValInvKind::WordRange {

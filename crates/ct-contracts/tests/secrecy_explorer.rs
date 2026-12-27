@@ -1043,6 +1043,9 @@ fn m3_sweep_all_modules() {
         let priority_rank = |name: &str| -> (u8, usize) {
             let heavy = [
                 "ServerHandleFrame",
+                "ServerHandleFrameV4",
+                "ServerHandleFrameV6",
+                "ServerHandleDhcpv6",
                 "TlsClientExchangeOnce",
                 "AcmePostJws",
                 "HttpPlainExchange",

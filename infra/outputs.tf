@@ -11,7 +11,11 @@ output "artifacts_bucket" {
 }
 
 output "origin_external_ip" {
-  value = google_compute_instance.origin.network_interface[0].access_config[0].nat_ip
+  value = try(google_compute_instance.origin.network_interface[0].access_config[0].nat_ip, null)
+}
+
+output "origin_external_ipv6" {
+  value = try(google_compute_instance.origin.network_interface[0].ipv6_access_config[0].external_ipv6, null)
 }
 
 output "origin_image" {

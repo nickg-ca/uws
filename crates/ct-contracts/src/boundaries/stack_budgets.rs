@@ -122,7 +122,7 @@ fn analyze_fn_stack(
                     prof.max_own_depth = prof.max_own_depth.max(depth);
                     break;
                 }
-                X86Inst::Ret => {
+                X86Inst::Ret | X86Inst::Ud2 => {
                     prof.max_own_depth = prof.max_own_depth.max(depth);
                     break;
                 }

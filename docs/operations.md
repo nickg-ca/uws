@@ -32,10 +32,14 @@ cp .uws.env.example .uws.env
   - `UWS_BILLING_ACCOUNT`: GCP billing account ID (`XXXXXX-XXXXXX-XXXXXX`) for `uws-budget-guard`.
   - `UWS_BUDGET_CURRENCY` *(optional, default `CAD`)*: billing account currency mapped to `TF_VAR_budget_currency` by `infra/tofu.sh`.
   - `UWS_DNS_ZONE`: Cloud DNS managed zone name for `_acme-challenge.<domain>`.
+- **Optional IPv6 & IPv4 origin addressing (`infra/variables.tf` & `.uws.env`)**:
+  - `enable_ipv6` *(OpenTofu default `true`)*: provisions dual-stack `IPV4_IPV6` (`EXTERNAL`) on the `uws-us-central1` subnetwork and `uws-origin`, exporting `origin_external_ipv6`. *(Note: upgrading a GCE subnetwork from `IPV4_ONLY` to `IPV4_IPV6` is one-way in-place; reverting to `IPV4_ONLY` requires recreating the subnetwork.)*
+  - `enable_public_ipv4` *(OpenTofu default `true`)*: attaches an external IPv4 `access_config` to `uws-origin`. Setting `enable_public_ipv4 = false` (with `enable_ipv6 = true` and at least one IPv6 CIDR in `https_source_cidrs`) runs a **`$0/mo` external-IP IPv6-only public origin** while keeping boot-time Metadata (`169.254.169.254`) and Secret Manager (`UWSTLS02`) traffic on internal IPv4 via Private Google Access.
+  - `UWS_IPV6_PREFIX_LEN` *(optional compile-time env, default `128`; set `96` on GCE)*: controls whether the unikernel accepts inbound IPv6 traffic on the exact DHCPv6 `/128` (`128`, default for hermetic/QEMU builds) or across GCE's full delegated `/96` block (`96`).
 - **Optional reverse-proxy / CDN origin hardening** (leave unset when exposing `uws-origin` directly to browsers on TCP `:443`):
   - `UWS_ORIGIN_VERIFY_TOKEN_SECRET` (preferred, Secret Manager secret ID in `UWS_SECRETS_PROJECT` / `UWS_GCP_PROJECT`) or `UWS_ORIGIN_VERIFY_TOKEN`: 64-byte printable ASCII shared secret (`openssl rand -hex 32`) verified in constant time via `X-Origin-Verify`.
-  - `infra/*.auto.tfvars.json` (gitignored): set `https_source_cidrs` to your proxy/CDN's edge IPv4 CIDR list so GCE firewall rules (`uws-allow-https-*`) drop direct TCP `:443` packets from other sources.
-  - `UWS_WATCHDOG_PROBE_HOSTNAME`: hostname for `uws-watchdog` to probe every 15 minutes over verified HTTPS (e.g., `example.com` or your proxy hostname).
+  - `infra/*.auto.tfvars.json` (gitignored): set `https_source_cidrs` (and optionally `ping_source_cidrs`) to your proxy/CDN's edge IPv4 and/or IPv6 CIDR list; OpenTofu automatically partitions IPv4 and IPv6 CIDRs into separate GCE firewall rules (`uws-allow-https-*`, `uws-allow-https-v6-*`, `uws-allow-icmp`, `uws-allow-icmpv6`).
+  - `UWS_WATCHDOG_PROBE_HOSTNAME`: hostname for `uws-watchdog` to probe every 15 minutes over verified HTTPS (e.g., `example.com` or your proxy hostname; note that Cloud Run egress probes are IPv4-only, so IPv6-only origins without a dual-stack front-end rely on Guest Attributes monitoring or a dual-stack proxy probe hostname).
 - **OpenTofu client-side state encryption passphrase**:
   - OpenTofu encrypts all remote state and plans client-side with AES-GCM (`infra/versions.tf`). Keep this passphrase outside the GCP project holding the state bucket.
   - On **macOS**, `infra/bootstrap.sh` automatically generates and stores `uws-tofu-state-passphrase` in Keychain (back it up in your password manager).
@@ -56,13 +60,13 @@ cp .uws.env.example .uws.env
    ```
    `scripts/deploy.sh` runs the full pipeline automatically:
    - Builds the static site (`UWS_SITE` markdown source, defaulting to `examples/lorem`, or pre-built HTML via `UWS_SITE_DIR`), runs the post-link `BOOTX64.EFI` M1, M2, and M3 verification gates, signs `BOOTX64.EFI` for UEFI Secure Boot (`build/uws-secure-boot-db.der`), and packages `build/uws-gce-image.tar.gz`.
-   - Runs `infra/tofu.sh apply` to provision the VPC, firewall (`https_source_cidrs`, defaulting to `0.0.0.0/0` unless overridden by `infra/*.auto.tfvars.json`), `uws-budget-guard`, Secret Manager (`uws-tls`, `uws-acme-account`), `uws-cert-renewer`, `uws-watchdog`, and the Shielded `e2-micro` VM (`uws-origin`).
+   - Runs `infra/tofu.sh apply` to provision the dual-stack VPC, partitioned IPv4/IPv6 firewall rules (`https_source_cidrs`, defaulting to `["0.0.0.0/0", "::/0"]` unless overridden by `infra/*.auto.tfvars.json`), `uws-budget-guard`, Secret Manager (`uws-tls`, `uws-acme-account`), `uws-cert-renewer`, `uws-watchdog`, and the Shielded `e2-micro` VM (`uws-origin`).
    - On first run (when `uws-tls` has no secret version yet), publishes an immediate tick to `uws-renewer-ticks` so `uws-cert-renewer` issues a Let's Encrypt P-384 `UWSTLS02` bundle via DNS-01, stores it in Secret Manager, and resets `uws-origin` to load it at boot.
    - Waits for `uws-origin` Guest Attributes (`uws/heartbeat`, `uws/tls_not_after`, `uws/git_rev`) and verifies live HTTPS serving.
 3. **Point public DNS**:
-   - **Direct exposure**: point your domain's `A` record to `infra/tofu.sh output -raw origin_external_ip` (note: `uws-net` is IPv4-only, so do not publish an `AAAA` record directly to `uws-origin`).
-   - **Behind a reverse proxy / CDN**: point your proxy/CDN origin at `https://<origin_external_ip>` with TLS SNI / `Host: <UWS_DOMAIN>`, strict origin TLS verification enabled, and `X-Origin-Verify` set if configured, then point your domain's DNS records at the proxy/CDN.
-   - **Ephemeral IP note**: `uws-origin` uses an ephemeral external IP by default, so recreating the VM changes `origin_external_ip`. After a recreate, update your DNS `A` record / proxy origin (or attach a reserved static external IP).
+   - **Direct exposure**: point your domain's `A` record to `infra/tofu.sh output -raw origin_external_ip` (when `enable_public_ipv4 = true`) and/or your `AAAA` record to `infra/tofu.sh output -raw origin_external_ipv6` (when `enable_ipv6 = true`).
+   - **Behind a reverse proxy / CDN**: point your proxy/CDN origin at `https://<origin_external_ip>` or `https://[<origin_external_ipv6>]` with TLS SNI / `Host: <UWS_DOMAIN>`, strict origin TLS verification enabled, and `X-Origin-Verify` set if configured (ensure `https_source_cidrs` includes the proxy's IPv6 edge CIDRs before switching origin fetch to IPv6), then point your domain's DNS records at the proxy/CDN.
+   - **Ephemeral IP note**: `uws-origin` uses ephemeral external IPv4/IPv6 addresses by default, so recreating the VM changes `origin_external_ip` / `origin_external_ipv6`. After a recreate, update your DNS `A`/`AAAA` records or proxy origin (or attach a reserved static external IP).
 
 > **Local QEMU builds (`UWS_GCP_PROJECT` unset):** Running `cargo xtask image --release`, `scripts/test-qemu-{http,https}.sh`, or `scripts/bench-https.sh` without `UWS_GCP_PROJECT` writes `build/disk.raw` only and skips creating `build/uws-gce-image.tar.gz`. Real GCE image builds (`UWS_GCP_PROJECT` set) fail closed if `UWS_DOMAIN` is unset/`example.com` or `UWS_ORIGIN_VERIFY_TOKEN` equals the public QEMU test dummy token.
 

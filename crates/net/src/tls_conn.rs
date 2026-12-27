@@ -247,6 +247,9 @@ pub struct TlsTcpConn {
     /// Low nibble (`& 0x0f`): received ChangeCipherSpec count (`<= 2`);
     /// High nibble (`>> 4`): ignored `user_canceled` alert count (`<= 2`).
     pub ccs_rcvd: u8,
+    pub peer_ip6: [u8; 16],
+    pub local_ip6: [u8; 16],
+    pub peer_is_ipv6: bool,
 }
 
 #[repr(C)]
@@ -327,6 +330,9 @@ impl TlsTcpConn {
             last_seg_flags: 0,
             peer_fin_rcvd: false,
             ccs_rcvd: 0,
+            peer_ip6: [0u8; 16],
+            local_ip6: [0u8; 16],
+            peer_is_ipv6: false,
         }
     }
 
@@ -376,6 +382,9 @@ impl TlsTcpConn {
             last_seg_flags: 0,
             peer_fin_rcvd: false,
             ccs_rcvd: 0,
+            peer_ip6: [0u8; 16],
+            local_ip6: [0u8; 16],
+            peer_is_ipv6: false,
         }
     }
 
@@ -416,6 +425,9 @@ impl TlsTcpConn {
         self.has_origin_verify_token = false;
         self.peer_fin_rcvd = false;
         self.ccs_rcvd = 0;
+        self.peer_ip6 = [0u8; 16];
+        self.local_ip6 = [0u8; 16];
+        self.peer_is_ipv6 = false;
         self.keys.zeroize_all();
         zeroize_64(&mut self.origin_verify_token_buf);
         zeroize_slice(&mut self.rx_buf);
@@ -425,9 +437,189 @@ impl TlsTcpConn {
     #[inline]
     pub fn matches_peer(&self, peer_ip: &[u8; 4], peer_port: u16, local_port: u16) -> bool {
         self.state != TCP_CLOSED
+            && !self.peer_is_ipv6
             && ipv4_eq(&self.peer_ip, peer_ip)
             && self.peer_port == peer_port
             && self.local_port == local_port
+    }
+
+    #[inline]
+    pub fn matches_peer_v6(
+        &self,
+        peer_ip: &[u8; 16],
+        local_ip: &[u8; 16],
+        peer_port: u16,
+        local_port: u16,
+    ) -> bool {
+        self.state != TCP_CLOSED
+            && self.peer_is_ipv6
+            && ipv6_eq(&self.peer_ip6, peer_ip)
+            && ipv6_eq(&self.local_ip6, local_ip)
+            && self.peer_port == peer_port
+            && self.local_port == local_port
+    }
+
+    #[inline(never)]
+    /// @ct_contract(id = NetWriteConnTcp, public_only, tx_modes(tx, sink_pub_secret), dae_len(tx = 1514), len(payload = 0..=1220), ret = usize(0..=1514))
+    pub fn write_conn_tcp_frame(
+        tx: &mut [u8],
+        dst_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        peer_ip: &[u8; 4],
+        peer_is_ipv6: bool,
+        local_ip6: &[u8; 16],
+        peer_ip6: &[u8; 16],
+        ip_id: u16,
+        local_port: u16,
+        peer_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> (n: usize)
+        requires
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+            payload@.len() <= TCP_MSS,
+        ensures
+            final(tx)@.len() == old(tx)@.len(),
+            n <= final(tx)@.len(),
+            n <= MIN_TX_BUF_LEN,
+    {
+        if peer_is_ipv6 {
+            write_tcp_ipv6_frame(
+                tx,
+                dst_mac,
+                my_mac,
+                local_ip6,
+                peer_ip6,
+                local_port,
+                peer_port,
+                seq,
+                ack,
+                flags,
+                TCP_ADV_WND,
+                false,
+                payload,
+            )
+        } else {
+            write_tcp_ipv4_frame(
+                tx,
+                dst_mac,
+                my_mac,
+                my_ip,
+                peer_ip,
+                ip_id,
+                local_port,
+                peer_port,
+                seq,
+                ack,
+                flags,
+                TCP_ADV_WND,
+                false,
+                payload,
+            )
+        }
+    }
+
+    /// Empty-payload dual-stack TCP control-frame writer (54/58 B IPv4 or 74/78 B IPv6).
+    #[inline(never)]
+    /// @ct_contract(id = NetWriteConnTcpCtrl, public_only, tx_modes(tx, sink_pub_secret), dae_len(tx = 1514), ret = usize(0..=1514))
+    pub fn write_conn_tcp_ctrl_frame(
+        tx: &mut [u8],
+        dst_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        peer_ip: &[u8; 4],
+        peer_is_ipv6: bool,
+        local_ip6: &[u8; 16],
+        peer_ip6: &[u8; 16],
+        ip_id: u16,
+        local_port: u16,
+        peer_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        window: u16,
+        with_mss_opt: bool,
+    ) -> (n: usize)
+        requires
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(tx)@.len() == old(tx)@.len(),
+            n <= final(tx)@.len(),
+            n <= MIN_TX_BUF_LEN,
+    {
+        let empty: [u8; 0] = [];
+        if peer_is_ipv6 {
+            if with_mss_opt {
+                write_tcp_ipv6_frame(
+                    tx,
+                    dst_mac,
+                    my_mac,
+                    local_ip6,
+                    peer_ip6,
+                    local_port,
+                    peer_port,
+                    seq,
+                    ack,
+                    flags,
+                    window,
+                    true,
+                    &empty,
+                )
+            } else {
+                write_tcp_ipv6_frame(
+                    tx,
+                    dst_mac,
+                    my_mac,
+                    local_ip6,
+                    peer_ip6,
+                    local_port,
+                    peer_port,
+                    seq,
+                    ack,
+                    flags,
+                    window,
+                    false,
+                    &empty,
+                )
+            }
+        } else if with_mss_opt {
+            write_tcp_ipv4_frame(
+                tx,
+                dst_mac,
+                my_mac,
+                my_ip,
+                peer_ip,
+                ip_id,
+                local_port,
+                peer_port,
+                seq,
+                ack,
+                flags,
+                window,
+                true,
+                &empty,
+            )
+        } else {
+            write_tcp_ipv4_frame(
+                tx,
+                dst_mac,
+                my_mac,
+                my_ip,
+                peer_ip,
+                ip_id,
+                local_port,
+                peer_port,
+                seq,
+                ack,
+                flags,
+                window,
+                false,
+                &empty,
+            )
+        }
     }
 
     #[inline]
@@ -631,6 +823,37 @@ impl TlsTcpConn {
         self.rcv_nxt = client_next_seq;
     }
 
+    /// Initialize this slot in `TCP_ESTABLISHED` upon receiving a valid completing IPv6 `ACK`
+    /// for a stateless SHA-256 SYN cookie.
+    pub fn accept_syn_cookie_v6(
+        &mut self,
+        reply_mac: &[u8; 6],
+        peer_ip6: &[u8; 16],
+        local_ip6: &[u8; 16],
+        peer_port: u16,
+        local_port: u16,
+        cookie_iss: u32,
+        client_next_seq: u32,
+    )
+        ensures
+            final(self).wf(),
+            final(self).state == TCP_ESTABLISHED,
+    {
+        self.close_and_zeroize();
+        self.state = TCP_ESTABLISHED;
+        self.tls_stage = TLS_STAGE_WAIT_CLIENT_HELLO;
+        self.peer_mac = *reply_mac;
+        self.peer_ip6 = *peer_ip6;
+        self.local_ip6 = *local_ip6;
+        self.peer_is_ipv6 = true;
+        self.peer_port = peer_port;
+        self.local_port = local_port;
+        self.peer_wnd = TCP_ADV_WND;
+        self.iss = cookie_iss;
+        self.tx_base_seq = seq_add(cookie_iss, 1);
+        self.rcv_nxt = client_next_seq;
+    }
+
     pub fn accept_syn(
         &mut self,
         peer_mac: &[u8; 6],
@@ -761,21 +984,36 @@ impl TlsTcpConn {
         } else {
             TCP_PSH | TCP_ACK
         };
-        write_tcp_ipv4_frame(
+        let mut hs_chunk = [0u8; TCP_MSS];
+        let mut i: usize = 0;
+        while i < chunk
+            invariant
+                i <= chunk,
+                chunk <= TCP_MSS,
+                start + chunk <= TLS_HS_CAP,
+                self.hs_buf@.len() == TLS_HS_CAP,
+                hs_chunk@.len() == TCP_MSS,
+            decreases chunk - i,
+        {
+            hs_chunk[i] = self.hs_buf[start + i];
+            i += 1;
+        }
+        Self::write_conn_tcp_frame(
             tx,
             &self.peer_mac,
             my_mac,
             my_ip,
             &self.peer_ip,
+            self.peer_is_ipv6,
+            &self.local_ip6,
+            &self.peer_ip6,
             ip_id,
             self.local_port,
             self.peer_port,
             seq,
             self.rcv_nxt,
             flags,
-            TCP_ADV_WND,
-            false,
-            &self.hs_buf[start..start + chunk],
+            &hs_chunk[..chunk],
         )
     }
 
@@ -868,23 +1106,28 @@ impl TlsTcpConn {
         } else {
             TCP_PSH | TCP_ACK
         };
-        let n = write_tcp_ipv4_frame(
+        let n = Self::write_conn_tcp_frame(
             tx,
             &self.peer_mac,
             my_mac,
             my_ip,
             &self.peer_ip,
+            self.peer_is_ipv6,
+            &self.local_ip6,
+            &self.peer_ip6,
             ip_id,
             self.local_port,
             self.peer_port,
             seq,
             self.rcv_nxt,
             flags,
-            TCP_ADV_WND,
-            false,
             &rec_out[in_rec..in_rec + send_len],
         );
-        Some(n)
+        if n > 0 {
+            Some(n)
+        } else {
+            None
+        }
     }
 
     fn send_next_alert_chunk(
@@ -946,23 +1189,28 @@ impl TlsTcpConn {
         } else {
             TCP_PSH | TCP_ACK
         };
-        let n = write_tcp_ipv4_frame(
+        let n = Self::write_conn_tcp_frame(
             tx,
             &self.peer_mac,
             my_mac,
             my_ip,
             &self.peer_ip,
+            self.peer_is_ipv6,
+            &self.local_ip6,
+            &self.peer_ip6,
             ip_id,
             self.local_port,
             self.peer_port,
             seq,
             self.rcv_nxt,
             flags,
-            TCP_ADV_WND,
-            false,
             &alert_rec[in_alert..in_alert + send_len],
         );
-        Some(n)
+        if n > 0 {
+            Some(n)
+        } else {
+            None
+        }
     }
 
     pub fn send_next_chunk<'a>(
@@ -986,6 +1234,8 @@ impl TlsTcpConn {
         self.send_next_chunk_inner(content, my_mac, my_ip, ip_id, tx, false)
     }
 
+    #[inline(never)]
+    /// @ct_contract(id = ServerTlsSendChunk, content, tx_modes(tx, sink_pub_secret), dae_len(tx = 1514), alt_untouched(tx), ret = opt_usize(0..=1514))
     fn send_next_chunk_inner<'a>(
         &mut self,
         content: &Content<'a>,
@@ -1527,74 +1777,6 @@ impl TlsTcpConn {
     }
 
     #[inline(never)]
-    fn write_syn_ack_retransmit(
-        &self,
-        src_mac: &[u8; 6],
-        my_mac: &[u8; 6],
-        my_ip: &[u8; 4],
-        ip_id: u16,
-        tx: &mut [u8],
-    ) -> (n: usize)
-        requires
-            old(tx)@.len() >= MIN_TX_BUF_LEN,
-        ensures
-            final(tx)@.len() == old(tx)@.len(),
-            n <= final(tx)@.len(),
-    {
-        let empty: [u8; 0] = [];
-        write_tcp_ipv4_frame(
-            tx,
-            src_mac,
-            my_mac,
-            my_ip,
-            &self.peer_ip,
-            ip_id,
-            self.local_port,
-            self.peer_port,
-            self.iss,
-            self.rcv_nxt,
-            TCP_SYN | TCP_ACK,
-            TCP_ADV_WND,
-            true,
-            &empty,
-        )
-    }
-
-    #[inline(never)]
-    fn write_challenge_ack(
-        &self,
-        src_mac: &[u8; 6],
-        my_mac: &[u8; 6],
-        my_ip: &[u8; 4],
-        ip_id: u16,
-        my_seq: u32,
-        tx: &mut [u8],
-    ) -> (n: usize)
-        requires
-            old(tx)@.len() >= MIN_TX_BUF_LEN,
-        ensures
-            final(tx)@.len() == old(tx)@.len(),
-            n <= final(tx)@.len(),
-    {
-        let empty: [u8; 0] = [];
-        write_tcp_ipv4_frame(
-            tx,
-            src_mac,
-            my_mac,
-            my_ip,
-            &self.peer_ip,
-            ip_id,
-            self.local_port,
-            self.peer_port,
-            my_seq,
-            self.rcv_nxt,
-            TCP_ACK,
-            TCP_ADV_WND,
-            false,
-            &empty,
-        )
-    }
-
     fn handle_rst_or_syn(
         &mut self,
         src_mac: &[u8; 6],
@@ -1603,20 +1785,16 @@ impl TlsTcpConn {
         ip_id: u16,
         seg: &TcpSegment<'_>,
         tx: &mut [u8],
-    ) -> (r: Option<Option<usize>>)
+    ) -> (r: Option<usize>)
         requires
             old(self).wf(),
             old(self).state != TCP_CLOSED,
             old(tx)@.len() >= MIN_TX_BUF_LEN,
+            (seg.flags & (TCP_RST | TCP_SYN)) != 0,
         ensures
             final(self).wf(),
             final(tx)@.len() == old(tx)@.len(),
-            r matches Some(Some(n)) ==> n <= final(tx)@.len(),
-            r is None ==> {
-                &&& final(self).state != TCP_CLOSED
-                &&& (seg.flags & TCP_RST) == 0
-                &&& (seg.flags & TCP_SYN) == 0
-            },
+            r matches Some(n) ==> n <= final(tx)@.len(),
     {
         let fin_off_cur: u32 = if self.fin_sent { 1 } else { 0 };
         let cur_my_seq = if self.state == TCP_SYN_RCVD {
@@ -1627,70 +1805,48 @@ impl TlsTcpConn {
         if (seg.flags & TCP_RST) != 0 {
             if seg.seq == self.rcv_nxt {
                 self.close_and_zeroize();
-                return Some(None);
+                return None;
             }
-            if seq_in_rcv_window(seg.seq, self.rcv_nxt) {
-                let n = self.write_challenge_ack(src_mac, my_mac, my_ip, ip_id, cur_my_seq, tx);
-                return Some(Some(n));
+            if !seq_in_rcv_window(seg.seq, self.rcv_nxt) {
+                return None;
             }
-            return Some(None);
         }
-        if (seg.flags & TCP_SYN) != 0 {
-            if self.state == TCP_SYN_RCVD
-                && (seg.flags & TCP_ACK) == 0
-                && seq_add(seg.seq, 1) == self.rcv_nxt
-            {
-                let n = self.write_syn_ack_retransmit(src_mac, my_mac, my_ip, ip_id, tx);
-                return Some(Some(n));
-            }
-            let n = self.write_challenge_ack(src_mac, my_mac, my_ip, ip_id, cur_my_seq, tx);
-            return Some(Some(n));
-        }
-        None
-    }
-
-    #[inline(never)]
-    fn send_rst_and_close(
-        &mut self,
-        src_mac: &[u8; 6],
-        my_mac: &[u8; 6],
-        my_ip: &[u8; 4],
-        ip_id: u16,
-        my_seq: u32,
-        tx: &mut [u8],
-    ) -> (n: usize)
-        requires
-            old(self).wf(),
-            old(tx)@.len() >= MIN_TX_BUF_LEN,
-        ensures
-            final(self).wf(),
-            final(tx)@.len() == old(tx)@.len(),
-            n <= final(tx)@.len(),
-    {
-        let empty: [u8; 0] = [];
-        let peer_ip = self.peer_ip;
-        let local_port = self.local_port;
-        let peer_port = self.peer_port;
-        let rcv_nxt = self.rcv_nxt;
-        self.close_and_zeroize();
-        write_tcp_ipv4_frame(
+        let is_syn_ack_retrans = (seg.flags & TCP_RST) == 0
+            && self.state == TCP_SYN_RCVD
+            && (seg.flags & TCP_ACK) == 0
+            && seq_add(seg.seq, 1) == self.rcv_nxt;
+        let seq = if is_syn_ack_retrans {
+            self.iss
+        } else {
+            cur_my_seq
+        };
+        let flags = if is_syn_ack_retrans {
+            TCP_SYN | TCP_ACK
+        } else {
+            TCP_ACK
+        };
+        let n = Self::write_conn_tcp_ctrl_frame(
             tx,
             src_mac,
             my_mac,
             my_ip,
-            &peer_ip,
+            &self.peer_ip,
+            self.peer_is_ipv6,
+            &self.local_ip6,
+            &self.peer_ip6,
             ip_id,
-            local_port,
-            peer_port,
-            my_seq,
-            rcv_nxt,
-            TCP_RST | TCP_ACK,
-            0,
-            false,
-            &empty,
-        )
+            self.local_port,
+            self.peer_port,
+            seq,
+            self.rcv_nxt,
+            flags,
+            TCP_ADV_WND,
+            is_syn_ack_retrans,
+        );
+        Some(n)
     }
 
+    #[inline(never)]
     fn handle_ack_and_keepalive<'a>(
         &mut self,
         content: &Content<'a>,
@@ -1702,7 +1858,7 @@ impl TlsTcpConn {
         ip_id: u16,
         seg: &TcpSegment<'_>,
         tx: &mut [u8],
-    ) -> (r: (bool, bool, bool, Option<usize>))
+    ) -> (r: Option<usize>)
         requires
             old(self).wf(),
             content.wf(),
@@ -1712,7 +1868,7 @@ impl TlsTcpConn {
         ensures
             final(self).wf(),
             final(tx)@.len() == old(tx)@.len(),
-            r.3 matches Some(n) ==> n <= final(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
     {
         let mut planned_ka = false;
         let mut hs_started = false;
@@ -1793,88 +1949,40 @@ impl TlsTcpConn {
                 }
                 if !ok {
                     let my_seq = self.tx_base_seq;
-                    let n = self.send_rst_and_close(src_mac, my_mac, my_ip, ip_id, my_seq, tx);
-                    return (false, hs_started, hs_resumed, Some(n));
+                    let peer_ip = self.peer_ip;
+                    let peer_is_ipv6 = self.peer_is_ipv6;
+                    let local_ip6 = self.local_ip6;
+                    let peer_ip6 = self.peer_ip6;
+                    let local_port = self.local_port;
+                    let peer_port = self.peer_port;
+                    let rcv_nxt = self.rcv_nxt;
+                    self.close_and_zeroize();
+                    let n = Self::write_conn_tcp_ctrl_frame(
+                        tx,
+                        src_mac,
+                        my_mac,
+                        my_ip,
+                        &peer_ip,
+                        peer_is_ipv6,
+                        &local_ip6,
+                        &peer_ip6,
+                        ip_id,
+                        local_port,
+                        peer_port,
+                        my_seq,
+                        rcv_nxt,
+                        TCP_RST | TCP_ACK,
+                        0,
+                        false,
+                    );
+                    self.last_seg_flags = ((hs_started as u8) << 1) | ((hs_resumed as u8) << 2);
+                    return Some(n);
                 }
             }
         }
-        (planned_ka, hs_started, hs_resumed, None)
-    }
-
-    #[inline(never)]
-    fn write_fin_ack_reply(
-        src_mac: &[u8; 6],
-        my_mac: &[u8; 6],
-        my_ip: &[u8; 4],
-        peer_ip: &[u8; 4],
-        ip_id: u16,
-        local_port: u16,
-        peer_port: u16,
-        my_seq: u32,
-        rcv_nxt: u32,
-        tx: &mut [u8],
-    ) -> (n: usize)
-        requires
-            old(tx)@.len() >= MIN_TX_BUF_LEN,
-        ensures
-            final(tx)@.len() == old(tx)@.len(),
-            n <= final(tx)@.len(),
-    {
-        let empty: [u8; 0] = [];
-        write_tcp_ipv4_frame(
-            tx,
-            src_mac,
-            my_mac,
-            my_ip,
-            peer_ip,
-            ip_id,
-            local_port,
-            peer_port,
-            my_seq,
-            rcv_nxt,
-            TCP_FIN | TCP_ACK,
-            TCP_ADV_WND,
-            false,
-            &empty,
-        )
-    }
-
-    #[inline(never)]
-    fn write_plain_ack_reply(
-        src_mac: &[u8; 6],
-        my_mac: &[u8; 6],
-        my_ip: &[u8; 4],
-        peer_ip: &[u8; 4],
-        ip_id: u16,
-        local_port: u16,
-        peer_port: u16,
-        my_seq: u32,
-        rcv_nxt: u32,
-        tx: &mut [u8],
-    ) -> (n: usize)
-        requires
-            old(tx)@.len() >= MIN_TX_BUF_LEN,
-        ensures
-            final(tx)@.len() == old(tx)@.len(),
-            n <= final(tx)@.len(),
-    {
-        let empty: [u8; 0] = [];
-        write_tcp_ipv4_frame(
-            tx,
-            src_mac,
-            my_mac,
-            my_ip,
-            peer_ip,
-            ip_id,
-            local_port,
-            peer_port,
-            my_seq,
-            rcv_nxt,
-            TCP_ACK,
-            TCP_ADV_WND,
-            false,
-            &empty,
-        )
+        self.last_seg_flags =
+            (planned_ka as u8) | ((hs_started as u8) << 1) | ((hs_resumed as u8) << 2);
+        None
     }
 
     #[inline(never)]
@@ -1900,106 +2008,96 @@ impl TlsTcpConn {
                 ==> (*final(self) == *old(self) && r is None),
     {
         let fin_seq = seq_add(seg.seq, seg.payload.len() as u32);
+        let peer_ip = self.peer_ip;
+        let peer_is_ipv6 = self.peer_is_ipv6;
+        let local_ip6 = self.local_ip6;
+        let peer_ip6 = self.peer_ip6;
+        let local_port = self.local_port;
+        let peer_port = self.peer_port;
+        let my_seq: u32;
+        let rcv_nxt: u32;
+        let flags: u8;
+
         if fin_seq != self.rcv_nxt {
-            if self.fin_sent && seq_add(fin_seq, 1) == self.rcv_nxt {
-                let my_seq = seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, 1));
-                let peer_ip = self.peer_ip;
-                let local_port = self.local_port;
-                let peer_port = self.peer_port;
-                let rcv_nxt = self.rcv_nxt;
+            if !(self.fin_sent && seq_add(fin_seq, 1) == self.rcv_nxt) {
+                return None;
+            }
+            my_seq = seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, 1));
+            rcv_nxt = self.rcv_nxt;
+            flags = TCP_ACK;
+            if self.fin_acked {
+                self.close_and_zeroize();
+            }
+        } else {
+            self.rcv_nxt = seq_add(self.rcv_nxt, 1);
+            self.peer_fin_rcvd = true;
+            if self.resp_ready && self.resp_keep_alive && self.tx_len <= 0x0b00_1000 - 24 {
+                self.resp_keep_alive = false;
+                self.tx_len = self.hs_len + self.http_enc_len + 24;
+                self.s_ap_seq = self.s_ap_seq_base + ((self.num_http_recs + 1) as u64);
+                self.keys.zeroize_client_app_keys();
+            }
+            if !self.resp_ready && self.tx_len == 0 {
+                let fin_off: u32 = if self.fin_sent { 1 } else { 0 };
+                my_seq = seq_add(self.tx_base_seq, fin_off);
+                rcv_nxt = self.rcv_nxt;
+                let send_fin = !self.fin_sent;
+                if send_fin {
+                    self.fin_sent = true;
+                    self.state = TCP_LAST_ACK;
+                    self.keys.zeroize_all();
+                    zeroize_64(&mut self.origin_verify_token_buf);
+                    zeroize_slice(&mut self.http_req_buf);
+                    self.has_origin_verify_token = false;
+                }
                 if self.fin_acked {
                     self.close_and_zeroize();
                 }
-                let empty: [u8; 0] = [];
-                let n = write_tcp_ipv4_frame(
-                    tx,
-                    src_mac,
-                    my_mac,
-                    my_ip,
-                    &peer_ip,
-                    ip_id,
-                    local_port,
-                    peer_port,
-                    my_seq,
-                    rcv_nxt,
-                    TCP_ACK,
-                    TCP_ADV_WND,
-                    false,
-                    &empty,
-                );
-                return Some(n);
-            }
-            return None;
-        }
-        self.rcv_nxt = seq_add(self.rcv_nxt, 1);
-        self.peer_fin_rcvd = true;
-        if self.resp_ready && self.resp_keep_alive && self.tx_len <= 0x0b00_1000 - 24 {
-            self.resp_keep_alive = false;
-            self.tx_len = self.hs_len + self.http_enc_len + 24;
-            self.s_ap_seq = self.s_ap_seq_base + ((self.num_http_recs + 1) as u64);
-            self.keys.zeroize_client_app_keys();
-        }
-        if !self.resp_ready && self.tx_len == 0 {
-            let fin_off: u32 = if self.fin_sent { 1 } else { 0 };
-            let my_seq = seq_add(self.tx_base_seq, fin_off);
-            let peer_ip = self.peer_ip;
-            let local_port = self.local_port;
-            let peer_port = self.peer_port;
-            let rcv_nxt = self.rcv_nxt;
-            let send_fin = !self.fin_sent;
-            if send_fin {
-                self.fin_sent = true;
-                self.state = TCP_LAST_ACK;
-                self.keys.zeroize_all();
-                zeroize_64(&mut self.origin_verify_token_buf);
-                zeroize_slice(&mut self.http_req_buf);
-                self.has_origin_verify_token = false;
-            }
-            if self.fin_acked {
-                self.close_and_zeroize();
-            }
-            let n = if send_fin {
-                Self::write_fin_ack_reply(
-                    src_mac, my_mac, my_ip, &peer_ip, ip_id, local_port, peer_port, my_seq,
-                    rcv_nxt, tx,
-                )
+                flags = if send_fin {
+                    TCP_FIN | TCP_ACK
+                } else {
+                    TCP_ACK
+                };
+            } else if self.tx_sent >= self.tx_len || self.fin_sent {
+                let fin_off: u32 = if self.fin_sent { 1 } else { 0 };
+                my_seq = seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, fin_off));
+                rcv_nxt = self.rcv_nxt;
+                let send_fin = !self.fin_sent;
+                if send_fin {
+                    self.fin_sent = true;
+                    self.state = TCP_LAST_ACK;
+                }
+                if self.fin_acked {
+                    self.close_and_zeroize();
+                }
+                flags = if send_fin {
+                    TCP_FIN | TCP_ACK
+                } else {
+                    TCP_ACK
+                };
             } else {
-                Self::write_plain_ack_reply(
-                    src_mac, my_mac, my_ip, &peer_ip, ip_id, local_port, peer_port, my_seq,
-                    rcv_nxt, tx,
-                )
-            };
-            return Some(n);
-        }
-        if self.tx_sent >= self.tx_len || self.fin_sent {
-            let fin_off: u32 = if self.fin_sent { 1 } else { 0 };
-            let my_seq = seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, fin_off));
-            let peer_ip = self.peer_ip;
-            let local_port = self.local_port;
-            let peer_port = self.peer_port;
-            let rcv_nxt = self.rcv_nxt;
-            let send_fin = !self.fin_sent;
-            if send_fin {
-                self.fin_sent = true;
-                self.state = TCP_LAST_ACK;
+                return None;
             }
-            if self.fin_acked {
-                self.close_and_zeroize();
-            }
-            let n = if send_fin {
-                Self::write_fin_ack_reply(
-                    src_mac, my_mac, my_ip, &peer_ip, ip_id, local_port, peer_port, my_seq,
-                    rcv_nxt, tx,
-                )
-            } else {
-                Self::write_plain_ack_reply(
-                    src_mac, my_mac, my_ip, &peer_ip, ip_id, local_port, peer_port, my_seq,
-                    rcv_nxt, tx,
-                )
-            };
-            return Some(n);
         }
-        None
+        let n = Self::write_conn_tcp_ctrl_frame(
+            tx,
+            src_mac,
+            my_mac,
+            my_ip,
+            &peer_ip,
+            peer_is_ipv6,
+            &local_ip6,
+            &peer_ip6,
+            ip_id,
+            local_port,
+            peer_port,
+            my_seq,
+            rcv_nxt,
+            flags,
+            TCP_ADV_WND,
+            false,
+        );
+        Some(n)
     }
 
     #[inline(never)]
@@ -2104,6 +2202,7 @@ impl TlsTcpConn {
         true
     }
 
+    #[inline(never)]
     fn handle_rx_payload<'a>(
         &mut self,
         content: &Content<'a>,
@@ -2114,8 +2213,10 @@ impl TlsTcpConn {
         my_ip: &[u8; 4],
         ip_id: u16,
         seg: &TcpSegment<'_>,
+        had_pending_tx: bool,
+        rx_progress_out: &mut bool,
         tx: &mut [u8],
-    ) -> (r: (bool, Option<usize>))
+    ) -> (r: Option<usize>)
         requires
             old(self).wf(),
             content.wf(),
@@ -2126,8 +2227,19 @@ impl TlsTcpConn {
         ensures
             final(self).wf(),
             final(tx)@.len() == old(tx)@.len(),
-            r.1 matches Some(n) ==> n <= final(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
     {
+        *rx_progress_out = false;
+        let peer_ip = self.peer_ip;
+        let peer_is_ipv6 = self.peer_is_ipv6;
+        let local_ip6 = self.local_ip6;
+        let peer_ip6 = self.peer_ip6;
+        let local_port = self.local_port;
+        let peer_port = self.peer_port;
+        let my_seq: u32;
+        let rcv_nxt: u32;
+        let flags: u8;
+        let window: u16;
         let already_rcvd = seq_sub(self.rcv_nxt, seg.seq) as usize;
         if already_rcvd < seg.payload.len() {
             let new_payload = &seg.payload[already_rcvd..];
@@ -2145,14 +2257,18 @@ impl TlsTcpConn {
                     | ((resumed as u8) << 2);
                 if !ok {
                     let f = self.last_seg_flags & !1u8;
-                    let my_seq = seq_add(self.tx_base_seq, self.tx_sent as u32);
-                    let n = self.send_rst_and_close(src_mac, my_mac, my_ip, ip_id, my_seq, tx);
+                    my_seq = seq_add(self.tx_base_seq, self.tx_sent as u32);
+                    rcv_nxt = self.rcv_nxt;
+                    flags = TCP_RST | TCP_ACK;
+                    window = 0;
+                    self.close_and_zeroize();
                     self.last_seg_flags = f;
-                    return (false, Some(n));
+                } else {
+                    let rx_progress =
+                        self.tls_stage != prev_stage || self.http_req_len > prev_http_req_len;
+                    *rx_progress_out = !had_pending_tx && rx_progress;
+                    return None;
                 }
-                let rx_progress =
-                    self.tls_stage != prev_stage || self.http_req_len > prev_http_req_len;
-                (rx_progress, None)
             } else if self.resp_keep_alive {
                 if self.rx_len <= TLS_RX_CAP
                     && new_payload.len() <= TLS_RX_CAP - self.rx_len
@@ -2160,24 +2276,46 @@ impl TlsTcpConn {
                     let copied = self.append_rx_payload(new_payload);
                     self.rcv_nxt = seq_add(self.rcv_nxt, copied as u32);
                 }
-                (false, None)
+                return None;
             } else if self.fin_sent && ((seg.flags & TCP_FIN) == 0 || self.peer_fin_rcvd) {
                 let f = self.last_seg_flags & !1u8;
-                let my_seq = seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, 1));
-                let n = self.send_rst_and_close(src_mac, my_mac, my_ip, ip_id, my_seq, tx);
+                my_seq = seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, 1));
+                rcv_nxt = self.rcv_nxt;
+                flags = TCP_RST | TCP_ACK;
+                window = 0;
+                self.close_and_zeroize();
                 self.last_seg_flags = f;
-                (false, Some(n))
             } else {
                 self.rcv_nxt = seq_add(self.rcv_nxt, new_payload.len() as u32);
-                (false, None)
+                return None;
             }
         } else {
             let fin_off: u32 = if self.fin_sent { 1 } else { 0 };
-            let my_seq = seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, fin_off));
-            let n = self.write_challenge_ack(src_mac, my_mac, my_ip, ip_id, my_seq, tx);
+            my_seq = seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, fin_off));
+            rcv_nxt = self.rcv_nxt;
+            flags = TCP_ACK;
+            window = TCP_ADV_WND;
             self.last_seg_flags = self.last_seg_flags & !1u8;
-            (false, Some(n))
         }
+        let n = Self::write_conn_tcp_ctrl_frame(
+            tx,
+            src_mac,
+            my_mac,
+            my_ip,
+            &peer_ip,
+            peer_is_ipv6,
+            &local_ip6,
+            &peer_ip6,
+            ip_id,
+            local_port,
+            peer_port,
+            my_seq,
+            rcv_nxt,
+            flags,
+            window,
+            false,
+        );
+        Some(n)
     }
 
     #[inline(never)]
@@ -2221,8 +2359,8 @@ impl TlsTcpConn {
         if self.state == TCP_CLOSED {
             return None;
         }
-        if let Some(early) = self.handle_rst_or_syn(src_mac, my_mac, my_ip, ip_id, &seg, tx) {
-            return early;
+        if (seg.flags & (TCP_RST | TCP_SYN)) != 0 {
+            return self.handle_rst_or_syn(src_mac, my_mac, my_ip, ip_id, &seg, tx);
         }
 
         if (seg.flags & TCP_ACK) == 0 {
@@ -2263,7 +2401,7 @@ impl TlsTcpConn {
             self.peer_mac = *src_mac;
             self.peer_wnd = seg.window;
 
-            let (jp0, hs0, hr0, early_rst) = self.handle_ack_and_keepalive(
+            if let Some(n) = self.handle_ack_and_keepalive(
                 content,
                 tls_cfg,
                 ticket_epoch_secs,
@@ -2273,10 +2411,7 @@ impl TlsTcpConn {
                 ip_id,
                 &seg,
                 tx,
-            );
-            self.last_seg_flags = (jp0 as u8) | ((hs0 as u8) << 1) | ((hr0 as u8) << 2);
-            if let Some(n) = early_rst {
-                self.last_seg_flags = self.last_seg_flags & !1u8;
+            ) {
                 return Some(n);
             }
             if self.state == TCP_CLOSED {
@@ -2292,7 +2427,7 @@ impl TlsTcpConn {
         // 2. Accumulate incoming TCP payload when in-order (including RFC 793 §3.3 overlapping
         //    coalesced retransmissions that start before `rcv_nxt` and extend past `rcv_nxt`).
         if seg.payload.len() > 0 {
-            let (prog, early_reply) = self.handle_rx_payload(
+            if let Some(n) = self.handle_rx_payload(
                 content,
                 tls_cfg,
                 ticket_epoch_secs,
@@ -2301,10 +2436,10 @@ impl TlsTcpConn {
                 my_ip,
                 ip_id,
                 &seg,
+                had_pending_tx,
+                &mut rx_progress,
                 tx,
-            );
-            rx_progress = !had_pending_tx && prog;
-            if let Some(n) = early_reply {
+            ) {
                 return Some(n);
             }
         }
@@ -2330,13 +2465,15 @@ impl TlsTcpConn {
         if seg.payload.len() > 0 {
             let fin_off: u32 = if self.fin_sent { 1 } else { 0 };
             let my_seq = seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, fin_off));
-            let empty: [u8; 0] = [];
-            let n = write_tcp_ipv4_frame(
+            let n = Self::write_conn_tcp_ctrl_frame(
                 tx,
                 src_mac,
                 my_mac,
                 my_ip,
                 &self.peer_ip,
+                self.peer_is_ipv6,
+                &self.local_ip6,
+                &self.peer_ip6,
                 ip_id,
                 self.local_port,
                 self.peer_port,
@@ -2345,7 +2482,6 @@ impl TlsTcpConn {
                 TCP_ACK,
                 TCP_ADV_WND,
                 false,
-                &empty,
             );
             return Some(n);
         }
@@ -2474,13 +2610,15 @@ impl TlsTcpConn {
             return None;
         }
         if self.state == TCP_SYN_RCVD {
-            let empty: [u8; 0] = [];
-            let n = write_tcp_ipv4_frame(
+            let n = Self::write_conn_tcp_ctrl_frame(
                 tx,
                 &self.peer_mac,
                 my_mac,
                 my_ip,
                 &self.peer_ip,
+                self.peer_is_ipv6,
+                &self.local_ip6,
+                &self.peer_ip6,
                 ip_id,
                 self.local_port,
                 self.peer_port,
@@ -2489,7 +2627,6 @@ impl TlsTcpConn {
                 TCP_SYN | TCP_ACK,
                 TCP_ADV_WND,
                 true,
-                &empty,
             );
             return Some(n);
         }
@@ -2525,13 +2662,15 @@ impl TlsTcpConn {
             return None;
         }
         let my_seq = seq_add(self.tx_base_seq, self.tx_len as u32);
-        let empty: [u8; 0] = [];
-        let n = write_tcp_ipv4_frame(
+        let n = Self::write_conn_tcp_ctrl_frame(
             tx,
             &self.peer_mac,
             my_mac,
             my_ip,
             &self.peer_ip,
+            self.peer_is_ipv6,
+            &self.local_ip6,
+            &self.peer_ip6,
             ip_id,
             self.local_port,
             self.peer_port,
@@ -2540,7 +2679,6 @@ impl TlsTcpConn {
             TCP_FIN | TCP_ACK,
             TCP_ADV_WND,
             false,
-            &empty,
         );
         Some(n)
     }

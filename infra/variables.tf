@@ -31,15 +31,27 @@ variable "tls_secret_id" {
 }
 
 variable "ping_source_cidrs" {
-  description = "CIDRs allowed to send ICMP Echo Requests to uws-origin for diagnostics."
+  description = "IPv4 and/or IPv6 CIDRs allowed to send ICMP/ICMPv6 Echo Requests to uws-origin for diagnostics (automatically partitioned into separate GCE firewall rules)."
   type        = list(string)
   default     = ["127.0.0.1/32"]
 }
 
 variable "https_source_cidrs" {
-  description = "CIDRs allowed to reach uws-origin on TCP 443 (defaults to 0.0.0.0/0 for direct serving; override via *.auto.tfvars.json for reverse-proxy/CDN edge CIDRs)."
+  description = "IPv4 and/or IPv6 CIDRs allowed to reach uws-origin on TCP 443 (defaults to 0.0.0.0/0 and ::/0 for direct serving; automatically partitioned into separate GCE firewall rules. Override via *.auto.tfvars.json for reverse-proxy/CDN edge CIDRs)."
   type        = list(string)
-  default     = ["0.0.0.0/0"]
+  default     = ["0.0.0.0/0", "::/0"]
+}
+
+variable "enable_ipv6" {
+  description = "Enable dual-stack external IPv6 on uws-us-central1 and uws-origin. Note: upgrading the subnetwork to IPV4_IPV6 is one-way in-place; reverting to IPV4_ONLY requires subnetwork recreation."
+  type        = bool
+  default     = true
+}
+
+variable "enable_public_ipv4" {
+  description = "Attach an external IPv4 access_config to uws-origin. Setting false with enable_ipv6 = true runs a $0/mo external-IP IPv6-only public origin using Private Google Access over internal IPv4 for boot and Secret Manager."
+  type        = bool
+  default     = true
 }
 
 variable "enable_serial_port" {

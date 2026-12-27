@@ -262,6 +262,7 @@ extern "sysv64" fn kernel_post_ebs(usable_bytes: u64, regions: usize) -> ! {
 
     let content = self_test::self_test_content(&CONTENT.0);
     self_test::self_test_http_tcp(&content);
+    self_test::self_test_ipv6(&content);
 
     arch::init_timer_interrupt();
     let nic = VirtioNet::init().expect("no virtio-net PCI device found");

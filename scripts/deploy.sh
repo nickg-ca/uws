@@ -40,8 +40,20 @@ cargo xtask image --release
 echo "=== 2. Applying OpenTofu infrastructure ==="
 infra/tofu.sh apply "$@"
 
-ORIGIN_IP="$(infra/tofu.sh output -raw origin_external_ip)"
-echo "=== uws-origin external IP: ${ORIGIN_IP} ==="
+ORIGIN_IP="$(infra/tofu.sh output -raw origin_external_ip 2>/dev/null || true)"
+[[ "$ORIGIN_IP" == "null" ]] && ORIGIN_IP=""
+ORIGIN_IPV6="$(infra/tofu.sh output -raw origin_external_ipv6 2>/dev/null || true)"
+[[ "$ORIGIN_IPV6" == "null" ]] && ORIGIN_IPV6=""
+
+if [[ -n "$ORIGIN_IP" && -n "$ORIGIN_IPV6" ]]; then
+  echo "=== uws-origin external IPs: IPv4=${ORIGIN_IP}, IPv6=${ORIGIN_IPV6} ==="
+elif [[ -n "$ORIGIN_IP" ]]; then
+  echo "=== uws-origin external IPv4: ${ORIGIN_IP} ==="
+elif [[ -n "$ORIGIN_IPV6" ]]; then
+  echo "=== uws-origin external IPv6: ${ORIGIN_IPV6} ==="
+else
+  echo "=== warning: uws-origin has no external IPv4 or IPv6 output ===" >&2
+fi
 
 ENABLED_VER="$(gcloud secrets versions list "$UWS_TLS_SECRET" \
   --project "$UWS_GCP_PROJECT" \
@@ -96,19 +108,38 @@ gcloud compute instances get-guest-attributes uws-origin \
   --project "$UWS_GCP_PROJECT" \
   --query-path="uws/" || true
 
+if [[ -n "$ORIGIN_IP" ]]; then
+  RESOLVE_ADDR="$ORIGIN_IP"
+  DISPLAY_ADDR="${ORIGIN_IP}:443"
+elif [[ -n "$ORIGIN_IPV6" ]]; then
+  RESOLVE_ADDR="[${ORIGIN_IPV6}]"
+  DISPLAY_ADDR="[${ORIGIN_IPV6}]:443"
+else
+  RESOLVE_ADDR=""
+  DISPLAY_ADDR=""
+fi
+
 if [[ -n "${UWS_WATCHDOG_PROBE_HOSTNAME:-}" ]]; then
   echo "=== 5. Verifying HTTPS response via https://${UWS_WATCHDOG_PROBE_HOSTNAME}/ ==="
   curl -fsSI --retry 4 --retry-delay 4 --retry-all-errors \
     -H "Accept-Encoding: br, gzip" \
     "https://${UWS_WATCHDOG_PROBE_HOSTNAME}/"
 elif [[ -z "${UWS_ORIGIN_VERIFY_TOKEN:-}" && -z "${UWS_ORIGIN_VERIFY_TOKEN_SECRET:-}" ]]; then
-  echo "=== 5. Verifying direct HTTPS response on https://${UWS_DOMAIN}/ (${ORIGIN_IP}:443) ==="
+  if [[ -z "$RESOLVE_ADDR" ]]; then
+    echo "error: no external IPv4 or IPv6 address available for direct HTTPS check" >&2
+    exit 1
+  fi
+  echo "=== 5. Verifying direct HTTPS response on https://${UWS_DOMAIN}/ (${DISPLAY_ADDR}) ==="
   curl -fsSI --retry 4 --retry-delay 3 --retry-all-errors \
-    --resolve "${UWS_DOMAIN}:443:${ORIGIN_IP}" \
+    --resolve "${UWS_DOMAIN}:443:${RESOLVE_ADDR}" \
     -H "Accept-Encoding: br, gzip" \
     "https://${UWS_DOMAIN}/"
 else
-  echo "=== 5. X-Origin-Verify authentication is enabled on ${ORIGIN_IP}:443; point your reverse proxy/CDN at https://${ORIGIN_IP} ==="
+  if [[ -n "$DISPLAY_ADDR" ]]; then
+    echo "=== 5. X-Origin-Verify authentication is enabled on ${DISPLAY_ADDR}; point your reverse proxy/CDN at https://${RESOLVE_ADDR} ==="
+  else
+    echo "=== 5. X-Origin-Verify authentication is enabled; no external IP output found ==="
+  fi
 fi
 
 echo "=== Deployment complete ==="

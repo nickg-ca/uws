@@ -32,6 +32,7 @@ global size_of usize == 8;
 
 } // verus!
 
+mod ipv6;
 mod l2_l3;
 mod pool;
 mod sm_install;
@@ -44,13 +45,19 @@ mod wire;
 pub use wire::{
     ARP_FRAME_LEN, ARP_HTYPE_ETHERNET, ARP_OP_REPLY, ARP_OP_REQUEST, ARP_PKT_LEN, DHCP_ACK,
     DHCP_CLIENT_PORT, DHCP_DISCOVER, DHCP_MAGIC_COOKIE, DHCP_MIN_LEN, DHCP_OFFER, DHCP_REQUEST,
-    DHCP_SERVER_PORT, ETH_HDR_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, HTTP_PORT, HTTPS_PORT,
-    ICMP_HDR_LEN, ICMP_TYPE_ECHO_REPLY, ICMP_TYPE_ECHO_REQUEST, IPV4_HDR_LEN, IPV4_PROTO_ICMP,
-    IPV4_PROTO_TCP, IPV4_PROTO_UDP, TCP_ACK, TCP_CLOSED, TCP_ESTABLISHED, TCP_FIN, TCP_FIN_WAIT_1,
-    TCP_FIN_WAIT_2, TCP_LAST_ACK, TCP_MIN_HDR_LEN, TCP_MSS, TCP_PSH, TCP_RST, TCP_SYN,
-    TCP_SYN_RCVD, UDP_HDR_LEN, checksum_accumulate, fold_checksum, internet_checksum, ipv4_eq,
-    mac_eq, read_ipv4_addr, read_mac, read_u16_be, read_u32_be, write_ipv4_addr, write_mac,
-    write_u16_be, write_u32_be,
+    DHCP_SERVER_PORT, DHCPV6_ADVERTISE, DHCPV6_CLIENT_PORT, DHCPV6_OPT_CLIENTID,
+    DHCPV6_OPT_ELAPSED_TIME, DHCPV6_OPT_IA_NA, DHCPV6_OPT_IAADDR, DHCPV6_OPT_SERVERID,
+    DHCPV6_OPT_STATUS_CODE, DHCPV6_REBIND, DHCPV6_RENEW, DHCPV6_REPLY, DHCPV6_REQUEST,
+    DHCPV6_SERVER_PORT, DHCPV6_SOLICIT, ETH_HDR_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6,
+    HTTP_PORT, HTTPS_PORT, ICMP_HDR_LEN, ICMP_TYPE_ECHO_REPLY, ICMP_TYPE_ECHO_REQUEST,
+    ICMPV6_TYPE_ECHO_REPLY, ICMPV6_TYPE_ECHO_REQUEST, ICMPV6_TYPE_NA, ICMPV6_TYPE_NS,
+    ICMPV6_TYPE_RA, ICMPV6_TYPE_RS, IPV4_HDR_LEN, IPV4_PROTO_ICMP, IPV4_PROTO_TCP, IPV4_PROTO_UDP,
+    IPV6_HDR_LEN, IPV6_PROTO_ICMPV6, NDP_OPT_SLLA, NDP_OPT_TLLA, TCP_ACK, TCP_CLOSED,
+    TCP_ESTABLISHED, TCP_FIN, TCP_FIN_WAIT_1, TCP_FIN_WAIT_2, TCP_LAST_ACK, TCP_MIN_HDR_LEN,
+    TCP_MSS, TCP_PSH, TCP_RST, TCP_SYN, TCP_SYN_RCVD, UDP_HDR_LEN, checksum_accumulate,
+    fold_checksum, internet_checksum, ipv4_eq, ipv6_eq, mac_eq, read_ipv4_addr, read_ipv6_addr,
+    read_mac, read_u16_be, read_u32_be, write_ipv4_addr, write_ipv6_addr, write_mac, write_u16_be,
+    write_u32_be,
 };
 #[cfg(verus_only)]
 pub use wire::{
@@ -68,6 +75,21 @@ pub use virtio::{
 };
 #[cfg(verus_only)]
 pub use virtio::{spec_clamp_mmio_len, spec_virtio_queue_layout_valid, virtio_notify_limit};
+
+pub use ipv6::{
+    DHCPV6_DUID_LL_LEN, DHCPV6_IAID, DHCPV6_REQUEST_FRAME_MAX_LEN, DHCPV6_SOLICIT_FRAME_LEN,
+    Dhcpv6Lease, IPV6_ALL_DHCP_RELAY_LL, IPV6_ALL_NODES_LL, IPV6_ALL_ROUTERS_LL,
+    IPV6_ICMP_ECHO_MAX_DATA, IPV6_PHASE_BOUND, IPV6_PHASE_DISCOVERING, IPV6_PHASE_REQUESTING,
+    Icmpv6Echo, Ipv6NetState, Ipv6Packet, MAC_ALL_DHCP_MCAST, MAC_ALL_NODES_MCAST,
+    MAC_ALL_ROUTERS_MCAST, NDP_FLAG_OVERRIDE, NDP_FLAG_SOLICITED, NDP_NA_FRAME_LEN,
+    NDP_RS_FRAME_LEN, NdpRa, apply_icmpv6_ra, derive_eui64_link_local, handle_icmpv6_ns,
+    ipv6_prefix_eq, ipv6_pseudo_header_sum, ipv6_upper_checksum, is_link_local_ipv6,
+    is_multicast_ipv6, is_unspecified_ipv6, is_valid_unicast_ipv6, mac_is_valid_unicast,
+    parse_dhcpv6_reply, parse_dhcpv6_reply_into, parse_icmpv6_ra, parse_icmpv6_ra_into,
+    solicited_node_mcast_mac, solicited_node_multicast, udp_ipv6_checksum, udp_ipv6_checksum_valid,
+    write_dhcpv6_client_frame, write_icmpv6_echo_reply_frame, write_icmpv6_na_frame,
+    write_icmpv6_rs_frame, write_ipv6_header,
+};
 
 pub use l2_l3::{
     ArpPacket, EthFrame, IcmpEcho, Ipv4Packet, write_arp_frame, write_arp_reply_into,
@@ -87,9 +109,10 @@ pub use udp::{
 pub use tcp::{
     CLIENT_OOO_MTU, CLIENT_OOO_SLOTS, CLIENT_OOO_WINDOW, ClientTcpAssembler, MAX_TLS_CONNS,
     OooSlot, TCP_ADV_WND, TCP_RCV_WND, TCP_SEND_WND, TLS_POOL_SIZE, TcpConn, TcpSegment,
-    compute_syn_cookie, is_valid_unicast_ipv4, seq_add, seq_in_rcv_window, seq_sub,
-    tcp_ipv4_checksum, tcp_ipv4_checksum_valid, verify_syn_cookie, write_closed_rst_reply,
-    write_tcp_ipv4_frame,
+    compute_syn_cookie, compute_syn_cookie_v6, is_valid_unicast_ipv4, seq_add, seq_in_rcv_window,
+    seq_sub, tcp_ipv4_checksum, tcp_ipv4_checksum_valid, tcp_ipv6_checksum,
+    tcp_ipv6_checksum_valid, verify_syn_cookie, verify_syn_cookie_v6, write_closed_rst_reply,
+    write_closed_rst_reply_v6, write_tcp_ipv4_frame, write_tcp_ipv6_frame,
 };
 #[cfg(verus_only)]
 pub use tcp::{spec_seq_add, spec_seq_sub};

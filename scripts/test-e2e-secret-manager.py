@@ -4,7 +4,7 @@ End-to-end QEMU test harness for boot-time Secret Manager `UWSTLS02` sync,
 hybrid `X25519MLKEM768` TLS 1.3, and fail-closed boot recovery
 (`local-stub-endpoints` feature -> SNI `uws.test`).
 
-Runs 6 isolated QEMU unikernel boots over a userspace virtual Ethernet switch
+Runs 7 isolated QEMU unikernel boots over a userspace virtual Ethernet switch
 connected via an OS-preconnected `socket.socketpair(AF_UNIX, SOCK_STREAM)` and
 QEMU `-netdev socket,id=n0,fd=<fd>` (avoiding any bind/listen/accept/connect
 handshake race or Unix path/sandbox restriction):
@@ -19,6 +19,11 @@ handshake race or Unix path/sandbox restriction):
   E. Staging-CA `UWSTLS02` bundle on production kernel -> fail-closed refusal,
      4 retries -> clean reset
   F. Outbound `X25519`-only fallback -> `UWSTLS02` boot sync -> HTTPS 200 OK
+  G. Dual-stack IPv6 serving: RS -> RA, stateful DHCPv6 (SOLICIT -> ADVERTISE
+     -> REQUEST -> REPLY), NDP (DAD NS -> Override-only NA, multicast NS ->
+     Solicited|Override NA, unicast NUD NS -> Solicited|Override NA), ICMPv6
+     Echo Request/Reply, and TCPv6 + TLS 1.3 + HTTP/1.1 keep-alive on both
+     link-local (`fe80::...`) and leased global unicast (`2001:db8:1::10`)
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ import base64
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import ipaddress
 import json
 import os
 import select
@@ -65,6 +71,44 @@ CLIENT_IP = bytes([10, 0, 2, 99])
 ROUTER_MAC = bytes([0x02, 0x00, 0x00, 0x00, 0x00, 0x02])
 CLIENT_MAC = bytes([0x02, 0x00, 0x00, 0x00, 0x00, 0x99])
 BCAST_MAC = bytes([0xFF] * 6)
+
+# IPv6 Scenario 7 constants
+ROUTER_LL_IP6 = ipaddress.IPv6Address("fe80::1").packed
+LEASED_IP6 = ipaddress.IPv6Address("2001:db8:1::10").packed
+CLIENT_GLOBAL_IP6 = ipaddress.IPv6Address("2001:db8:2::99").packed
+UNSPEC_IP6 = b"\x00" * 16
+ALL_NODES_IP6 = ipaddress.IPv6Address("ff02::1").packed
+ALL_ROUTERS_IP6 = ipaddress.IPv6Address("ff02::2").packed
+ALL_DHCP_IP6 = ipaddress.IPv6Address("ff02::1:2").packed
+MAC_ALL_NODES_MCAST = bytes([0x33, 0x33, 0x00, 0x00, 0x00, 0x01])
+MAC_ALL_ROUTERS_MCAST = bytes([0x33, 0x33, 0x00, 0x00, 0x00, 0x02])
+MAC_ALL_DHCP_MCAST = bytes([0x33, 0x33, 0x00, 0x01, 0x00, 0x02])
+DHCPV6_SERVER_DUID = bytes.fromhex("00030001") + ROUTER_MAC
+
+ICMPV6_ECHO_REQUEST = 128
+ICMPV6_ECHO_REPLY = 129
+ICMPV6_RS = 133
+ICMPV6_RA = 134
+ICMPV6_NS = 135
+ICMPV6_NA = 136
+NDP_OPT_SLLA = 1
+NDP_OPT_TLLA = 2
+NDP_FLAG_SOLICITED = 0x4000_0000
+NDP_FLAG_OVERRIDE = 0x2000_0000
+
+DHCPV6_SOLICIT = 1
+DHCPV6_ADVERTISE = 2
+DHCPV6_REQUEST = 3
+DHCPV6_RENEW = 5
+DHCPV6_REBIND = 6
+DHCPV6_REPLY = 7
+DHCPV6_OPT_CLIENTID = 1
+DHCPV6_OPT_SERVERID = 2
+DHCPV6_OPT_IA_NA = 3
+DHCPV6_OPT_IAADDR = 5
+DHCPV6_OPT_ELAPSED_TIME = 8
+DHCPV6_OPT_STATUS_CODE = 13
+DHCPV6_IAID = 1
 
 SPKI_P256_PREFIX = bytes.fromhex(
     "3059301306072a8648ce3d020106082a8648ce3d030107034200"
@@ -888,6 +932,328 @@ def seq_lt(a: int, b: int) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# IPv6 / ICMPv6 / NDP / DHCPv6 Wire Helpers (RFC 8200, RFC 4861, RFC 8415)
+# ---------------------------------------------------------------------------
+
+
+def derive_eui64_link_local(mac: bytes) -> bytes:
+    assert len(mac) == 6
+    return bytes(
+        [
+            0xFE,
+            0x80,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            mac[0] ^ 0x02,
+            mac[1],
+            mac[2],
+            0xFF,
+            0xFE,
+            mac[3],
+            mac[4],
+            mac[5],
+        ]
+    )
+
+
+def solicited_node_multicast(target: bytes) -> bytes:
+    assert len(target) == 16
+    return bytes(
+        [0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0xFF, target[13], target[14], target[15]]
+    )
+
+
+def solicited_node_mcast_mac(target: bytes) -> bytes:
+    assert len(target) == 16
+    return bytes([0x33, 0x33, 0xFF, target[13], target[14], target[15]])
+
+
+def transport_checksum_v6(
+    src_ip: bytes, dst_ip: bytes, next_header: int, payload: bytes
+) -> int:
+    assert len(src_ip) == 16 and len(dst_ip) == 16
+    pseudo = src_ip + dst_ip + struct.pack("!I3xB", len(payload), next_header)
+    return ones_complement_checksum(pseudo + payload)
+
+
+def build_ipv6(
+    src_ip: bytes,
+    dst_ip: bytes,
+    next_header: int,
+    payload: bytes,
+    hop_limit: int = 64,
+) -> bytes:
+    assert len(src_ip) == 16 and len(dst_ip) == 16
+    hdr = (
+        struct.pack("!IHBB", 0x60000000, len(payload), next_header, hop_limit)
+        + src_ip
+        + dst_ip
+    )
+    return hdr + payload
+
+
+def build_udp_ipv6_frame(
+    dst_mac: bytes,
+    src_mac: bytes,
+    src_ip: bytes,
+    dst_ip: bytes,
+    src_port: int,
+    dst_port: int,
+    payload: bytes,
+    hop_limit: int = 64,
+) -> bytes:
+    udp_len = 8 + len(payload)
+    udp_no_csum = struct.pack("!HHHH", src_port, dst_port, udp_len, 0) + payload
+    csum = transport_checksum_v6(src_ip, dst_ip, 17, udp_no_csum)
+    if csum == 0:
+        csum = 0xFFFF
+    udp = udp_no_csum[:6] + struct.pack("!H", csum) + payload
+    return build_eth(dst_mac, src_mac, 0x86DD, build_ipv6(src_ip, dst_ip, 17, udp, hop_limit))
+
+
+def build_tcp_ipv6_frame(
+    dst_mac: bytes,
+    src_mac: bytes,
+    src_ip: bytes,
+    dst_ip: bytes,
+    src_port: int,
+    dst_port: int,
+    seq: int,
+    ack: int,
+    flags: int,
+    payload: bytes = b"",
+    window: int = 32768,
+    mss: int | None = None,
+    hop_limit: int = 64,
+) -> bytes:
+    opts = struct.pack("!BBH", 2, 4, mss) if mss is not None else b""
+    hdr_words = (20 + len(opts)) // 4
+    tcp_no_csum = (
+        struct.pack(
+            "!HHIIBBHHH",
+            src_port,
+            dst_port,
+            seq & 0xFFFFFFFF,
+            ack & 0xFFFFFFFF,
+            hdr_words << 4,
+            flags,
+            window,
+            0,
+            0,
+        )
+        + opts
+        + payload
+    )
+    csum = transport_checksum_v6(src_ip, dst_ip, 6, tcp_no_csum)
+    tcp = tcp_no_csum[:16] + struct.pack("!H", csum) + tcp_no_csum[18:]
+    return build_eth(dst_mac, src_mac, 0x86DD, build_ipv6(src_ip, dst_ip, 6, tcp, hop_limit))
+
+
+def build_icmpv6_frame(
+    dst_mac: bytes,
+    src_mac: bytes,
+    src_ip: bytes,
+    dst_ip: bytes,
+    itype: int,
+    code: int,
+    body: bytes,
+    hop_limit: int = 255,
+) -> bytes:
+    icmp_no_csum = struct.pack("!BBH", itype, code, 0) + body
+    csum = transport_checksum_v6(src_ip, dst_ip, 58, icmp_no_csum)
+    icmp = struct.pack("!BBH", itype, code, csum) + body
+    return build_eth(dst_mac, src_mac, 0x86DD, build_ipv6(src_ip, dst_ip, 58, icmp, hop_limit))
+
+
+def build_ndp_ra_frame(
+    dst_mac: bytes,
+    src_mac: bytes,
+    src_ip: bytes,
+    dst_ip: bytes,
+    slla_mac: bytes,
+    router_lifetime: int = 1800,
+) -> bytes:
+    # Cur Hop Limit=64, Flags=0x80 (M=1 managed stateful DHCPv6), Router Lifetime, Reachable=0, Retrans=0
+    body = struct.pack("!BBHII", 64, 0x80, router_lifetime, 0, 0)
+    opt_slla = struct.pack("!BB", NDP_OPT_SLLA, 1) + slla_mac
+    return build_icmpv6_frame(
+        dst_mac, src_mac, src_ip, dst_ip, ICMPV6_RA, 0, body + opt_slla, hop_limit=255
+    )
+
+
+def build_ndp_ns_frame(
+    dst_mac: bytes,
+    src_mac: bytes,
+    src_ip: bytes,
+    dst_ip: bytes,
+    target_ip: bytes,
+    slla_mac: bytes | None = None,
+) -> bytes:
+    assert len(target_ip) == 16
+    body = b"\x00\x00\x00\x00" + target_ip
+    if slla_mac is not None:
+        assert len(slla_mac) == 6
+        body += struct.pack("!BB", NDP_OPT_SLLA, 1) + slla_mac
+    return build_icmpv6_frame(
+        dst_mac, src_mac, src_ip, dst_ip, ICMPV6_NS, 0, body, hop_limit=255
+    )
+
+
+def build_icmpv6_echo_request_frame(
+    dst_mac: bytes,
+    src_mac: bytes,
+    src_ip: bytes,
+    dst_ip: bytes,
+    echo_id: int,
+    echo_seq: int,
+    data: bytes,
+) -> bytes:
+    body = struct.pack("!HH", echo_id, echo_seq) + data
+    return build_icmpv6_frame(
+        dst_mac, src_mac, src_ip, dst_ip, ICMPV6_ECHO_REQUEST, 0, body, hop_limit=64
+    )
+
+
+def build_dhcpv6_reply_frame(
+    dst_mac: bytes,
+    src_mac: bytes,
+    src_ip: bytes,
+    dst_ip: bytes,
+    msg_type: int,
+    xid: bytes,
+    client_mac: bytes,
+    server_duid: bytes,
+    ia_addr: bytes,
+    preferred_secs: int = 3600,
+    valid_secs: int = 7200,
+    t1_secs: int = 1800,
+    t2_secs: int = 2880,
+) -> bytes:
+    assert len(xid) == 3 and len(client_mac) == 6 and len(ia_addr) == 16
+    client_duid = struct.pack("!HH", 3, 1) + client_mac
+    opt_clientid = struct.pack("!HH", DHCPV6_OPT_CLIENTID, len(client_duid)) + client_duid
+    opt_serverid = struct.pack("!HH", DHCPV6_OPT_SERVERID, len(server_duid)) + server_duid
+    opt_status = struct.pack("!HHH", DHCPV6_OPT_STATUS_CODE, 2, 0)
+    iaaddr_val = ia_addr + struct.pack("!II", preferred_secs, valid_secs) + opt_status
+    opt_iaaddr = struct.pack("!HH", DHCPV6_OPT_IAADDR, len(iaaddr_val)) + iaaddr_val
+    ia_na_val = struct.pack("!III", DHCPV6_IAID, t1_secs, t2_secs) + opt_iaaddr
+    opt_ia_na = struct.pack("!HH", DHCPV6_OPT_IA_NA, len(ia_na_val)) + ia_na_val
+    dhcp = bytes([msg_type]) + xid + opt_clientid + opt_serverid + opt_ia_na
+    return build_udp_ipv6_frame(
+        dst_mac, src_mac, src_ip, dst_ip, 547, 546, dhcp, hop_limit=64
+    )
+
+
+def parse_dhcpv6_client_msg(payload: bytes) -> dict[str, object] | None:
+    if len(payload) < 4:
+        return None
+    msg_type = payload[0]
+    xid = payload[1:4]
+    off = 4
+    client_duid = b""
+    server_duid = b""
+    has_elapsed = False
+    iaid = None
+    ia_addr = None
+    while off + 4 <= len(payload):
+        code, olen = struct.unpack("!HH", payload[off : off + 4])
+        voff = off + 4
+        if voff + olen > len(payload):
+            return None
+        val = payload[voff : voff + olen]
+        if code == DHCPV6_OPT_CLIENTID:
+            client_duid = val
+        elif code == DHCPV6_OPT_SERVERID:
+            server_duid = val
+        elif code == DHCPV6_OPT_ELAPSED_TIME and olen == 2:
+            has_elapsed = True
+        elif code == DHCPV6_OPT_IA_NA and olen >= 12:
+            iaid = struct.unpack("!I", val[:4])[0]
+            ioff = 12
+            while ioff + 4 <= len(val):
+                icode, ilen = struct.unpack("!HH", val[ioff : ioff + 4])
+                ivoff = ioff + 4
+                if ivoff + ilen > len(val):
+                    return None
+                if icode == DHCPV6_OPT_IAADDR and ilen >= 24:
+                    ia_addr = val[ivoff : ivoff + 16]
+                ioff = ivoff + ilen
+        off = voff + olen
+    return {
+        "msg_type": msg_type,
+        "xid": xid,
+        "client_duid": client_duid,
+        "server_duid": server_duid,
+        "has_elapsed_time": has_elapsed,
+        "iaid": iaid,
+        "ia_addr": ia_addr,
+    }
+
+
+def parse_http_response_end(buf: bytes) -> int | None:
+    """Return end offset of the first complete HTTP/1.1 response in `buf` (via Content-Length)."""
+    hdr_end = buf.find(b"\r\n\r\n")
+    if hdr_end < 0:
+        return None
+    cl = 0
+    for ln in buf[:hdr_end].split(b"\r\n")[1:]:
+        if b":" in ln:
+            k, v = ln.split(b":", 1)
+            if k.decode("ascii", errors="replace").strip().lower() == "content-length":
+                cl = int(v.decode("ascii", errors="replace").strip())
+                break
+    total = hdr_end + 4 + cl
+    if len(buf) < total:
+        return None
+    return total
+
+
+def verify_na_frame(
+    frame: bytes,
+    expected_dst_mac: bytes,
+    expected_src_mac: bytes,
+    expected_src_ip: bytes,
+    expected_dst_ip: bytes,
+    expected_target: bytes,
+    expected_flags: int,
+    expected_tlla: bytes,
+) -> None:
+    assert len(frame) >= 86, f"NA frame too short: {len(frame)}"
+    dst_mac = frame[0:6]
+    src_mac = frame[6:12]
+    ethertype = struct.unpack("!H", frame[12:14])[0]
+    assert ethertype == 0x86DD, f"expected IPv6 ethertype, got {ethertype:#x}"
+    assert dst_mac == expected_dst_mac, f"NA dst_mac {dst_mac.hex()} != {expected_dst_mac.hex()}"
+    assert src_mac == expected_src_mac, f"NA src_mac {src_mac.hex()} != {expected_src_mac.hex()}"
+    ip = frame[14:]
+    assert (ip[0] >> 4) == 6
+    plen = struct.unpack("!H", ip[4:6])[0]
+    nxt = ip[6]
+    hlim = ip[7]
+    src_ip = ip[8:24]
+    dst_ip = ip[24:40]
+    icmp = ip[40 : 40 + plen]
+    assert nxt == 58 and hlim == 255, f"NA next={nxt} hop_limit={hlim}"
+    assert src_ip == expected_src_ip, f"NA src_ip {src_ip.hex()} != {expected_src_ip.hex()}"
+    assert dst_ip == expected_dst_ip, f"NA dst_ip {dst_ip.hex()} != {expected_dst_ip.hex()}"
+    assert transport_checksum_v6(src_ip, dst_ip, 58, icmp) == 0, "NA ICMPv6 checksum invalid"
+    itype, code, _, flags = struct.unpack("!BBHI", icmp[:8])
+    assert itype == ICMPV6_NA and code == 0, f"unexpected ICMPv6 type={itype} code={code}"
+    assert flags == expected_flags, f"NA flags {flags:#x} != {expected_flags:#x}"
+    target = icmp[8:24]
+    assert target == expected_target, f"NA target {target.hex()} != {expected_target.hex()}"
+    assert len(icmp) >= 32 and icmp[24] == NDP_OPT_TLLA and icmp[25] == 1, (
+        f"NA missing valid TLLA option: {icmp[24:].hex()}"
+    )
+    tlla = icmp[26:32]
+    assert tlla == expected_tlla, f"NA TLLA {tlla.hex()} != {expected_tlla.hex()}"
+
+
+# ---------------------------------------------------------------------------
 # HTTP/1.1 Parsing & Formatting
 # ---------------------------------------------------------------------------
 
@@ -1448,7 +1814,7 @@ class OutboundTcpSession:
 
 @dataclass
 class InboundHttpsClient:
-    """Harness-initiated TCP + TLS 1.3 client connecting to guest 10.0.2.15:443."""
+    """Harness-initiated TCP + TLS 1.3 client connecting to guest :443 (IPv4 or IPv6)."""
 
     src_port: int
     sni_host: str
@@ -1467,6 +1833,16 @@ class InboundHttpsClient:
     hs_done: bool = False
     http_sent: bool = False
     resp_buf: bytearray = field(default_factory=bytearray)
+
+    # Optional IPv6 / keep-alive fields (unused by IPv4 Scenarios A-F)
+    is_ipv6: bool = False
+    src_ip: bytes = b""
+    dst_ip: bytes = b""
+    peer_mac: bytes = b""
+    http_reqs: list[bytes] = field(default_factory=list)
+    http_resps: list[bytes] = field(default_factory=list)
+    http_req_idx: int = 0
+    http_resp_off: int = 0
 
     tls_version: str = ""
     leaf_der: bytes = b""
@@ -1574,10 +1950,12 @@ class VirtualNetSwitch:
         stub_tls_ctx: ssl.SSLContext,
         backend: StubBackend,
         acme_tls_ctx: ssl.SSLContext | None = None,
+        enable_ipv6_server: bool = False,
     ) -> None:
         self.stub_tls_ctx = stub_tls_ctx
         self.acme_tls_ctx = acme_tls_ctx
         self.backend = backend
+        self.enable_ipv6_server = enable_ipv6_server
         self.guest_mac: bytes | None = None
         self.ip_id: int = 100
         self.negotiated_groups: list[int] = []
@@ -1587,6 +1965,18 @@ class VirtualNetSwitch:
         self._pending_inbound: list[InboundHttpsClient] = []
         self.raw_inbound_conns: dict[int, dict[str, Any]] = {}
         self._pending_raw_inbound: list[dict[str, Any]] = []
+
+        # IPv6 state (active when enable_ipv6_server=True)
+        self.ipv6_rs_seen = threading.Event()
+        self.ipv6_dhcp_bound_ev = threading.Event()
+        self.ipv6_events_ev = threading.Event()
+        self.ipv6_rs_frames: list[bytes] = []
+        self.ipv6_dhcp_msgs: list[int] = []
+        self.ipv6_na_frames: list[bytes] = []
+        self.ipv6_echo_replies: list[tuple[int, int, bytes, bytes, bytes]] = []
+        self.ipv6_inbound_conns: dict[tuple[bytes, int, bytes, int], InboundHttpsClient] = {}
+        self._pending_ipv6_inbound: list[InboundHttpsClient] = []
+
         self._lock = threading.Lock()
         self._wake_r, self._wake_w = os.pipe()
         os.set_blocking(self._wake_r, False)
@@ -1644,6 +2034,75 @@ class VirtualNetSwitch:
             raise TimeoutError(f"inbound HTTPS request timed out (state={cli.state})")
         if cli.error is not None:
             raise RuntimeError(f"inbound HTTPS failed: {cli.error}")
+        return cli
+
+    def send_frame_raw(self, frame: bytes) -> None:
+        self._send_frame(frame)
+        os.write(self._wake_w, b"f")
+
+    def wait_for_na(
+        self, start_idx: int, timeout: float = 5.0
+    ) -> bytes:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                if len(self.ipv6_na_frames) > start_idx:
+                    return self.ipv6_na_frames[start_idx]
+            if self.error is not None:
+                raise RuntimeError(f"VirtualNetSwitch failed waiting for NA: {self.error}") from self.error
+            self.ipv6_events_ev.wait(timeout=0.05)
+            self.ipv6_events_ev.clear()
+        raise TimeoutError(f"timed out waiting for ICMPv6 NA (start_idx={start_idx})")
+
+    def wait_for_echo_reply(
+        self, echo_id: int, echo_seq: int, timeout: float = 5.0
+    ) -> tuple[int, int, bytes, bytes, bytes]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                for entry in self.ipv6_echo_replies:
+                    if entry[0] == echo_id and entry[1] == echo_seq:
+                        return entry
+            if self.error is not None:
+                raise RuntimeError(f"VirtualNetSwitch failed waiting for Echo Reply: {self.error}") from self.error
+            self.ipv6_events_ev.wait(timeout=0.05)
+            self.ipv6_events_ev.clear()
+        raise TimeoutError(f"timed out waiting for ICMPv6 Echo Reply id={echo_id} seq={echo_seq}")
+
+    def run_inbound_https_v6(
+        self,
+        sni_host: str,
+        http_reqs: list[bytes],
+        client_ctx: ssl.SSLContext,
+        src_ip: bytes,
+        dst_ip: bytes,
+        peer_mac: bytes,
+        timeout: float = 15.0,
+    ) -> InboundHttpsClient:
+        assert len(http_reqs) >= 1
+        with self._lock:
+            port = self._next_cli_port
+            self._next_cli_port += 1
+            cli = InboundHttpsClient(
+                src_port=port,
+                sni_host=sni_host,
+                http_req=http_reqs[0],
+                client_ctx=client_ctx,
+                is_ipv6=True,
+                src_ip=src_ip,
+                dst_ip=dst_ip,
+                peer_mac=peer_mac,
+                http_reqs=list(http_reqs),
+            )
+            self._pending_ipv6_inbound.append(cli)
+        os.write(self._wake_w, b"c")
+        if not cli.done_event.wait(timeout=timeout):
+            raise TimeoutError(
+                f"inbound IPv6 HTTPS request timed out (state={cli.state}, "
+                f"hs_done={cli.hs_done}, req_idx={cli.http_req_idx}, resps={len(cli.http_resps)})"
+            )
+        if cli.error is not None:
+            raise RuntimeError(f"inbound IPv6 HTTPS failed: {cli.error}")
         return cli
 
     def open_raw_inbound_tcp(self, timeout: float = 20.0) -> dict[str, Any]:
@@ -1906,6 +2365,10 @@ class VirtualNetSwitch:
                     if not cli.done_event.is_set():
                         cli.error = str(exc)
                         cli.done_event.set()
+                for cli in list(self.ipv6_inbound_conns.values()) + self._pending_ipv6_inbound:
+                    if not cli.done_event.is_set():
+                        cli.error = str(exc)
+                        cli.done_event.set()
                 for rconn in list(self.raw_inbound_conns.values()) + self._pending_raw_inbound:
                     if rconn["error"] is None:
                         rconn["error"] = str(exc)
@@ -1921,6 +2384,8 @@ class VirtualNetSwitch:
             self._pending_inbound.clear()
             pending_raw = self._pending_raw_inbound[:]
             self._pending_raw_inbound.clear()
+            pending_v6 = self._pending_ipv6_inbound[:]
+            self._pending_ipv6_inbound.clear()
         for cli in pending:
             self.inbound_conns[cli.src_port] = cli
             cli.state = "SYN_SENT"
@@ -1959,6 +2424,25 @@ class VirtualNetSwitch:
             )
             rconn["snd_nxt"] = (rconn["snd_nxt"] + 1) & 0xFFFFFFFF
             self._send_frame(syn)
+        for cli in pending_v6:
+            key = (cli.src_ip, cli.src_port, cli.dst_ip, 443)
+            self.ipv6_inbound_conns[key] = cli
+            cli.state = "SYN_SENT"
+            syn = build_tcp_ipv6_frame(
+                self.guest_mac,
+                cli.peer_mac,
+                cli.src_ip,
+                cli.dst_ip,
+                cli.src_port,
+                443,
+                cli.snd_nxt,
+                0,
+                TCP_SYN,
+                b"",
+                mss=1220,
+            )
+            cli.snd_nxt = (cli.snd_nxt + 1) & 0xFFFFFFFF
+            self._send_frame(syn)
 
     def _handle_rx_frame(self, frame: bytes) -> None:
         if len(frame) < 14:
@@ -1973,6 +2457,367 @@ class VirtualNetSwitch:
             self._handle_arp(src_mac, payload)
         elif ethertype == 0x0800:
             self._handle_ipv4(src_mac, payload)
+        elif ethertype == 0x86DD and self.enable_ipv6_server:
+            self._handle_ipv6(frame, src_mac, payload)
+
+    def _send_tcp_v6_chunks(
+        self,
+        dst_mac: bytes,
+        src_mac: bytes,
+        src_ip: bytes,
+        dst_ip: bytes,
+        src_port: int,
+        dst_port: int,
+        seq: int,
+        ack: int,
+        data: bytes,
+    ) -> int:
+        off = 0
+        while off < len(data):
+            chunk = data[off : off + 1220]
+            off += len(chunk)
+            frame = build_tcp_ipv6_frame(
+                dst_mac,
+                src_mac,
+                src_ip,
+                dst_ip,
+                src_port,
+                dst_port,
+                seq,
+                ack,
+                TCP_ACK | TCP_PSH,
+                chunk,
+            )
+            self._send_frame(frame)
+            seq = (seq + len(chunk)) & 0xFFFFFFFF
+        return seq
+
+    def _handle_ipv6(self, frame: bytes, src_mac: bytes, ip: bytes) -> None:
+        if len(ip) < 40 or (ip[0] >> 4) != 6:
+            return
+        plen = struct.unpack("!H", ip[4:6])[0]
+        nxt = ip[6]
+        hlim = ip[7]
+        src_ip = ip[8:24]
+        dst_ip = ip[24:40]
+        if 40 + plen > len(ip):
+            return
+        body = ip[40 : 40 + plen]
+
+        if nxt == 58:
+            self._handle_icmpv6(frame, src_mac, src_ip, dst_ip, hlim, body)
+        elif nxt == 17:
+            self._handle_udp_v6(src_mac, src_ip, dst_ip, body)
+        elif nxt == 6:
+            self._handle_tcp_v6(src_mac, src_ip, dst_ip, body)
+
+    def _handle_icmpv6(
+        self,
+        frame: bytes,
+        src_mac: bytes,
+        src_ip: bytes,
+        dst_ip: bytes,
+        hop_limit: int,
+        icmp: bytes,
+    ) -> None:
+        if len(icmp) < 4:
+            return
+        itype = icmp[0]
+        if itype == ICMPV6_RS and hop_limit == 255 and dst_ip == ALL_ROUTERS_IP6:
+            if transport_checksum_v6(src_ip, dst_ip, 58, icmp) != 0:
+                return
+            with self._lock:
+                self.ipv6_rs_frames.append(frame)
+            self.ipv6_rs_seen.set()
+            return
+        if itype == ICMPV6_NA:
+            with self._lock:
+                self.ipv6_na_frames.append(frame)
+            self.ipv6_events_ev.set()
+            return
+        if itype == ICMPV6_ECHO_REPLY and len(icmp) >= 8:
+            if transport_checksum_v6(src_ip, dst_ip, 58, icmp) != 0:
+                return
+            echo_id, echo_seq = struct.unpack("!HH", icmp[4:8])
+            with self._lock:
+                self.ipv6_echo_replies.append((echo_id, echo_seq, icmp[8:], src_ip, dst_ip))
+            self.ipv6_events_ev.set()
+
+    def _handle_udp_v6(
+        self, src_mac: bytes, src_ip: bytes, dst_ip: bytes, udp: bytes
+    ) -> None:
+        if len(udp) < 8:
+            return
+        sport, dport, ulen, csum = struct.unpack("!HHHH", udp[:8])
+        if csum == 0 or ulen < 8 or ulen > len(udp):
+            return
+        if transport_checksum_v6(src_ip, dst_ip, 17, udp[:ulen]) != 0:
+            return
+        data = udp[8:ulen]
+        if sport == 546 and dport == 547 and dst_ip == ALL_DHCP_IP6:
+            self._handle_dhcpv6(src_mac, src_ip, data)
+
+    def _handle_dhcpv6(self, guest_mac: bytes, guest_ll: bytes, payload: bytes) -> None:
+        msg = parse_dhcpv6_client_msg(payload)
+        if msg is None:
+            return
+        msg_type = msg["msg_type"]
+        xid = msg["xid"]
+        assert isinstance(msg_type, int) and isinstance(xid, bytes)
+        assert msg["has_elapsed_time"], "DHCPv6 client message missing ELAPSED_TIME Option 8"
+        assert msg["iaid"] == DHCPV6_IAID, f"unexpected DHCPv6 IAID: {msg['iaid']!r}"
+        expected_duid = struct.pack("!HH", 3, 1) + guest_mac
+        assert msg["client_duid"] == expected_duid, (
+            f"unexpected DHCPv6 CLIENTID: {msg['client_duid']!r}"
+        )
+        with self._lock:
+            self.ipv6_dhcp_msgs.append(msg_type)
+        if msg_type == DHCPV6_SOLICIT:
+            adv = build_dhcpv6_reply_frame(
+                guest_mac,
+                ROUTER_MAC,
+                ROUTER_LL_IP6,
+                guest_ll,
+                DHCPV6_ADVERTISE,
+                xid,
+                guest_mac,
+                DHCPV6_SERVER_DUID,
+                LEASED_IP6,
+            )
+            self._send_frame(adv)
+        elif msg_type == DHCPV6_REQUEST:
+            assert msg["server_duid"] == DHCPV6_SERVER_DUID, "DHCPv6 REQUEST wrong SERVERID"
+            assert msg["ia_addr"] == LEASED_IP6, "DHCPv6 REQUEST wrong IAADDR"
+            rep = build_dhcpv6_reply_frame(
+                guest_mac,
+                ROUTER_MAC,
+                ROUTER_LL_IP6,
+                guest_ll,
+                DHCPV6_REPLY,
+                xid,
+                guest_mac,
+                DHCPV6_SERVER_DUID,
+                LEASED_IP6,
+            )
+            self._send_frame(rep)
+            self.ipv6_dhcp_bound_ev.set()
+
+    def _handle_tcp_v6(
+        self, guest_mac: bytes, src_ip: bytes, dst_ip: bytes, tcp: bytes
+    ) -> None:
+        if len(tcp) < 20:
+            return
+        if transport_checksum_v6(src_ip, dst_ip, 6, tcp) != 0:
+            return
+        sport, dport, seq, ack, doff_raw, flags, _, _, _ = struct.unpack(
+            "!HHIIBBHHH", tcp[:20]
+        )
+        doff = (doff_raw >> 4) * 4
+        if doff < 20 or doff > len(tcp):
+            return
+        payload = tcp[doff:]
+        key = (dst_ip, dport, src_ip, sport)
+        cli = self.ipv6_inbound_conns.get(key)
+        if cli is not None:
+            self._drive_inbound_tcp_v6(cli, seq, ack, flags, payload)
+
+    def _drive_inbound_tcp_v6(
+        self,
+        cli: InboundHttpsClient,
+        seq: int,
+        ack: int,
+        flags: int,
+        payload: bytes,
+    ) -> None:
+        assert self.guest_mac is not None
+        assert cli.ssl_obj is not None and cli.in_bio is not None and cli.out_bio is not None
+        if flags & TCP_RST:
+            cli.error = "received TCPv6 RST from guest"
+            cli.state = "CLOSED"
+            cli.done_event.set()
+            return
+
+        if cli.state == "SYN_SENT":
+            if (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) and ack == cli.snd_nxt:
+                cli.rcv_nxt = (seq + 1) & 0xFFFFFFFF
+                cli.state = "ESTABLISHED"
+                try:
+                    cli.ssl_obj.do_handshake()
+                    cli.hs_done = True
+                except ssl.SSLWantReadError:
+                    pass
+                out_tls = cli.out_bio.read()
+                if out_tls:
+                    cli.snd_nxt = self._send_tcp_v6_chunks(
+                        self.guest_mac,
+                        cli.peer_mac,
+                        cli.src_ip,
+                        cli.dst_ip,
+                        cli.src_port,
+                        443,
+                        cli.snd_nxt,
+                        cli.rcv_nxt,
+                        out_tls,
+                    )
+                else:
+                    ack_frame = build_tcp_ipv6_frame(
+                        self.guest_mac,
+                        cli.peer_mac,
+                        cli.src_ip,
+                        cli.dst_ip,
+                        cli.src_port,
+                        443,
+                        cli.snd_nxt,
+                        cli.rcv_nxt,
+                        TCP_ACK,
+                    )
+                    self._send_frame(ack_frame)
+            return
+
+        new_data = bytearray()
+        got_fin = False
+        if len(payload) > 0:
+            if seq == cli.rcv_nxt:
+                new_data.extend(payload)
+                cli.rcv_nxt = (cli.rcv_nxt + len(payload)) & 0xFFFFFFFF
+                while cli.rcv_nxt in cli.ooo:
+                    nxt_chunk, nxt_fin = cli.ooo.pop(cli.rcv_nxt)
+                    new_data.extend(nxt_chunk)
+                    cli.rcv_nxt = (cli.rcv_nxt + len(nxt_chunk)) & 0xFFFFFFFF
+                    if nxt_fin:
+                        cli.rcv_nxt = (cli.rcv_nxt + 1) & 0xFFFFFFFF
+                        got_fin = True
+            elif seq_lt(cli.rcv_nxt, seq):
+                cli.ooo[seq] = (payload, bool(flags & TCP_FIN))
+        if (flags & TCP_FIN) and ((seq + len(payload)) & 0xFFFFFFFF) == cli.rcv_nxt:
+            cli.rcv_nxt = (cli.rcv_nxt + 1) & 0xFFFFFFFF
+            got_fin = True
+
+        if new_data:
+            cli.in_bio.write(bytes(new_data))
+            if not cli.hs_done:
+                try:
+                    cli.ssl_obj.do_handshake()
+                    cli.hs_done = True
+                    cli.tls_version = cli.ssl_obj.version() or ""
+                    cli.leaf_der = cli.ssl_obj.getpeercert(binary_form=True) or b""
+                except ssl.SSLWantReadError:
+                    pass
+                except ssl.SSLError as exc:
+                    cli.error = f"TLSv6 handshake error: {exc}"
+                    cli.state = "CLOSED"
+                    cli.done_event.set()
+                    return
+
+            if cli.hs_done:
+                # Send next queued HTTP request if none is currently in flight.
+                reqs = cli.http_reqs or [cli.http_req]
+                if cli.http_req_idx == 0 and not cli.http_sent:
+                    cli.http_sent = True
+                    cli.ssl_obj.write(reqs[0])
+                    cli.http_req_idx = 1
+
+                while True:
+                    try:
+                        pt = cli.ssl_obj.read(65536)
+                    except (ssl.SSLWantReadError, ssl.SSLZeroReturnError):
+                        break
+                    if not pt:
+                        break
+                    cli.resp_buf.extend(pt)
+
+                # Check for completed HTTP/1.1 responses (supports keep-alive).
+                while True:
+                    rem_buf = bytes(cli.resp_buf[cli.http_resp_off :])
+                    end_rel = parse_http_response_end(rem_buf)
+                    if end_rel is None:
+                        break
+                    cli.http_resps.append(rem_buf[:end_rel])
+                    cli.http_resp_off += end_rel
+
+                if len(cli.http_resps) >= len(reqs):
+                    # All expected responses received; send close_notify + FIN.
+                    try:
+                        cli.ssl_obj.unwrap()
+                    except (ssl.SSLWantReadError, ssl.SSLError):
+                        pass
+                    out_tls = cli.out_bio.read()
+                    if out_tls:
+                        cli.snd_nxt = self._send_tcp_v6_chunks(
+                            self.guest_mac,
+                            cli.peer_mac,
+                            cli.src_ip,
+                            cli.dst_ip,
+                            cli.src_port,
+                            443,
+                            cli.snd_nxt,
+                            cli.rcv_nxt,
+                            out_tls,
+                        )
+                    cli.state = "CLOSED"
+                    fin_frame = build_tcp_ipv6_frame(
+                        self.guest_mac,
+                        cli.peer_mac,
+                        cli.src_ip,
+                        cli.dst_ip,
+                        cli.src_port,
+                        443,
+                        cli.snd_nxt,
+                        cli.rcv_nxt,
+                        TCP_FIN | TCP_ACK,
+                    )
+                    self._send_frame(fin_frame)
+                    cli.done_event.set()
+                    return
+
+                if len(cli.http_resps) == cli.http_req_idx and cli.http_req_idx < len(reqs):
+                    cli.ssl_obj.write(reqs[cli.http_req_idx])
+                    cli.http_req_idx += 1
+
+        out_tls = cli.out_bio.read()
+        if out_tls:
+            cli.snd_nxt = self._send_tcp_v6_chunks(
+                self.guest_mac,
+                cli.peer_mac,
+                cli.src_ip,
+                cli.dst_ip,
+                cli.src_port,
+                443,
+                cli.snd_nxt,
+                cli.rcv_nxt,
+                out_tls,
+            )
+        elif new_data or got_fin:
+            ack_frame = build_tcp_ipv6_frame(
+                self.guest_mac,
+                cli.peer_mac,
+                cli.src_ip,
+                cli.dst_ip,
+                cli.src_port,
+                443,
+                cli.snd_nxt,
+                cli.rcv_nxt,
+                TCP_ACK,
+            )
+            self._send_frame(ack_frame)
+
+        if got_fin and not cli.done_event.is_set():
+            if not cli.http_resps and cli.resp_buf:
+                cli.http_resps.append(bytes(cli.resp_buf))
+            cli.state = "CLOSED"
+            fin_frame = build_tcp_ipv6_frame(
+                self.guest_mac,
+                cli.peer_mac,
+                cli.src_ip,
+                cli.dst_ip,
+                cli.src_port,
+                443,
+                cli.snd_nxt,
+                cli.rcv_nxt,
+                TCP_FIN | TCP_ACK,
+            )
+            self._send_frame(fin_frame)
+            cli.done_event.set()
 
     def _handle_arp(self, src_mac: bytes, arp: bytes) -> None:
         if len(arp) < 28:
@@ -3368,6 +4213,216 @@ def run_all_scenarios(
             sw.stop()
             qemu.stop()
         print("[PASS] Scenario F")
+
+        # Scenario 7 (G): Dual-stack IPv6 serving (RS -> RA, DHCPv6, NDP, Echo, TCPv6 TLS 1.3 + keep-alive)
+        print("=== Scenario 7: Dual-stack IPv6 serving ===")
+        backend_g = StubBackend(
+            openssl_bin=openssl_bin,
+            work_dir=work_dir,
+            scenario_name="G",
+            sm_access_status=200,
+            sm_access_body=sm_body_a,
+        )
+        qemu = QemuSession(esp_dir, ovmf_path, work_dir, legacy_virtio=legacy_virtio)
+        qemu.start()
+        sw = VirtualNetSwitch(
+            qemu.host_sock,
+            stub_tls_ctx,
+            backend_g,
+            acme_tls_ctx=acme_p256_tls_ctx,
+            enable_ipv6_server=True,
+        )
+        sw.start()
+        try:
+            qemu.wait_for_log("loaded Let's Encrypt certificate chain from Secret Manager", timeout=45.0)
+            qemu.wait_for_log("uws: GCE guest-attribute uws/status=booted updated", timeout=15.0)
+            assert sw.guest_mac is not None, "guest MAC not learned"
+            guest_mac = sw.guest_mac
+            guest_ll = derive_eui64_link_local(guest_mac)
+
+            # 1. Router Solicitation -> Router Advertisement (hop_limit = 255, SLLA = ROUTER_MAC)
+            assert sw.ipv6_rs_seen.wait(timeout=15.0), "timed out waiting for ICMPv6 Router Solicitation"
+            with sw._lock:
+                rs_frame = sw.ipv6_rs_frames[0]
+            assert rs_frame[0:6] == MAC_ALL_ROUTERS_MCAST, f"RS dst_mac unexpected: {rs_frame[0:6].hex()}"
+            assert rs_frame[6:12] == guest_mac, "RS src_mac mismatch"
+            assert rs_frame[14 + 8 : 14 + 24] == guest_ll, "RS src_ip != EUI-64 link-local"
+            ra_frame = build_ndp_ra_frame(
+                guest_mac,
+                ROUTER_MAC,
+                ROUTER_LL_IP6,
+                guest_ll,
+                ROUTER_MAC,
+                router_lifetime=1800,
+            )
+            sw.send_frame_raw(ra_frame)
+            print("  [PASS] ipv6 (1) RS -> RA")
+
+            # 2. Stateful DHCPv6 (SOLICIT -> ADVERTISE -> REQUEST -> REPLY)
+            assert sw.ipv6_dhcp_bound_ev.wait(timeout=20.0), (
+                f"timed out waiting for DHCPv6 BOUND (msgs={sw.ipv6_dhcp_msgs})"
+            )
+            with sw._lock:
+                dhcp_msgs = list(sw.ipv6_dhcp_msgs)
+            assert DHCPV6_SOLICIT in dhcp_msgs and DHCPV6_REQUEST in dhcp_msgs, (
+                f"expected SOLICIT and REQUEST in DHCPv6 exchange, got {dhcp_msgs}"
+            )
+            print(f"  [PASS] ipv6 (2) DHCPv6 IA_NA lease bound (msgs={dhcp_msgs})")
+
+            # 3. ICMPv6 Neighbor Discovery (all 3 RFC 4861 §7.1.1 / §7.2.4 cases)
+            sn_ll = solicited_node_multicast(guest_ll)
+            sn_ll_mac = solicited_node_mcast_mac(guest_ll)
+            sn_gl = solicited_node_multicast(LEASED_IP6)
+            sn_gl_mac = solicited_node_mcast_mac(LEASED_IP6)
+
+            # (3a) DAD NS (src == ::, NO SLLA) -> NA to ff02::1 (33:33:00:00:00:01), Override ONLY (S == 0)
+            with sw._lock:
+                na_idx = len(sw.ipv6_na_frames)
+            dad_ns = build_ndp_ns_frame(
+                sn_ll_mac, ROUTER_MAC, UNSPEC_IP6, sn_ll, guest_ll, slla_mac=None
+            )
+            sw.send_frame_raw(dad_ns)
+            na_dad = sw.wait_for_na(na_idx, timeout=5.0)
+            verify_na_frame(
+                na_dad,
+                MAC_ALL_NODES_MCAST,
+                guest_mac,
+                guest_ll,
+                ALL_NODES_IP6,
+                guest_ll,
+                NDP_FLAG_OVERRIDE,
+                guest_mac,
+            )
+
+            # (3b) Multicast NS (src == fe80::1, SLLA == ROUTER_MAC) -> unicast NA, Solicited | Override
+            with sw._lock:
+                na_idx = len(sw.ipv6_na_frames)
+            mcast_ns = build_ndp_ns_frame(
+                sn_ll_mac, ROUTER_MAC, ROUTER_LL_IP6, sn_ll, guest_ll, slla_mac=ROUTER_MAC
+            )
+            sw.send_frame_raw(mcast_ns)
+            na_mcast = sw.wait_for_na(na_idx, timeout=5.0)
+            verify_na_frame(
+                na_mcast,
+                ROUTER_MAC,
+                guest_mac,
+                guest_ll,
+                ROUTER_LL_IP6,
+                guest_ll,
+                NDP_FLAG_SOLICITED | NDP_FLAG_OVERRIDE,
+                guest_mac,
+            )
+
+            # (3c) Unicast NUD NS (src == fe80::1, dst == guest_ll, NO SLLA) -> unicast NA, Solicited | Override
+            with sw._lock:
+                na_idx = len(sw.ipv6_na_frames)
+            nud_ns = build_ndp_ns_frame(
+                guest_mac, ROUTER_MAC, ROUTER_LL_IP6, guest_ll, guest_ll, slla_mac=None
+            )
+            sw.send_frame_raw(nud_ns)
+            na_nud = sw.wait_for_na(na_idx, timeout=5.0)
+            verify_na_frame(
+                na_nud,
+                ROUTER_MAC,
+                guest_mac,
+                guest_ll,
+                ROUTER_LL_IP6,
+                guest_ll,
+                NDP_FLAG_SOLICITED | NDP_FLAG_OVERRIDE,
+                guest_mac,
+            )
+
+            # (3d) Multicast NS for leased global unicast 2001:db8:1::10
+            with sw._lock:
+                na_idx = len(sw.ipv6_na_frames)
+            mcast_ns_gl = build_ndp_ns_frame(
+                sn_gl_mac, ROUTER_MAC, ROUTER_LL_IP6, sn_gl, LEASED_IP6, slla_mac=ROUTER_MAC
+            )
+            sw.send_frame_raw(mcast_ns_gl)
+            na_gl = sw.wait_for_na(na_idx, timeout=5.0)
+            verify_na_frame(
+                na_gl,
+                ROUTER_MAC,
+                guest_mac,
+                LEASED_IP6,
+                ROUTER_LL_IP6,
+                LEASED_IP6,
+                NDP_FLAG_SOLICITED | NDP_FLAG_OVERRIDE,
+                guest_mac,
+            )
+            print("  [PASS] ipv6 (3) NDP (DAD Override-only, multicast NS, unicast NUD, global NS)")
+
+            # 4. ICMPv6 Echo Request (128) -> Echo Reply (129)
+            echo_payload = b"uws-ipv6-echo-check-0123456789"
+            sw.send_frame_raw(
+                build_icmpv6_echo_request_frame(
+                    guest_mac, ROUTER_MAC, ROUTER_LL_IP6, guest_ll, 0x1234, 1, echo_payload
+                )
+            )
+            eid, eseq, edata, esrc, edst = sw.wait_for_echo_reply(0x1234, 1, timeout=5.0)
+            assert (eid, eseq, edata, esrc, edst) == (0x1234, 1, echo_payload, guest_ll, ROUTER_LL_IP6), (
+                f"link-local Echo Reply mismatch: id={eid:#x} seq={eseq} data={edata!r}"
+            )
+            sw.send_frame_raw(
+                build_icmpv6_echo_request_frame(
+                    guest_mac, ROUTER_MAC, CLIENT_GLOBAL_IP6, LEASED_IP6, 0x5678, 2, echo_payload
+                )
+            )
+            eid2, eseq2, edata2, esrc2, edst2 = sw.wait_for_echo_reply(0x5678, 2, timeout=5.0)
+            assert (eid2, eseq2, edata2, esrc2, edst2) == (0x5678, 2, echo_payload, LEASED_IP6, CLIENT_GLOBAL_IP6), (
+                f"global Echo Reply mismatch: id={eid2:#x} seq={eseq2} data={edata2!r}"
+            )
+            print("  [PASS] ipv6 (4) ICMPv6 Echo Request/Reply (link-local & global)")
+
+            # 5. TCPv6 + TLS 1.3 + HTTP/1.1 GET / on link-local fe80::...
+            req_close = (
+                f"GET / HTTP/1.1\r\nHost: {DOMAIN}\r\n"
+                f"X-Origin-Verify: {ORIGIN_VERIFY_TOKEN}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            cli_ll = sw.run_inbound_https_v6(
+                DOMAIN,
+                [req_close],
+                client_ca_ctx,
+                src_ip=ROUTER_LL_IP6,
+                dst_ip=guest_ll,
+                peer_mac=ROUTER_MAC,
+            )
+            assert cli_ll.tls_version == "TLSv1.3", f"unexpected LL TLS version: {cli_ll.tls_version}"
+            assert len(cli_ll.http_resps) == 1 and cli_ll.http_resps[0].startswith(b"HTTP/1.1 200 OK\r\n"), (
+                f"LL IPv6 HTTPS unexpected response: {cli_ll.http_resps!r}"
+            )
+            assert b"<!doctype html>" in cli_ll.http_resps[0].lower()
+            print("  [PASS] ipv6 (5) link-local TCPv6 + TLS 1.3 + HTTP 200 OK")
+
+            # 6. TCPv6 + TLS 1.3 + HTTP/1.1 keep-alive (2 requests on 1 connection) on leased global 2001:db8:1::10
+            req_ka = (
+                f"GET / HTTP/1.1\r\nHost: {DOMAIN}\r\n"
+                f"X-Origin-Verify: {ORIGIN_VERIFY_TOKEN}\r\n"
+                f"Connection: keep-alive\r\n\r\n"
+            ).encode("ascii")
+            cli_gl = sw.run_inbound_https_v6(
+                DOMAIN,
+                [req_ka, req_close],
+                client_ca_ctx,
+                src_ip=CLIENT_GLOBAL_IP6,
+                dst_ip=LEASED_IP6,
+                peer_mac=ROUTER_MAC,
+            )
+            assert cli_gl.tls_version == "TLSv1.3", f"unexpected global TLS version: {cli_gl.tls_version}"
+            assert len(cli_gl.http_resps) == 2, (
+                f"expected 2 keep-alive responses on global TCPv6, got {len(cli_gl.http_resps)}"
+            )
+            for idx, rbytes in enumerate(cli_gl.http_resps):
+                assert rbytes.startswith(b"HTTP/1.1 200 OK\r\n"), (
+                    f"global IPv6 keep-alive resp #{idx + 1} unexpected: {rbytes[:120]!r}"
+                )
+                assert b"<!doctype html>" in rbytes.lower()
+            print("  [PASS] ipv6 (6) global unicast TCPv6 + TLS 1.3 + HTTP/1.1 keep-alive (2x 200 OK)")
+        finally:
+            sw.stop()
+            qemu.stop()
+        print("[PASS] Scenario 7")
 
 def main() -> int:
     parser = argparse.ArgumentParser(

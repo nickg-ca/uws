@@ -402,8 +402,8 @@ impl<'a> KernelContractEnv<'a> {
             });
             b.add_region_inv(RegionValInv {
                 region_idx: ln,
-                start_off: 0x81e0,
-                end_off: 0x81e8,
+                start_off: 0x8200,
+                end_off: 0x8208,
                 stride: 8,
                 field_off: 0,
                 kind: RegionValInvKind::WordRange {

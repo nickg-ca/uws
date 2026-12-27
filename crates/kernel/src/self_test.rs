@@ -5,8 +5,18 @@ use core::ptr::addr_of_mut;
 use uws_content_format::Content;
 use uws_gcp_codecs::{encode_tls_secret_bundle_v2, parse_tls_secret_bundle_v2};
 use uws_net::{
-    EthFrame, HTTPS_PORT, Ipv4Packet, MIN_TX_BUF_LEN, PHASE_BOUND, TCP_ACK, TCP_CLOSED, TCP_FIN,
-    TCP_PSH, TCP_RST, TCP_SYN, TLS_POOL_SIZE, TcpSegment, TlsServerConfig, write_tcp_ipv4_frame,
+    DHCPV6_ADVERTISE, DHCPV6_CLIENT_PORT, DHCPV6_IAID, DHCPV6_OPT_CLIENTID, DHCPV6_OPT_IA_NA,
+    DHCPV6_OPT_IAADDR, DHCPV6_OPT_SERVERID, DHCPV6_REPLY, DHCPV6_REQUEST, DHCPV6_SERVER_PORT,
+    ETH_HDR_LEN, ETHERTYPE_IPV6, EthFrame, HTTPS_PORT, ICMPV6_TYPE_ECHO_REPLY,
+    ICMPV6_TYPE_ECHO_REQUEST, ICMPV6_TYPE_NA, ICMPV6_TYPE_NS, ICMPV6_TYPE_RA, IPV4_PROTO_UDP,
+    IPV6_ALL_NODES_LL, IPV6_HDR_LEN, IPV6_PHASE_BOUND, IPV6_PHASE_REQUESTING, IPV6_PROTO_ICMPV6,
+    Ipv4Packet, Ipv6Packet, MAC_ALL_NODES_MCAST, MIN_TX_BUF_LEN, NDP_FLAG_OVERRIDE,
+    NDP_FLAG_SOLICITED, NDP_OPT_SLLA, PHASE_BOUND, TCP_ACK, TCP_CLOSED, TCP_FIN, TCP_PSH, TCP_RST,
+    TCP_SYN, TLS_POOL_SIZE, TcpSegment, TlsServerConfig, derive_eui64_link_local,
+    ipv6_upper_checksum, read_ipv6_addr, read_u32_be, solicited_node_mcast_mac,
+    solicited_node_multicast, udp_ipv6_checksum, write_eth_header, write_ipv6_addr,
+    write_ipv6_header, write_mac, write_tcp_ipv4_frame, write_tcp_ipv6_frame, write_u16_be,
+    write_u32_be,
 };
 use uws_tls::aead::TLS_CHACHA20_POLY1305_SHA256;
 use uws_tls::p384::{build_self_signed_p384_cert_der, p384_keygen_from_seed};
@@ -794,4 +804,408 @@ pub(crate) fn self_test_http_tcp(content: &Content<'static>) {
         .expect("UWSTLS02 self-test: parse UWSTLS02");
     assert!(parsed_bundle.cert_chain_len == chain_len);
     println!("uws: UWSTLS02 bundle (", bundle_len, " B) self-test OK");
+}
+
+pub(crate) fn self_test_ipv6(content: &Content<'static>) {
+    let my_mac = [0x42, 0x01, 0x0a, 0x80, 0x00, 0x02];
+    let peer_mac = [0x42, 0x01, 0x0a, 0x80, 0x00, 0x01];
+    let my_ll = derive_eui64_link_local(&my_mac);
+    let peer_ll = [
+        0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x40, 0x01, 0x0a, 0xff, 0xfe, 0x80, 0x00, 0x01,
+    ];
+    let my_gua = [
+        0x26, 0x00, 0x19, 0x00, 0x40, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x02,
+    ];
+    // Secondary address inside the delegated /96 prefix (same first 12 bytes, different last 4).
+    let my_gua_secondary = [
+        0x26, 0x00, 0x19, 0x00, 0x40, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xde, 0xad, 0xbe,
+        0xef,
+    ];
+    let peer_gua = [
+        0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x88,
+        0x88,
+    ];
+
+    // SAFETY: single-threaded boot self-test prior to `run_network`; `LIVE_NET` is initialized
+    // in place in `.bss` (zero stack copy) and scrubbed before return.
+    let net = unsafe { &mut *addr_of_mut!(LIVE_NET) };
+    net.reset_in_place(my_mac, 0x0a0b_0c0d);
+    net.set_ipv6_prefix_len(96);
+    net.set_isn_secret([0x55u8; 32]);
+    net.set_syn_cookie_epoch(100);
+
+    let mut rx = [0u8; MIN_TX_BUF_LEN];
+    let mut tx = [0u8; MIN_TX_BUF_LEN];
+
+    // 1. Router Advertisement (134) sets router_mac and router_known.
+    {
+        let icmp_len = 24usize;
+        let total = ETH_HDR_LEN + IPV6_HDR_LEN + icmp_len;
+        write_eth_header(&mut rx, &MAC_ALL_NODES_MCAST, &peer_mac, ETHERTYPE_IPV6);
+        write_ipv6_header(
+            &mut rx,
+            ETH_HDR_LEN,
+            IPV6_PROTO_ICMPV6,
+            255,
+            &peer_ll,
+            &IPV6_ALL_NODES_LL,
+            icmp_len,
+        );
+        let off = ETH_HDR_LEN + IPV6_HDR_LEN;
+        rx[off..off + icmp_len].fill(0);
+        rx[off] = ICMPV6_TYPE_RA;
+        write_u16_be(&mut rx, off + 6, 1800);
+        rx[off + 16] = NDP_OPT_SLLA;
+        rx[off + 17] = 1;
+        write_mac(&mut rx, off + 18, &peer_mac);
+        let csum = ipv6_upper_checksum(
+            &peer_ll,
+            &IPV6_ALL_NODES_LL,
+            IPV6_PROTO_ICMPV6,
+            &rx[off..off + icmp_len],
+        );
+        write_u16_be(&mut rx, off + 2, csum);
+        assert!(net.handle_frame(&rx[..total], &mut tx).is_none());
+        assert!(net.ipv6.router_known);
+        assert!(net.ipv6.router_mac == peer_mac);
+    }
+
+    // 2. Stateful DHCPv6: ADVERTISE -> REQUEST -> REPLY -> BOUND.
+    let dhcpv6_xid = net.ipv6.xid;
+    let build_dhcpv6 = |buf: &mut [u8], msg_type: u8| -> usize {
+        let off = ETH_HDR_LEN + IPV6_HDR_LEN + 8;
+        let server_duid: [u8; 6] = [0x00, 0x03, 0x00, 0x01, 0xaa, 0xbb];
+        buf[off] = msg_type;
+        buf[off + 1] = dhcpv6_xid[0];
+        buf[off + 2] = dhcpv6_xid[1];
+        buf[off + 3] = dhcpv6_xid[2];
+        let mut pos = off + 4;
+        write_u16_be(buf, pos, DHCPV6_OPT_CLIENTID);
+        write_u16_be(buf, pos + 2, 10);
+        write_u16_be(buf, pos + 4, 3);
+        write_u16_be(buf, pos + 6, 1);
+        write_mac(buf, pos + 8, &my_mac);
+        pos += 14;
+        write_u16_be(buf, pos, DHCPV6_OPT_SERVERID);
+        write_u16_be(buf, pos + 2, server_duid.len() as u16);
+        buf[pos + 4..pos + 4 + server_duid.len()].copy_from_slice(&server_duid);
+        pos += 4 + server_duid.len();
+        write_u16_be(buf, pos, DHCPV6_OPT_IA_NA);
+        write_u16_be(buf, pos + 2, 40);
+        write_u32_be(buf, pos + 4, DHCPV6_IAID);
+        write_u32_be(buf, pos + 8, 0);
+        write_u32_be(buf, pos + 12, 0);
+        pos += 16;
+        write_u16_be(buf, pos, DHCPV6_OPT_IAADDR);
+        write_u16_be(buf, pos + 2, 24);
+        write_ipv6_addr(buf, pos + 4, &my_gua);
+        write_u32_be(buf, pos + 20, 300);
+        write_u32_be(buf, pos + 24, 600);
+        pos += 28;
+        let udp_len = pos - (ETH_HDR_LEN + IPV6_HDR_LEN);
+        write_eth_header(buf, &my_mac, &peer_mac, ETHERTYPE_IPV6);
+        write_ipv6_header(
+            buf,
+            ETH_HDR_LEN,
+            IPV4_PROTO_UDP,
+            64,
+            &peer_ll,
+            &my_ll,
+            udp_len,
+        );
+        let uoff = ETH_HDR_LEN + IPV6_HDR_LEN;
+        write_u16_be(buf, uoff, DHCPV6_SERVER_PORT);
+        write_u16_be(buf, uoff + 2, DHCPV6_CLIENT_PORT);
+        write_u16_be(buf, uoff + 4, udp_len as u16);
+        write_u16_be(buf, uoff + 6, 0);
+        let csum = udp_ipv6_checksum(&peer_ll, &my_ll, &buf[uoff..pos]);
+        write_u16_be(buf, uoff + 6, csum);
+        pos
+    };
+    let adv_len = build_dhcpv6(&mut rx, DHCPV6_ADVERTISE);
+    let req_n = net
+        .handle_frame(&rx[..adv_len], &mut tx)
+        .expect("IPv6 self-test: DHCPv6 ADVERTISE must emit REQUEST");
+    assert!(req_n > 62 && tx[62] == DHCPV6_REQUEST);
+    assert!(net.ipv6.phase == IPV6_PHASE_REQUESTING);
+
+    let rep_len = build_dhcpv6(&mut rx, DHCPV6_REPLY);
+    assert!(net.handle_frame(&rx[..rep_len], &mut tx).is_none());
+    assert!(net.ipv6.phase == IPV6_PHASE_BOUND && net.ipv6.addr_valid);
+    assert!(net.ipv6.addr == my_gua);
+
+    // 3. NDP: DAD NS, multicast NS, and unicast NUD NS without SLLA.
+    let build_ns = |buf: &mut [u8],
+                    dst_mac: &[u8; 6],
+                    src_ip: &[u8; 16],
+                    dst_ip: &[u8; 16],
+                    target: &[u8; 16],
+                    with_slla: bool|
+     -> usize {
+        let icmp_len = if with_slla { 32 } else { 24 };
+        let total = ETH_HDR_LEN + IPV6_HDR_LEN + icmp_len;
+        write_eth_header(buf, dst_mac, &peer_mac, ETHERTYPE_IPV6);
+        write_ipv6_header(
+            buf,
+            ETH_HDR_LEN,
+            IPV6_PROTO_ICMPV6,
+            255,
+            src_ip,
+            dst_ip,
+            icmp_len,
+        );
+        let off = ETH_HDR_LEN + IPV6_HDR_LEN;
+        buf[off..off + icmp_len].fill(0);
+        buf[off] = ICMPV6_TYPE_NS;
+        write_ipv6_addr(buf, off + 8, target);
+        if with_slla {
+            buf[off + 24] = NDP_OPT_SLLA;
+            buf[off + 25] = 1;
+            write_mac(buf, off + 26, &peer_mac);
+        }
+        let csum =
+            ipv6_upper_checksum(src_ip, dst_ip, IPV6_PROTO_ICMPV6, &buf[off..off + icmp_len]);
+        write_u16_be(buf, off + 2, csum);
+        total
+    };
+    let sn_gua = solicited_node_multicast(&my_gua);
+    let sn_gua_mac = solicited_node_mcast_mac(&my_gua);
+    let zero_ip = [0u8; 16];
+
+    // DAD NS -> Override-only NA to ff02::1
+    let dad_len = build_ns(&mut rx, &sn_gua_mac, &zero_ip, &sn_gua, &my_gua, false);
+    let dad_na_len = net
+        .handle_frame(&rx[..dad_len], &mut tx)
+        .expect("IPv6 self-test: DAD NS must emit NA");
+    let dad_eth = EthFrame::parse(&tx[..dad_na_len]).unwrap();
+    assert!(dad_eth.dst_mac == MAC_ALL_NODES_MCAST);
+    let dad_ip = Ipv6Packet::parse(dad_eth.payload).unwrap();
+    assert!(dad_ip.dst == IPV6_ALL_NODES_LL);
+    assert!(dad_ip.payload[0] == ICMPV6_TYPE_NA);
+    assert!(read_u32_be(dad_ip.payload, 4) == NDP_FLAG_OVERRIDE);
+
+    // Multicast NS -> Solicited|Override unicast NA
+    let mcast_ns_len = build_ns(&mut rx, &sn_gua_mac, &peer_ll, &sn_gua, &my_gua, true);
+    let mcast_na_len = net
+        .handle_frame(&rx[..mcast_ns_len], &mut tx)
+        .expect("IPv6 self-test: multicast NS must emit unicast NA");
+    let mcast_eth = EthFrame::parse(&tx[..mcast_na_len]).unwrap();
+    assert!(mcast_eth.dst_mac == peer_mac);
+    let mcast_ip = Ipv6Packet::parse(mcast_eth.payload).unwrap();
+    assert!(mcast_ip.dst == peer_ll);
+    assert!(read_u32_be(mcast_ip.payload, 4) == (NDP_FLAG_SOLICITED | NDP_FLAG_OVERRIDE));
+
+    // Unicast NUD NS without SLLA -> unicast NA
+    let nud_len = build_ns(&mut rx, &my_mac, &peer_ll, &my_ll, &my_ll, false);
+    let nud_na_len = net
+        .handle_frame(&rx[..nud_len], &mut tx)
+        .expect("IPv6 self-test: unicast NUD NS must emit unicast NA");
+    let nud_eth = EthFrame::parse(&tx[..nud_na_len]).unwrap();
+    assert!(nud_eth.dst_mac == peer_mac);
+    let nud_ip = Ipv6Packet::parse(nud_eth.payload).unwrap();
+    assert!(nud_ip.payload[0] == ICMPV6_TYPE_NA);
+    assert!(read_u32_be(nud_ip.payload, 4) == (NDP_FLAG_SOLICITED | NDP_FLAG_OVERRIDE));
+    assert!(read_ipv6_addr(nud_ip.payload, 8) == my_ll);
+
+    // 4. ICMPv6 Echo Request -> Echo Reply
+    {
+        let echo_data = b"uws-v6-ping";
+        let icmp_len = 8 + echo_data.len();
+        let total = ETH_HDR_LEN + IPV6_HDR_LEN + icmp_len;
+        write_eth_header(&mut rx, &my_mac, &peer_mac, ETHERTYPE_IPV6);
+        write_ipv6_header(
+            &mut rx,
+            ETH_HDR_LEN,
+            IPV6_PROTO_ICMPV6,
+            64,
+            &peer_gua,
+            &my_gua,
+            icmp_len,
+        );
+        let off = ETH_HDR_LEN + IPV6_HDR_LEN;
+        rx[off] = ICMPV6_TYPE_ECHO_REQUEST;
+        rx[off + 1] = 0;
+        write_u16_be(&mut rx, off + 2, 0);
+        write_u16_be(&mut rx, off + 4, 0x1234);
+        write_u16_be(&mut rx, off + 6, 0x0001);
+        rx[off + 8..off + 8 + echo_data.len()].copy_from_slice(echo_data);
+        let csum = ipv6_upper_checksum(
+            &peer_gua,
+            &my_gua,
+            IPV6_PROTO_ICMPV6,
+            &rx[off..off + icmp_len],
+        );
+        write_u16_be(&mut rx, off + 2, csum);
+        let er_len = net
+            .handle_frame(&rx[..total], &mut tx)
+            .expect("IPv6 self-test: Echo Request must emit Echo Reply");
+        let er_ip = Ipv6Packet::parse(EthFrame::parse(&tx[..er_len]).unwrap().payload).unwrap();
+        assert!(er_ip.payload[0] == ICMPV6_TYPE_ECHO_REPLY);
+        assert!(er_ip.payload[8..8 + echo_data.len()] == echo_data[..]);
+    }
+
+    // 5. End-to-end TCPv6 + TLS 1.3 (P-384) + HTTPS GET / on BOTH fe80:: link-local
+    //    AND a secondary address inside the delegated /96 prefix!
+    let tls_cfg = TlsServerConfig::new_self_signed_p384([0x33u8; 48], [0x22u8; 32], [0xbbu8; 32]);
+    let client_x25519_priv = [0x11u8; 32];
+    let client_x25519_pub = x25519_basepoint(&client_x25519_priv);
+    let mut ch_rec = [0u8; 109];
+    ch_rec[0] = TLS_CONTENT_HANDSHAKE;
+    ch_rec[1] = 0x03;
+    ch_rec[2] = 0x01;
+    ch_rec[3] = 0x00;
+    ch_rec[4] = 104;
+    ch_rec[5] = TLS_HS_CLIENT_HELLO;
+    ch_rec[6] = 0x00;
+    ch_rec[7] = 0x00;
+    ch_rec[8] = 100;
+    ch_rec[9] = 0x03;
+    ch_rec[10] = 0x03;
+    ch_rec[11..43].fill(0xaa);
+    ch_rec[43] = 0;
+    ch_rec[44] = 0x00;
+    ch_rec[45] = 0x02;
+    ch_rec[46] = (TLS_CHACHA20_POLY1305_SHA256 >> 8) as u8;
+    ch_rec[47] = (TLS_CHACHA20_POLY1305_SHA256 & 0xff) as u8;
+    ch_rec[48] = 1;
+    ch_rec[49] = 0;
+    ch_rec[50] = 0x00;
+    ch_rec[51] = 57;
+    ch_rec[52] = (TLS_EXT_SUPPORTED_VERSIONS >> 8) as u8;
+    ch_rec[53] = (TLS_EXT_SUPPORTED_VERSIONS & 0xff) as u8;
+    ch_rec[54] = 0x00;
+    ch_rec[55] = 0x03;
+    ch_rec[56] = 0x02;
+    ch_rec[57] = 0x03;
+    ch_rec[58] = 0x04;
+    ch_rec[59] = (TLS_EXT_KEY_SHARE >> 8) as u8;
+    ch_rec[60] = (TLS_EXT_KEY_SHARE & 0xff) as u8;
+    ch_rec[61] = 0x00;
+    ch_rec[62] = 38;
+    ch_rec[63] = 0x00;
+    ch_rec[64] = 36;
+    ch_rec[65] = (TLS_GROUP_X25519 >> 8) as u8;
+    ch_rec[66] = (TLS_GROUP_X25519 & 0xff) as u8;
+    ch_rec[67] = 0x00;
+    ch_rec[68] = 32;
+    ch_rec[69..101].copy_from_slice(&client_x25519_pub);
+    ch_rec[101] = (TLS_EXT_SIGNATURE_ALGORITHMS >> 8) as u8;
+    ch_rec[102] = (TLS_EXT_SIGNATURE_ALGORITHMS & 0xff) as u8;
+    ch_rec[103] = 0x00;
+    ch_rec[104] = 0x04;
+    ch_rec[105] = 0x00;
+    ch_rec[106] = 0x02;
+    ch_rec[107] = (TLS_SIG_ECDSA_SECP384R1_SHA384 >> 8) as u8;
+    ch_rec[108] = (TLS_SIG_ECDSA_SECP384R1_SHA384 & 0xff) as u8;
+
+    let app_req = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
+    let mut c_flight = [0u8; 256];
+    let mut dec_http = [0u8; 2048];
+    let targets: [(&[u8; 16], &[u8; 16], u16, u32); 2] = [
+        (&peer_ll, &my_ll, 51443, 40_000),
+        (&peer_gua, &my_gua_secondary, 51444, 50_000),
+    ];
+    for (slot, (src_ip, dst_ip, sport, c_isn)) in targets.iter().enumerate() {
+        let syn_len = write_tcp_ipv6_frame(
+            &mut rx,
+            &my_mac,
+            &peer_mac,
+            src_ip,
+            dst_ip,
+            *sport,
+            HTTPS_PORT,
+            *c_isn,
+            0,
+            TCP_SYN,
+            65535,
+            true,
+            &[],
+        );
+        let sa_len = net
+            .handle_frame_https(content, &tls_cfg, &rx[..syn_len], &mut tx)
+            .expect("IPv6 HTTPS self-test: missing SYN|ACK");
+        let sa_ip = Ipv6Packet::parse(EthFrame::parse(&tx[..sa_len]).unwrap().payload).unwrap();
+        assert!(sa_ip.src == **dst_ip && sa_ip.dst == **src_ip);
+        let s_isn = TcpSegment::parse(sa_ip.payload).unwrap().seq;
+
+        let ch_len = write_tcp_ipv6_frame(
+            &mut rx,
+            &my_mac,
+            &peer_mac,
+            src_ip,
+            dst_ip,
+            *sport,
+            HTTPS_PORT,
+            c_isn.wrapping_add(1),
+            s_isn.wrapping_add(1),
+            TCP_PSH | TCP_ACK,
+            65535,
+            false,
+            &ch_rec,
+        );
+        let sh_len = net
+            .handle_frame_https(content, &tls_cfg, &rx[..ch_len], &mut tx)
+            .expect("IPv6 HTTPS self-test: missing ServerHello flight");
+        let mut hs_wire = TcpSegment::parse(
+            Ipv6Packet::parse(EthFrame::parse(&tx[..sh_len]).unwrap().payload)
+                .unwrap()
+                .payload,
+        )
+        .unwrap()
+        .payload
+        .len();
+        while let Some(rn) = net.poll_tcp_tx(content, &mut tx) {
+            hs_wire += TcpSegment::parse(
+                Ipv6Packet::parse(EthFrame::parse(&tx[..rn]).unwrap().payload)
+                    .unwrap()
+                    .payload,
+            )
+            .unwrap()
+            .payload
+            .len();
+        }
+        let keys = net.tls[slot].keys;
+        assert!(net.tls[slot].peer_is_ipv6);
+        assert!(net.tls[slot].local_ip6 == **dst_ip);
+        let n_fin = keys.seal_client_finished_for_selftest(&mut c_flight);
+        let n_req = keys.seal_client_app_for_selftest(0, app_req, &mut c_flight[n_fin..]);
+        let app_len = write_tcp_ipv6_frame(
+            &mut rx,
+            &my_mac,
+            &peer_mac,
+            src_ip,
+            dst_ip,
+            *sport,
+            HTTPS_PORT,
+            c_isn.wrapping_add(1 + ch_rec.len() as u32),
+            s_isn.wrapping_add(1 + hs_wire as u32),
+            TCP_PSH | TCP_ACK,
+            65535,
+            false,
+            &c_flight[..n_fin + n_req],
+        );
+        let r_https = net
+            .handle_frame_https(content, &tls_cfg, &rx[..app_len], &mut tx)
+            .expect("IPv6 HTTPS self-test: missing encrypted HTTPS response");
+        let seg_https = TcpSegment::parse(
+            Ipv6Packet::parse(EthFrame::parse(&tx[..r_https]).unwrap().payload)
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        let rec0 = check_record_complete(seg_https.payload).expect("complete IPv6 TLS record");
+        let (ctype, dlen) = keys
+            .open_server_app_for_selftest(0, &seg_https.payload[..rec0], &mut dec_http)
+            .expect("decrypt IPv6 HTTPS response");
+        assert!(ctype == TLS_CONTENT_APPLICATION_DATA);
+        assert!(dec_http[..dlen].starts_with(b"HTTP/1.1 200 OK\r\n"));
+        while net.poll_tcp_tx(content, &mut tx).is_some() {}
+    }
+
+    net.zeroize_secrets();
+    scrub_live_secrets();
+    println!(
+        "uws: IPv6 dual-stack self-test OK (RA + DHCPv6 + NDP DAD/Mcast/NUD + Echo + TLS 1.3 on fe80:: and /96)"
+    );
 }

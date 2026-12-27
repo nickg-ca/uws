@@ -5,7 +5,37 @@ use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicU64, Ordering, compiler_fence};
 
 use uws_content_format::Content;
-use uws_net::{MIN_TX_BUF_LEN, NetState, PHASE_BOUND, TLS_POOL_SIZE, TlsServerConfig};
+use uws_net::{
+    IPV6_PHASE_BOUND, MIN_TX_BUF_LEN, NetState, PHASE_BOUND, TLS_POOL_SIZE, TlsServerConfig,
+};
+
+const fn parse_ipv6_prefix_len() -> u8 {
+    match option_env!("UWS_IPV6_PREFIX_LEN") {
+        None => 128,
+        Some(s) => {
+            let b = s.as_bytes();
+            if b.is_empty() {
+                return 128;
+            }
+            let mut val: u16 = 0;
+            let mut i = 0;
+            while i < b.len() {
+                let c = b[i];
+                assert!(
+                    c >= b'0' && c <= b'9',
+                    "UWS_IPV6_PREFIX_LEN must contain ASCII digits only"
+                );
+                val = val * 10 + (c - b'0') as u16;
+                assert!(val <= 128, "UWS_IPV6_PREFIX_LEN must be in 64..=128");
+                i += 1;
+            }
+            assert!(val >= 64, "UWS_IPV6_PREFIX_LEN must be in 64..=128");
+            val as u8
+        }
+    }
+}
+
+const IPV6_PREFIX_LEN: u8 = parse_ipv6_prefix_len();
 
 use crate::arch;
 use crate::client;
@@ -115,20 +145,26 @@ const _: () = {
 
     // 3. `LIVE_NET` (`NetState`, `TlsTcpConn`, `TcpConn`, `Tls13ResumableSessionKeys`, `TrafficKeys`)
     assert!(TLS_POOL_SIZE == 128);
-    assert!(size_of::<NetState>() == 0x51dc60);
+    assert!(size_of::<NetState>() == 0x51f148);
     assert!(offset_of!(NetState, isn_secret) == 0x00);
     assert!(offset_of!(NetState, tls) == 0x68);
-    assert!(size_of::<TlsTcpConn>() == 0xa2b0);
-    assert!(size_of::<[TlsTcpConn; TLS_POOL_SIZE]>() == 128 * 0xa2b0);
-    assert!(offset_of!(NetState, tcp0) == 0x515868);
-    assert!(offset_of!(NetState, tcp1) == 0x519a48);
-    assert!(size_of::<uws_net::TcpConn>() == 0x41e0);
+    assert!(size_of::<TlsTcpConn>() == 0xa2d8);
+    assert!(size_of::<[TlsTcpConn; TLS_POOL_SIZE]>() == 128 * 0xa2d8);
+    assert!(offset_of!(NetState, tcp0) == 0x516c68);
+    assert!(offset_of!(NetState, tcp1) == 0x51ae68);
+    assert!(size_of::<uws_net::TcpConn>() == 0x4200);
     assert!(offset_of!(uws_net::TcpConn, rx_len) == 0x4000);
-    // `NetState` scalar metadata spans `[0x20..0x68)` and `[0x51dc28..0x51dc60)`, disjoint from
-    // `isn_secret` (`[0x00..0x20)`) and `tls` (`[0x68..0x515868)`).
+    // `NetState` scalar metadata spans `[0x20..0x68)` and `[0x51f068..0x51f148)`, disjoint from
+    // `isn_secret` (`[0x00..0x20)`) and `tls` (`[0x68..0x516c68)`).
     assert!(
         offset_of!(NetState, active_tx_slot) >= 0x20 && offset_of!(NetState, active_tx_slot) < 0x68
     );
+    assert!(offset_of!(NetState, mac) >= 0x51f068);
+    assert!(offset_of!(NetState, ip) >= 0x51f068);
+    assert!(offset_of!(NetState, router_mac) >= 0x51f068);
+    assert!(offset_of!(NetState, ip_id) >= 0x51f068);
+    assert!(offset_of!(NetState, ipv6) >= 0x51f068);
+    assert!(size_of::<uws_net::Ipv6NetState>() == 0xa8);
 
     assert!(offset_of!(TlsTcpConn, rx_buf) == 0x00);
     assert!(offset_of!(TlsTcpConn, hs_buf) == 0x4108);
@@ -206,6 +242,7 @@ fn init_network_state(nic: &mut VirtioNet, tx_frame: &mut [u8; MIN_TX_BUF_LEN]) 
 
     let allow_plaintext_http = cfg!(any(feature = "qemu-exit", feature = "allow-plaintext-http"));
     net.set_allow_plaintext_http(allow_plaintext_http);
+    net.set_ipv6_prefix_len(IPV6_PREFIX_LEN);
 
     println!(
         "uws: TLS 1.3 X.509v3 P-384 certificate ready (",
@@ -227,6 +264,10 @@ fn init_network_state(nic: &mut VirtioNet, tx_frame: &mut [u8; MIN_TX_BUF_LEN]) 
     );
     if n <= tx_frame.len() {
         nic.send(&tx_frame[..n]);
+    }
+    let rs_n = net.write_ipv6_rs(tx_frame);
+    if rs_n <= tx_frame.len() {
+        nic.send(&tx_frame[..rs_n]);
     }
     LAST_TLS_HANDSHAKES_STARTED.store(net.tls_handshakes_started, Ordering::Relaxed);
 }
@@ -486,6 +527,54 @@ fn poll_retransmit_and_tx(
 }
 
 #[inline(never)]
+fn handle_idle_tick_ipv6_rs(
+    nic: &mut VirtioNet,
+    net: &mut NetState,
+    tx_frame: &mut [u8; MIN_TX_BUF_LEN],
+) {
+    if !net.ipv6.router_known {
+        let n = net.write_ipv6_rs(tx_frame);
+        if n <= tx_frame.len() {
+            nic.send(&tx_frame[..n]);
+        }
+    }
+    // Prevent sibling/tail-call `jmp VirtioNet::send` so compositional M2/M3 boundary
+    // interception always sees `call VirtioNet::send`.
+    // SAFETY: empty `asm!` emits zero instructions and has no side effects.
+    unsafe {
+        core::arch::asm!(
+            "/* keep-call-frame */",
+            options(nomem, nostack, preserves_flags)
+        )
+    };
+}
+
+#[inline(never)]
+fn handle_idle_tick_ipv6_dhcp(
+    nic: &mut VirtioNet,
+    net: &mut NetState,
+    tx_frame: &mut [u8; MIN_TX_BUF_LEN],
+) {
+    if net.ipv6.phase != IPV6_PHASE_BOUND {
+        tx_frame[..256].fill(0);
+        if let Some(n) = net.write_dhcpv6_retry(tx_frame)
+            && n <= 256
+        {
+            nic.send(&tx_frame[..n]);
+        }
+    }
+    // Prevent sibling/tail-call `jmp VirtioNet::send` so compositional M2/M3 boundary
+    // interception always sees `call VirtioNet::send`.
+    // SAFETY: empty `asm!` emits zero instructions and has no side effects.
+    unsafe {
+        core::arch::asm!(
+            "/* keep-call-frame */",
+            options(nomem, nostack, preserves_flags)
+        )
+    };
+}
+
+#[inline(never)]
 fn handle_idle_tick(
     nic: &mut VirtioNet,
     net: &mut NetState,
@@ -496,7 +585,7 @@ fn handle_idle_tick(
     if ticks.is_multiple_of(500) {
         poll_retransmit_and_tx(nic, net, content, tx_frame);
     }
-    // Retry DHCP DISCOVER/REQUEST or gateway ARP every ~1500 ticks (~1.5 s) if still waiting.
+    // Retry DHCP DISCOVER/REQUEST, gateway ARP, or IPv6 RS/DHCPv6 every ~1500 ticks (~1.5 s).
     if ticks.is_multiple_of(1500) {
         if let Some(n) = net.write_dhcp_retry(tx_frame) {
             if n <= tx_frame.len() {
@@ -508,6 +597,8 @@ fn handle_idle_tick(
                 nic.send(&tx_frame[..n]);
             }
         }
+        handle_idle_tick_ipv6_rs(nic, net, tx_frame);
+        handle_idle_tick_ipv6_dhcp(nic, net, tx_frame);
     }
     // Prevent sibling/tail-call `jmp VirtioNet::send` so compositional M2/M3 boundary
     // interception always sees `call VirtioNet::send`.
@@ -617,6 +708,58 @@ fn serve_loop_step_dhcp(
             *last_dhcp_renew_tx_unix = now_unix;
         }
     }
+}
+
+#[inline(never)]
+fn serve_loop_step_dhcpv6(
+    nic: &mut VirtioNet,
+    net: &mut NetState,
+    tx_frame: &mut [u8; MIN_TX_BUF_LEN],
+    now_unix: u64,
+    last_dhcpv6_bound_unix: &mut u64,
+    last_dhcpv6_renew_tx_unix: &mut u64,
+    last_dhcpv6_lease_gen: &mut u8,
+) {
+    if net.ipv6.lease_gen != *last_dhcpv6_lease_gen {
+        *last_dhcpv6_lease_gen = net.ipv6.lease_gen;
+        *last_dhcpv6_bound_unix = now_unix;
+        *last_dhcpv6_renew_tx_unix = 0;
+        return;
+    }
+    if net.ipv6.phase != IPV6_PHASE_BOUND || !net.ipv6.addr_valid {
+        return;
+    }
+    let valid_secs = net.ipv6.valid_secs;
+    let age = now_unix.saturating_sub(*last_dhcpv6_bound_unix);
+    if valid_secs != 0 && valid_secs != u32::MAX && age >= valid_secs as u64 {
+        net.expire_ipv6_lease();
+        *last_dhcpv6_renew_tx_unix = 0;
+        return;
+    }
+    let t1 = net.ipv6.t1_secs;
+    if t1 == 0 || t1 == u32::MAX {
+        return;
+    }
+    let t2 = net.ipv6.t2_secs;
+    if age >= t1 as u64 && now_unix.saturating_sub(*last_dhcpv6_renew_tx_unix) >= 60 {
+        let rebind = t2 != 0 && t2 != u32::MAX && age >= t2 as u64;
+        tx_frame[..256].fill(0);
+        if let Some(n) = net.write_dhcpv6_renew(tx_frame, rebind)
+            && n <= 256
+        {
+            nic.send(&tx_frame[..n]);
+            *last_dhcpv6_renew_tx_unix = now_unix;
+        }
+    }
+    // Prevent sibling/tail-call `jmp VirtioNet::send` so compositional M2/M3 boundary
+    // interception always sees `call VirtioNet::send`.
+    // SAFETY: empty `asm!` emits zero instructions and has no side effects.
+    unsafe {
+        core::arch::asm!(
+            "/* keep-call-frame */",
+            options(nomem, nostack, preserves_flags)
+        )
+    };
 }
 
 #[cfg(any(feature = "qemu-exit", feature = "verbose-serial"))]
@@ -746,6 +889,9 @@ extern "C" fn serve_loop(
     let mut last_dhcp_bound_unix: u64 = now_u;
     let mut last_dhcp_renew_tx_unix: u64 = 0;
     let mut last_dhcp_lease_gen: u8 = net.dhcp_lease_gen;
+    let mut last_dhcpv6_bound_unix: u64 = now_u;
+    let mut last_dhcpv6_renew_tx_unix: u64 = 0;
+    let mut last_dhcpv6_lease_gen: u8 = net.ipv6.lease_gen;
 
     loop {
         outer_iters = outer_iters.wrapping_add(1);
@@ -781,6 +927,15 @@ extern "C" fn serve_loop(
                     &mut last_dhcp_bound_unix,
                     &mut last_dhcp_renew_tx_unix,
                     &mut last_dhcp_lease_gen,
+                );
+                serve_loop_step_dhcpv6(
+                    nic,
+                    net,
+                    &mut tx_frame,
+                    now_unix,
+                    &mut last_dhcpv6_bound_unix,
+                    &mut last_dhcpv6_renew_tx_unix,
+                    &mut last_dhcpv6_lease_gen,
                 );
                 last_hb_unix = serve_loop_step_heartbeat(
                     nic,

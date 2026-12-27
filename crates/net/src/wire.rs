@@ -9,6 +9,36 @@ verus! {
 pub const ETH_HDR_LEN: usize = 14;
 pub const ETHERTYPE_IPV4: u16 = 0x0800;
 pub const ETHERTYPE_ARP: u16 = 0x0806;
+pub const ETHERTYPE_IPV6: u16 = 0x86dd;
+
+pub const IPV6_HDR_LEN: usize = 40;
+pub const IPV6_PROTO_ICMPV6: u8 = 58;
+
+pub const ICMPV6_TYPE_ECHO_REQUEST: u8 = 128;
+pub const ICMPV6_TYPE_ECHO_REPLY: u8 = 129;
+pub const ICMPV6_TYPE_RS: u8 = 133;
+pub const ICMPV6_TYPE_RA: u8 = 134;
+pub const ICMPV6_TYPE_NS: u8 = 135;
+pub const ICMPV6_TYPE_NA: u8 = 136;
+
+pub const NDP_OPT_SLLA: u8 = 1;
+pub const NDP_OPT_TLLA: u8 = 2;
+
+pub const DHCPV6_CLIENT_PORT: u16 = 546;
+pub const DHCPV6_SERVER_PORT: u16 = 547;
+pub const DHCPV6_SOLICIT: u8 = 1;
+pub const DHCPV6_ADVERTISE: u8 = 2;
+pub const DHCPV6_REQUEST: u8 = 3;
+pub const DHCPV6_RENEW: u8 = 5;
+pub const DHCPV6_REBIND: u8 = 6;
+pub const DHCPV6_REPLY: u8 = 7;
+
+pub const DHCPV6_OPT_CLIENTID: u16 = 1;
+pub const DHCPV6_OPT_SERVERID: u16 = 2;
+pub const DHCPV6_OPT_IA_NA: u16 = 3;
+pub const DHCPV6_OPT_IAADDR: u16 = 5;
+pub const DHCPV6_OPT_ELAPSED_TIME: u16 = 8;
+pub const DHCPV6_OPT_STATUS_CODE: u16 = 13;
 
 pub const ARP_PKT_LEN: usize = 28;
 pub const ARP_FRAME_LEN: usize = 42; // 14 + 28
@@ -142,6 +172,7 @@ pub fn write_u32_be(buf: &mut [u8], off: usize, v: u32)
     buf[off + 3] = (v & 0xffu32) as u8;
 }
 
+#[inline(always)]
 pub fn read_mac(b: &[u8], off: usize) -> (m: [u8; 6])
     requires
         off + 6 <= b@.len(),
@@ -192,6 +223,62 @@ pub fn write_ipv4_addr(buf: &mut [u8], off: usize, ip: &[u8; 4])
     buf[off + 1] = ip[1];
     buf[off + 2] = ip[2];
     buf[off + 3] = ip[3];
+}
+
+#[inline(always)]
+pub fn read_ipv6_addr(b: &[u8], off: usize) -> (ip: [u8; 16])
+    requires
+        off + 16 <= b@.len(),
+    ensures
+        ip@ =~= b@.subrange(off as int, off as int + 16),
+{
+    let ip = [
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+        b[off + 8],
+        b[off + 9],
+        b[off + 10],
+        b[off + 11],
+        b[off + 12],
+        b[off + 13],
+        b[off + 14],
+        b[off + 15],
+    ];
+    assert(ip@ =~= b@.subrange(off as int, off as int + 16));
+    ip
+}
+
+#[inline(always)]
+pub fn write_ipv6_addr(buf: &mut [u8], off: usize, ip: &[u8; 16])
+    requires
+        off + 16 <= old(buf)@.len(),
+    ensures
+        final(buf)@.len() == old(buf)@.len(),
+        final(buf)@.subrange(off as int, off as int + 16) =~= ip@,
+        forall|k: int| 0 <= k < final(buf)@.len() && (k < off || k >= off + 16) ==> final(buf)@[k] == old(buf)@[k],
+{
+    buf[off] = ip[0];
+    buf[off + 1] = ip[1];
+    buf[off + 2] = ip[2];
+    buf[off + 3] = ip[3];
+    buf[off + 4] = ip[4];
+    buf[off + 5] = ip[5];
+    buf[off + 6] = ip[6];
+    buf[off + 7] = ip[7];
+    buf[off + 8] = ip[8];
+    buf[off + 9] = ip[9];
+    buf[off + 10] = ip[10];
+    buf[off + 11] = ip[11];
+    buf[off + 12] = ip[12];
+    buf[off + 13] = ip[13];
+    buf[off + 14] = ip[14];
+    buf[off + 15] = ip[15];
 }
 
 // ---------------------------------------------------------------------------
@@ -325,6 +412,26 @@ pub fn ipv4_eq(a: &[u8; 4], b: &[u8; 4]) -> (eq: bool)
         eq == (a@ =~= b@),
 {
     a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+pub fn ipv6_eq(a: &[u8; 16], b: &[u8; 16]) -> (eq: bool)
+    ensures
+        eq == (a@ =~= b@),
+{
+    let mut i: usize = 0;
+    while i < 16
+        invariant
+            0 <= i <= 16,
+            forall|k: int| 0 <= k < i ==> a@[k] == b@[k],
+        decreases 16 - i,
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    assert(a@ =~= b@);
+    true
 }
 
 pub fn mac_eq(a: &[u8; 6], b: &[u8; 6]) -> (eq: bool)

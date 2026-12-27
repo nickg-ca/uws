@@ -43,12 +43,12 @@ pub const LIVE_NET_HEAD_BYTES: u64 = 0x68;
 /// Number of `TlsTcpConn` slots in `LIVE_NET.tls`.
 pub const LIVE_NET_TLS_POOL_SLOTS: u32 = 128;
 /// Exact `size_of::<TlsTcpConn>()` stride (`LIVE_NET.tls`).
-pub const LIVE_NET_TLS_CONN_STRIDE: u32 = 0xa2b0;
-/// Exact byte length of `LIVE_NET.tls` (`128 * 0xa2b0`).
+pub const LIVE_NET_TLS_CONN_STRIDE: u32 = 0xa2d8;
+/// Exact byte length of `LIVE_NET.tls` (`128 * 0xa2d8`).
 pub const LIVE_NET_TLS_BYTES: u64 =
     (LIVE_NET_TLS_POOL_SLOTS as u64) * (LIVE_NET_TLS_CONN_STRIDE as u64);
 /// Exact `size_of::<NetState>()` (`LIVE_NET`) pinned by kernel `const _: ()` asserts.
-pub const LIVE_NET_BYTES: u64 = 0x51dc60;
+pub const LIVE_NET_BYTES: u64 = 0x51f148;
 /// Expected total initial static Secret byte count (`64 + 240 + 32 + 2_142_720`).
 pub const EXPECTED_TOTAL_SECRET_BYTES: u64 = 2_143_056;
 
@@ -635,7 +635,7 @@ pub const M3_RELEASE_POINTS: &[ReleasePointPolicy] = &[
         what_released: "Sealed TLS 1.3 resumption ticket nonce||ct||tag (70 B)",
         shape: PolicyReleaseShape::FixedSlice { len: 70 },
     },
-    // RP-7: TCP SYN cookie
+    // RP-7: TCP SYN cookie (IPv4 & IPv6)
     ReleasePointPolicy {
         rp_id: ReleaseId::Rp7,
         rp_name: "RP-7",
@@ -644,6 +644,19 @@ pub const M3_RELEASE_POINTS: &[ReleasePointPolicy] = &[
         trigger: RpTriggerKind::CalleeSingleRet,
         expected_count: 1,
         what_released: "TCP ISN / SYN cookie u32 (4 B)",
+        shape: PolicyReleaseShape::ScalarReg {
+            reg: REG_RAX,
+            width: Width::W32,
+        },
+    },
+    ReleasePointPolicy {
+        rp_id: ReleaseId::Rp7,
+        rp_name: "RP-7",
+        contract_ref: "§6 RP-7",
+        symbol: "compute_syn_cookie_v6",
+        trigger: RpTriggerKind::CalleeSingleRet,
+        expected_count: 1,
+        what_released: "TCPv6 ISN / SYN cookie u32 (4 B)",
         shape: PolicyReleaseShape::ScalarReg {
             reg: REG_RAX,
             width: Width::W32,

@@ -77,7 +77,12 @@ pub(crate) fn kernel(opts: &Opts, qemu_exit: bool, verbose_ct: bool) -> Result<P
         .env("UWS_CONTENT", build_dir().join("content.bin"))
         .env("UWS_GIT_REV", git_revision())
         .env("UWS_ACME_STAGING", if is_staging_build { "1" } else { "0" });
-    for k in ["UWS_DOMAIN", "UWS_GCP_PROJECT", "UWS_DNS_ZONE"] {
+    for k in [
+        "UWS_DOMAIN",
+        "UWS_GCP_PROJECT",
+        "UWS_DNS_ZONE",
+        "UWS_IPV6_PREFIX_LEN",
+    ] {
         if let Some(v) = cfg_var(k) {
             c.env(k, v);
         }

@@ -8,6 +8,7 @@ use uws_tls::sha256::sha256;
 use vstd::prelude::*;
 
 use crate::MIN_TX_BUF_LEN;
+use crate::ipv6::*;
 use crate::l2_l3::*;
 use crate::wire::*;
 
@@ -136,11 +137,69 @@ pub fn verify_syn_cookie(
     cookie == c_prev
 }
 
+/// Compute a 32-bit SHA-256 PRF TCPv6 Initial Sequence Number / stateless SYN cookie
+/// over a 76-byte preimage:
+/// `secret (32) || src_ip (16) || src_port (2) || dst_ip (16) || dst_port (2) || client_isn (4) || epoch (4)`.
+#[inline(never)]
+pub fn compute_syn_cookie_v6(
+    secret: &[u8; 32],
+    src_ip: &[u8; 16],
+    src_port: u16,
+    dst_ip: &[u8; 16],
+    dst_port: u16,
+    client_isn: u32,
+    epoch: u32,
+) -> (cookie: u32) {
+    let mut preimage = [0u8; 76];
+    let mut i: usize = 0;
+    while i < 32
+        invariant
+            0 <= i <= 32,
+        decreases 32 - i,
+    {
+        preimage[i] = secret[i];
+        i += 1;
+    }
+    write_ipv6_addr(&mut preimage, 32, src_ip);
+    write_u16_be(&mut preimage, 48, src_port);
+    write_ipv6_addr(&mut preimage, 50, dst_ip);
+    write_u16_be(&mut preimage, 66, dst_port);
+    write_u32_be(&mut preimage, 68, client_isn);
+    write_u32_be(&mut preimage, 72, epoch);
+    let digest = sha256(&preimage);
+    zeroize_slice(&mut preimage);
+    read_u32_be(&digest, 0)
+}
+
+/// Verify a stateless SHA-256 IPv6 SYN cookie across `[epoch - 1, epoch]`.
+pub fn verify_syn_cookie_v6(
+    secret: &[u8; 32],
+    src_ip: &[u8; 16],
+    src_port: u16,
+    dst_ip: &[u8; 16],
+    dst_port: u16,
+    client_isn: u32,
+    cookie: u32,
+    epoch: u32,
+) -> bool {
+    let c_now =
+        compute_syn_cookie_v6(secret, src_ip, src_port, dst_ip, dst_port, client_isn, epoch);
+    if cookie == c_now {
+        return true;
+    }
+    let prev_epoch = seq_sub(epoch, 1);
+    let c_prev = compute_syn_cookie_v6(
+        secret, src_ip, src_port, dst_ip, dst_port, client_isn, prev_epoch,
+    );
+    cookie == c_prev
+}
+
 /// Compute the RFC 9293 TCP checksum over the IPv4 pseudo-header and `tcp_bytes`.
 pub fn tcp_ipv4_checksum(src_ip: &[u8; 4], dst_ip: &[u8; 4], tcp_bytes: &[u8]) -> (r: u16)
     requires
         tcp_bytes@.len() <= 0xffff,
 {
+    let acc = checksum_accumulate(tcp_bytes, 0);
     let tlen = tcp_bytes.len() as u16;
     let s0 = (read_u16_be(src_ip, 0) as u32)
         + (read_u16_be(src_ip, 2) as u32)
@@ -148,7 +207,7 @@ pub fn tcp_ipv4_checksum(src_ip: &[u8; 4], dst_ip: &[u8; 4], tcp_bytes: &[u8]) -
         + (read_u16_be(dst_ip, 2) as u32)
         + (IPV4_PROTO_TCP as u32)
         + (tlen as u32);
-    fold_checksum(checksum_accumulate(tcp_bytes, s0))
+    fold_checksum(s0 + acc)
 }
 
 /// Verify the RFC 9293 TCP checksum over the IPv4 pseudo-header and `tcp_bytes`.
@@ -157,6 +216,22 @@ pub fn tcp_ipv4_checksum_valid(src_ip: &[u8; 4], dst_ip: &[u8; 4], tcp_bytes: &[
         tcp_bytes@.len() <= 0xffff,
 {
     tcp_bytes.len() >= TCP_MIN_HDR_LEN && tcp_ipv4_checksum(src_ip, dst_ip, tcp_bytes) == 0
+}
+
+/// Compute the RFC 9293 / RFC 8200 §8.1 TCP checksum over the IPv6 pseudo-header and `tcp_bytes`.
+pub fn tcp_ipv6_checksum(src_ip: &[u8; 16], dst_ip: &[u8; 16], tcp_bytes: &[u8]) -> (r: u16)
+    requires
+        tcp_bytes@.len() <= 0xffff,
+{
+    ipv6_upper_checksum(src_ip, dst_ip, IPV4_PROTO_TCP, tcp_bytes)
+}
+
+/// Verify the RFC 9293 / RFC 8200 §8.1 TCP checksum over the IPv6 pseudo-header and `tcp_bytes`.
+pub fn tcp_ipv6_checksum_valid(src_ip: &[u8; 16], dst_ip: &[u8; 16], tcp_bytes: &[u8]) -> (ok: bool)
+    requires
+        tcp_bytes@.len() <= 0xffff,
+{
+    tcp_bytes.len() >= TCP_MIN_HDR_LEN && tcp_ipv6_checksum(src_ip, dst_ip, tcp_bytes) == 0
 }
 
 pub struct TcpSegment<'a> {
@@ -233,6 +308,7 @@ pub fn write_tcp_ipv4_frame(
     ensures
         final(buf)@.len() == old(buf)@.len(),
         n <= final(buf)@.len(),
+        n <= MIN_TX_BUF_LEN,
 {
     let opts_len: usize = if with_mss_opt { 4 } else { 0 };
     let tcp_hdr_len: usize = TCP_MIN_HDR_LEN + opts_len;
@@ -353,13 +429,17 @@ pub fn write_closed_rst_reply(
         ack = seq_add(seg.seq, seg_len);
         flags = TCP_RST | TCP_ACK;
     }
-    let empty: [u8; 0] = [];
-    let n = write_tcp_ipv4_frame(
+    let dummy_v6_src: [u8; 16] = [0u8; 16];
+    let dummy_v6_dst: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let n = crate::tls_conn::TlsTcpConn::write_conn_tcp_ctrl_frame(
         tx,
         frame_src_mac,
         my_mac,
         my_ip,
         peer_ip,
+        false,
+        &dummy_v6_src,
+        &dummy_v6_dst,
         ip_id,
         seg.dst_port,
         seg.src_port,
@@ -368,33 +448,191 @@ pub fn write_closed_rst_reply(
         flags,
         0,
         false,
-        &empty,
     );
     Some(n)
 }
 
+/// Write a complete Ethernet + IPv6 + TCP frame into `buf`.
+/// When `with_mss_opt` is true, appends the 4-byte MSS option (`1220` bytes) to the TCP header.
+pub fn write_tcp_ipv6_frame(
+    buf: &mut [u8],
+    dst_mac: &[u8; 6],
+    src_mac: &[u8; 6],
+    src_ip: &[u8; 16],
+    dst_ip: &[u8; 16],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    with_mss_opt: bool,
+    payload: &[u8],
+) -> (n: usize)
+    requires
+        old(buf)@.len() >= MIN_TX_BUF_LEN,
+        payload@.len() <= TCP_MSS,
+    ensures
+        final(buf)@.len() == old(buf)@.len(),
+        n <= final(buf)@.len(),
+        n <= MIN_TX_BUF_LEN,
+{
+    let opts_len: usize = if with_mss_opt { 4 } else { 0 };
+    let tcp_hdr_len: usize = TCP_MIN_HDR_LEN + opts_len;
+    let data_off: usize = ETH_HDR_LEN + IPV6_HDR_LEN + tcp_hdr_len;
+    let max_payload: usize = MIN_TX_BUF_LEN - (ETH_HDR_LEN + IPV6_HDR_LEN + TCP_MIN_HDR_LEN + 4);
+    if buf.len() < MIN_TX_BUF_LEN || payload.len() > max_payload {
+        return 0;
+    }
+    let tcp_total_len: usize = tcp_hdr_len + payload.len();
+    let frame_total_len: usize = ETH_HDR_LEN + IPV6_HDR_LEN + tcp_total_len;
+
+    write_eth_header(buf, dst_mac, src_mac, ETHERTYPE_IPV6);
+    write_ipv6_header(
+        buf,
+        ETH_HDR_LEN,
+        IPV4_PROTO_TCP,
+        64,
+        src_ip,
+        dst_ip,
+        tcp_total_len,
+    );
+
+    let tcp_off: usize = ETH_HDR_LEN + IPV6_HDR_LEN; // 54
+    write_u16_be(buf, tcp_off, src_port);
+    write_u16_be(buf, tcp_off + 2, dst_port);
+    write_u32_be(buf, tcp_off + 4, seq);
+    write_u32_be(buf, tcp_off + 8, ack);
+    buf[tcp_off + 12] = if with_mss_opt { 0x60 } else { 0x50 };
+    buf[tcp_off + 13] = flags;
+    write_u16_be(buf, tcp_off + 14, window);
+    write_u16_be(buf, tcp_off + 16, 0);
+    write_u16_be(buf, tcp_off + 18, 0);
+
+    if with_mss_opt {
+        buf[tcp_off + 20] = 2;
+        buf[tcp_off + 21] = 4;
+        write_u16_be(buf, tcp_off + 22, TCP_MSS as u16);
+    }
+
+    let plen = payload.len();
+    let mut i: usize = 0;
+    while i < plen
+        invariant
+            0 <= i <= plen,
+            plen == payload@.len(),
+            plen <= TCP_MSS,
+            data_off + plen == frame_total_len,
+            frame_total_len <= buf@.len(),
+            buf@.len() == old(buf)@.len(),
+        decreases plen - i,
+    {
+        let di = data_off + i;
+        if di >= buf.len() {
+            break;
+        }
+        buf[di] = payload[i];
+        i += 1;
+    }
+
+    let tcp_csum = tcp_ipv6_checksum(src_ip, dst_ip, &buf[tcp_off..frame_total_len]);
+    write_u16_be(buf, tcp_off + 16, tcp_csum);
+    frame_total_len
+}
+
+/// Emit an RFC 9293 §3.5.2 TCPv6 `RST` reply for an incoming segment targeting a closed
+/// or unknown 4-tuple on an open port.
+pub fn write_closed_rst_reply_v6(
+    tx: &mut [u8],
+    frame_dst_mac: &[u8; 6],
+    reply_dst_mac: &[u8; 6],
+    my_mac: &[u8; 6],
+    my_ip: &[u8; 16],
+    peer_ip: &[u8; 16],
+    seg: &TcpSegment<'_>,
+) -> (r: Option<usize>)
+    requires
+        old(tx)@.len() >= MIN_TX_BUF_LEN,
+    ensures
+        final(tx)@.len() == old(tx)@.len(),
+        r matches Some(n) ==> n <= final(tx)@.len(),
+{
+    if (seg.flags & TCP_RST) != 0 {
+        return None;
+    }
+    if !mac_eq(frame_dst_mac, my_mac)
+        || (frame_dst_mac[0] & 1u8) != 0
+        || !mac_is_valid_unicast(reply_dst_mac)
+        || !is_valid_unicast_ipv6(peer_ip)
+    {
+        return None;
+    }
+    let mut seq: u32 = 0;
+    let mut ack: u32 = 0;
+    let mut flags: u8 = TCP_RST;
+    if (seg.flags & TCP_ACK) != 0 {
+        seq = seg.ack;
+    } else {
+        let syn_inc: u32 = if (seg.flags & TCP_SYN) != 0 { 1 } else { 0 };
+        let fin_inc: u32 = if (seg.flags & TCP_FIN) != 0 { 1 } else { 0 };
+        let plen_u32: u32 = if seg.payload.len() <= 0xffff {
+            seg.payload.len() as u32
+        } else {
+            0xffff
+        };
+        let seg_len = seq_add(plen_u32, syn_inc + fin_inc);
+        ack = seq_add(seg.seq, seg_len);
+        flags = TCP_RST | TCP_ACK;
+    }
+    let dummy_v4_src: [u8; 4] = [0u8; 4];
+    let dummy_v4_dst: [u8; 4] = [0, 0, 0, 1];
+    let n = crate::tls_conn::TlsTcpConn::write_conn_tcp_ctrl_frame(
+        tx,
+        reply_dst_mac,
+        my_mac,
+        &dummy_v4_src,
+        &dummy_v4_dst,
+        true,
+        my_ip,
+        peer_ip,
+        0,
+        seg.dst_port,
+        seg.src_port,
+        seq,
+        ack,
+        flags,
+        0,
+        false,
+    );
+    Some(n)
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TcpConn {
-    pub state: u8,
-    pub peer_mac: [u8; 6],
-    pub peer_ip: [u8; 4],
-    pub peer_port: u16,
-    pub local_port: u16,
-    pub peer_wnd: u16,
-    pub iss: u32,
-    pub rcv_nxt: u32,
     pub rx_buf: [u8; 16384],
     pub rx_len: usize,
     pub cached_resp: CachedResponse,
-    pub resp_ready: bool,
-    pub resp_status: u16,
     pub resp_len: usize,
     pub resp_sent: usize,
     pub resp_acked: usize,
+    pub idle_ticks: u64,
+    pub iss: u32,
+    pub rcv_nxt: u32,
+    pub peer_port: u16,
+    pub local_port: u16,
+    pub peer_wnd: u16,
+    pub resp_status: u16,
+    pub state: u8,
+    pub peer_mac: [u8; 6],
+    pub peer_ip: [u8; 4],
+    pub resp_ready: bool,
     pub fin_sent: bool,
     pub fin_acked: bool,
-    pub idle_ticks: u64,
     pub last_seg_flags: u8,
+    pub peer_ip6: [u8; 16],
+    pub local_ip6: [u8; 16],
+    pub peer_is_ipv6: bool,
 }
 
 impl TcpConn {
@@ -411,26 +649,29 @@ impl TcpConn {
             c.state == TCP_CLOSED,
     {
         TcpConn {
-            state: TCP_CLOSED,
-            peer_mac: [0, 0, 0, 0, 0, 0],
-            peer_ip: [0, 0, 0, 0],
-            peer_port: 0,
-            local_port: 0,
-            peer_wnd: 0,
-            iss: 0,
-            rcv_nxt: 0,
             rx_buf: [0u8; 16384],
             rx_len: 0,
             cached_resp: CachedResponse::zeroed(),
-            resp_ready: false,
-            resp_status: 0,
             resp_len: 0,
             resp_sent: 0,
             resp_acked: 0,
+            idle_ticks: 0,
+            iss: 0,
+            rcv_nxt: 0,
+            peer_port: 0,
+            local_port: 0,
+            peer_wnd: 0,
+            resp_status: 0,
+            state: TCP_CLOSED,
+            peer_mac: [0, 0, 0, 0, 0, 0],
+            peer_ip: [0, 0, 0, 0],
+            resp_ready: false,
             fin_sent: false,
             fin_acked: false,
-            idle_ticks: 0,
             last_seg_flags: 0,
+            peer_ip6: [0u8; 16],
+            local_ip6: [0u8; 16],
+            peer_is_ipv6: false,
         }
     }
 
@@ -442,6 +683,9 @@ impl TcpConn {
         self.state = TCP_CLOSED;
         self.peer_mac = [0, 0, 0, 0, 0, 0];
         self.peer_ip = [0, 0, 0, 0];
+        self.peer_ip6 = [0u8; 16];
+        self.local_ip6 = [0u8; 16];
+        self.peer_is_ipv6 = false;
         self.peer_port = 0;
         self.local_port = HTTP_PORT;
         self.peer_wnd = 0;
@@ -466,35 +710,114 @@ impl TcpConn {
             c.state == TCP_CLOSED,
     {
         TcpConn {
-            state: TCP_CLOSED,
-            peer_mac: [0, 0, 0, 0, 0, 0],
-            peer_ip: [0, 0, 0, 0],
-            peer_port: 0,
-            local_port: HTTP_PORT,
-            peer_wnd: TCP_ADV_WND,
-            iss: 0,
-            rcv_nxt: 0,
             rx_buf: [0u8; 16384],
             rx_len: 0,
             cached_resp: CachedResponse::zeroed(),
-            resp_ready: false,
-            resp_status: 0,
             resp_len: 0,
             resp_sent: 0,
             resp_acked: 0,
+            idle_ticks: 0,
+            iss: 0,
+            rcv_nxt: 0,
+            peer_port: 0,
+            local_port: HTTP_PORT,
+            peer_wnd: TCP_ADV_WND,
+            resp_status: 0,
+            state: TCP_CLOSED,
+            peer_mac: [0, 0, 0, 0, 0, 0],
+            peer_ip: [0, 0, 0, 0],
+            resp_ready: false,
             fin_sent: false,
             fin_acked: false,
-            idle_ticks: 0,
             last_seg_flags: 0,
+            peer_ip6: [0u8; 16],
+            local_ip6: [0u8; 16],
+            peer_is_ipv6: false,
         }
     }
 
     #[inline]
     pub fn matches_peer(&self, peer_ip: &[u8; 4], peer_port: u16, local_port: u16) -> bool {
         self.state != TCP_CLOSED
+            && !self.peer_is_ipv6
             && ipv4_eq(&self.peer_ip, peer_ip)
             && self.peer_port == peer_port
             && self.local_port == local_port
+    }
+
+    #[inline]
+    pub fn matches_peer_v6(
+        &self,
+        peer_ip: &[u8; 16],
+        local_ip: &[u8; 16],
+        peer_port: u16,
+        local_port: u16,
+    ) -> bool {
+        self.state != TCP_CLOSED
+            && self.peer_is_ipv6
+            && ipv6_eq(&self.peer_ip6, peer_ip)
+            && ipv6_eq(&self.local_ip6, local_ip)
+            && self.peer_port == peer_port
+            && self.local_port == local_port
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    fn write_conn_frame(
+        &self,
+        tx: &mut [u8],
+        dst_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        window: u16,
+        with_mss_opt: bool,
+        payload: &[u8],
+    ) -> (n: usize)
+        requires
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+            payload@.len() <= TCP_MSS,
+        ensures
+            final(tx)@.len() == old(tx)@.len(),
+            n <= final(tx)@.len(),
+    {
+        if self.peer_is_ipv6 {
+            write_tcp_ipv6_frame(
+                tx,
+                dst_mac,
+                my_mac,
+                &self.local_ip6,
+                &self.peer_ip6,
+                self.local_port,
+                self.peer_port,
+                seq,
+                ack,
+                flags,
+                window,
+                with_mss_opt,
+                payload,
+            )
+        } else {
+            write_tcp_ipv4_frame(
+                tx,
+                dst_mac,
+                my_mac,
+                my_ip,
+                &self.peer_ip,
+                ip_id,
+                self.local_port,
+                self.peer_port,
+                seq,
+                ack,
+                flags,
+                window,
+                with_mss_opt,
+                payload,
+            )
+        }
     }
 
     #[inline]
@@ -535,6 +858,9 @@ impl TcpConn {
         self.state = TCP_SYN_RCVD;
         self.peer_mac = *peer_mac;
         self.peer_ip = *peer_ip;
+        self.peer_ip6 = [0u8; 16];
+        self.local_ip6 = [0u8; 16];
+        self.peer_is_ipv6 = false;
         self.peer_port = peer_port;
         self.local_port = local_port;
         self.peer_wnd = TCP_ADV_WND;

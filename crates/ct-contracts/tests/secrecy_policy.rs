@@ -63,7 +63,7 @@ fn m3_policy_positive_real_kernel() {
 
     assert_eq!(M3_SECRET_FIELDS.len(), 16);
     assert_eq!(M3_SINK_REGIONS.len(), 3);
-    assert_eq!(rps.len(), 28);
+    assert_eq!(rps.len(), 29);
     assert!(
         rps.iter().any(|r| {
             r.symbol == "p384_ecdsa_sign_raw"
@@ -514,6 +514,17 @@ fn m3_policy_negative_release_points_and_relocs() {
             width: Width::W64,
         };
         assert!(enforce_secrecy_policy_gate(&pe, &symbols, &layout, &rps2).is_err());
+
+        let mut rps3 = base_rps.clone();
+        let rp3 = rps3
+            .iter_mut()
+            .find(|r| r.symbol == "compute_syn_cookie_v6")
+            .unwrap();
+        rp3.spec.what = ReleaseWhat::Reg {
+            reg: REG_RAX,
+            width: Width::W64,
+        };
+        assert!(enforce_secrecy_policy_gate(&pe, &symbols, &layout, &rps3).is_err());
     }
 
     // 6. Over-wide `FixedSlice` (`Const` len 48 -> 49 on RP-5 `p384_ecdsa_sign_raw`, 70 -> 71 on RP-6).

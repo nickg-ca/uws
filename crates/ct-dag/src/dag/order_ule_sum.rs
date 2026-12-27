@@ -1744,22 +1744,41 @@ impl ProofCtx {
             }
         }
         if depth > 0 {
-            if let Some((pos, inner)) = split_add(dag, a1) {
-                let inner_wb = dag.alu_val(Width::W64, AluOp::Add, inner, b1);
-                let reassoc = dag.alu_val(Width::W64, AluOp::Add, pos, inner_wb);
-                if let (Some(eq_re), Some(u_re)) = (
-                    self.prove_eq(dag, reassoc, a),
-                    self.prove_ule_depth(dag, reassoc, b, depth.max(1)),
-                ) {
-                    if let Some(res) = self.try_emit(
-                        dag,
-                        Constraint::Ule { a, b },
-                        ProofRule::SubstConstraint {
-                            c_idx: u_re,
-                            eq_idx: eq_re,
-                        },
+            thread_local! {
+                static REASSOC_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+            }
+            let rd = REASSOC_DEPTH.with(|c| c.get());
+            if rd < 2 {
+                if let Some((pos, inner)) = split_add(dag, a1) {
+                    let inner_wb = dag.alu_val(Width::W64, AluOp::Add, inner, b1);
+                    let reassoc = dag.alu_val(Width::W64, AluOp::Add, pos, inner_wb);
+                    let next_d = if rd == 0 {
+                        depth.max(1)
+                    } else {
+                        depth.saturating_sub(1)
+                    };
+                    REASSOC_DEPTH.with(|c| c.set(rd + 1));
+                    struct ResetReassoc;
+                    impl Drop for ResetReassoc {
+                        fn drop(&mut self) {
+                            REASSOC_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+                        }
+                    }
+                    let _reassoc_guard = ResetReassoc;
+                    if let (Some(eq_re), Some(u_re)) = (
+                        self.prove_eq(dag, reassoc, a),
+                        self.prove_ule_depth(dag, reassoc, b, next_d),
                     ) {
-                        return Some(res);
+                        if let Some(res) = self.try_emit(
+                            dag,
+                            Constraint::Ule { a, b },
+                            ProofRule::SubstConstraint {
+                                c_idx: u_re,
+                                eq_idx: eq_re,
+                            },
+                        ) {
+                            return Some(res);
+                        }
                     }
                 }
             }

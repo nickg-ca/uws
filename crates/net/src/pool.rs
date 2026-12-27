@@ -3,6 +3,7 @@ use uws_tls::aead::zeroize_32;
 use uws_tls::sha256::sha256;
 use vstd::prelude::*;
 
+use crate::ipv6::*;
 use crate::l2_l3::*;
 use crate::tcp::*;
 use crate::tls_conn::*;
@@ -27,38 +28,45 @@ pub const MAX_HANDSHAKE_SLOTS_PER_IP: usize = 16;
 /// under multi-IP load. A single CDN edge POP IP can still occupy all 128 slots when uncontested.
 pub const MAX_FAIR_SHARE_SLOTS_PER_IP: usize = 32;
 
+#[repr(C)]
 pub struct NetState {
-    pub mac: [u8; 6],
+    // [0x00..0x20): 256-bit SYN cookie secret
+    pub isn_secret: [u8; 32],
+    // [0x20..0x68): 9 x 8-byte public counters & cursors (exact 72 B, zero padding)
+    pub active_tx_slot: usize,
+    pub tls_rr: usize,
+    pub arp_replies_sent: u64,
+    pub icmp_echo_replies_sent: u64,
+    pub icmp_echo_replies_rcvd: u64,
+    pub tls_handshakes_started: u64,
+    pub tls_resumptions_served: u64,
+    pub http_requests_served: u64,
+    pub https_requests_served: u64,
+    // [0x68..): 128-slot TLS connection pool
+    pub tls: [TlsTcpConn; TLS_POOL_SIZE],
+    // Plaintext HTTP slots
+    pub tcp0: TcpConn,
+    pub tcp1: TcpConn,
+    // LIVE_NET.meta tail (after tcp1)
     pub xid: u32,
-    pub phase: u8,
+    pub syn_cookie_epoch: u32,
+    pub dhcp_lease_secs: u32,
+    pub mtu: u16,
+    pub ip_id: u16,
+    pub last_http_status: u16,
+    pub last_https_status: u16,
+    pub mac: [u8; 6],
+    pub router_mac: [u8; 6],
     pub ip: [u8; 4],
     pub subnet_mask: [u8; 4],
     pub router: [u8; 4],
     pub dns: [u8; 4],
     pub server_id: [u8; 4],
-    pub mtu: u16,
-    pub router_mac: [u8; 6],
+    pub phase: u8,
     pub router_mac_known: bool,
-    pub ip_id: u16,
-    pub arp_replies_sent: u64,
-    pub icmp_echo_replies_sent: u64,
-    pub icmp_echo_replies_rcvd: u64,
     pub allow_plaintext_http: bool,
-    pub isn_secret: [u8; 32],
-    pub syn_cookie_epoch: u32,
-    pub tcp0: TcpConn,
-    pub tcp1: TcpConn,
-    pub tls: [TlsTcpConn; TLS_POOL_SIZE],
-    pub active_tx_slot: usize,
-    pub tls_rr: usize,
-    pub tls_handshakes_started: u64,
-    pub tls_resumptions_served: u64,
-    pub http_requests_served: u64,
-    pub last_http_status: u16,
-    pub https_requests_served: u64,
-    pub last_https_status: u16,
-    pub dhcp_lease_secs: u32,
     pub dhcp_lease_gen: u8,
+    pub ipv6: Ipv6NetState,
 }
 
 impl NetState {
@@ -66,6 +74,7 @@ impl NetState {
         &&& self.tcp0.wf()
         &&& self.tcp1.wf()
         &&& self.active_tx_slot < TLS_POOL_SIZE
+        &&& self.ipv6.wf()
         &&& forall|i: int| 0 <= i < TLS_POOL_SIZE ==> (#[trigger] self.tls@[i]).wf()
     }
 
@@ -76,37 +85,38 @@ impl NetState {
             s.phase == PHASE_DISCOVERING,
     {
         NetState {
-            mac: [0, 0, 0, 0, 0, 0],
+            isn_secret: [0u8; 32],
+            active_tx_slot: 0,
+            tls_rr: 0,
+            arp_replies_sent: 0,
+            icmp_echo_replies_sent: 0,
+            icmp_echo_replies_rcvd: 0,
+            tls_handshakes_started: 0,
+            tls_resumptions_served: 0,
+            http_requests_served: 0,
+            https_requests_served: 0,
+            tls: [TlsTcpConn::zeroed(); TLS_POOL_SIZE],
+            tcp0: TcpConn::zeroed(),
+            tcp1: TcpConn::zeroed(),
             xid: 0,
-            phase: PHASE_DISCOVERING,
+            syn_cookie_epoch: 0,
+            dhcp_lease_secs: 0,
+            mtu: 0,
+            ip_id: 0,
+            last_http_status: 0,
+            last_https_status: 0,
+            mac: [0, 0, 0, 0, 0, 0],
+            router_mac: [0, 0, 0, 0, 0, 0],
             ip: [0, 0, 0, 0],
             subnet_mask: [0, 0, 0, 0],
             router: [0, 0, 0, 0],
             dns: [0, 0, 0, 0],
             server_id: [0, 0, 0, 0],
-            mtu: 0,
-            router_mac: [0, 0, 0, 0, 0, 0],
+            phase: PHASE_DISCOVERING,
             router_mac_known: false,
-            ip_id: 0,
-            arp_replies_sent: 0,
-            icmp_echo_replies_sent: 0,
-            icmp_echo_replies_rcvd: 0,
             allow_plaintext_http: false,
-            isn_secret: [0u8; 32],
-            syn_cookie_epoch: 0,
-            tcp0: TcpConn::zeroed(),
-            tcp1: TcpConn::zeroed(),
-            tls: [TlsTcpConn::zeroed(); TLS_POOL_SIZE],
-            active_tx_slot: 0,
-            tls_rr: 0,
-            tls_handshakes_started: 0,
-            tls_resumptions_served: 0,
-            http_requests_served: 0,
-            last_http_status: 0,
-            https_requests_served: 0,
-            last_https_status: 0,
-            dhcp_lease_secs: 0,
             dhcp_lease_gen: 0,
+            ipv6: Ipv6NetState::zeroed(),
         }
     }
 
@@ -162,6 +172,7 @@ impl NetState {
         self.last_https_status = 0;
         self.dhcp_lease_secs = 0;
         self.dhcp_lease_gen = 0;
+        self.ipv6 = Ipv6NetState::new(&mac, xid);
 
         let mut i: usize = 0;
         while i < TLS_POOL_SIZE
@@ -170,6 +181,7 @@ impl NetState {
                 self.tcp0.wf(),
                 self.tcp1.wf(),
                 self.active_tx_slot < TLS_POOL_SIZE,
+                self.ipv6.wf(),
                 self.phase == PHASE_DISCOVERING,
                 self.mac@ =~= mac@,
                 self.xid == xid,
@@ -209,38 +221,156 @@ impl NetState {
         seed_in[11] = 0x77;
         seed_in[12] = 0x73;
         let default_secret = sha256(&seed_in);
+        let ipv6 = Ipv6NetState::new(&mac, xid);
         NetState {
-            mac,
+            isn_secret: default_secret,
+            active_tx_slot: 0,
+            tls_rr: 0,
+            arp_replies_sent: 0,
+            icmp_echo_replies_sent: 0,
+            icmp_echo_replies_rcvd: 0,
+            tls_handshakes_started: 0,
+            tls_resumptions_served: 0,
+            http_requests_served: 0,
+            https_requests_served: 0,
+            tls: [TlsTcpConn::new(); TLS_POOL_SIZE],
+            tcp0: TcpConn::new(),
+            tcp1: TcpConn::new(),
             xid,
-            phase: PHASE_DISCOVERING,
+            syn_cookie_epoch: 0,
+            dhcp_lease_secs: 0,
+            mtu: 1460,
+            ip_id: 1,
+            last_http_status: 0,
+            last_https_status: 0,
+            mac,
+            router_mac: [0, 0, 0, 0, 0, 0],
             ip: [0, 0, 0, 0],
             subnet_mask: [255, 255, 255, 255],
             router: [0, 0, 0, 0],
             dns: [169, 254, 169, 254],
             server_id: [0, 0, 0, 0],
-            mtu: 1460,
-            router_mac: [0, 0, 0, 0, 0, 0],
+            phase: PHASE_DISCOVERING,
             router_mac_known: false,
-            ip_id: 1,
-            arp_replies_sent: 0,
-            icmp_echo_replies_sent: 0,
-            icmp_echo_replies_rcvd: 0,
             allow_plaintext_http: true,
-            isn_secret: default_secret,
-            syn_cookie_epoch: 0,
-            tcp0: TcpConn::new(),
-            tcp1: TcpConn::new(),
-            tls: [TlsTcpConn::new(); TLS_POOL_SIZE],
-            active_tx_slot: 0,
-            tls_rr: 0,
-            tls_handshakes_started: 0,
-            tls_resumptions_served: 0,
-            http_requests_served: 0,
-            last_http_status: 0,
-            https_requests_served: 0,
-            last_https_status: 0,
-            dhcp_lease_secs: 0,
             dhcp_lease_gen: 0,
+            ipv6,
+        }
+    }
+
+    /// Configure the IPv6 address prefix length (clamped to `64..=128`).
+    #[inline]
+    pub fn set_ipv6_prefix_len(&mut self, prefix_len: u8)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        self.ipv6.set_prefix_len(prefix_len);
+    }
+
+    /// Expire the current DHCPv6 `IA_NA` lease and return IPv6 state to `DISCOVERING`.
+    #[inline]
+    pub fn expire_ipv6_lease(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            !final(self).ipv6.addr_valid,
+            final(self).ipv6.phase == IPV6_PHASE_DISCOVERING,
+    {
+        self.ipv6.expire_lease();
+    }
+
+    /// Write an ICMPv6 Router Solicitation frame into `tx`.
+    pub fn write_ipv6_rs(&self, tx: &mut [u8]) -> (n: usize)
+        requires
+            old(tx)@.len() >= NDP_RS_FRAME_LEN,
+        ensures
+            final(tx)@.len() == old(tx)@.len(),
+            n == NDP_RS_FRAME_LEN,
+            n <= final(tx)@.len(),
+    {
+        write_icmpv6_rs_frame(tx, &self.mac, &self.ipv6.ll)
+    }
+
+    /// Resend DHCPv6 `SOLICIT` (in `DISCOVERING`) or `REQUEST` (in `REQUESTING`).
+    pub fn write_dhcpv6_retry(&self, tx: &mut [u8]) -> (r: Option<usize>)
+        requires
+            self.wf(),
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        if self.ipv6.phase == IPV6_PHASE_DISCOVERING {
+            let empty: [u8; 0] = [];
+            write_dhcpv6_client_frame(
+                tx,
+                &self.mac,
+                &self.ipv6.ll,
+                &self.ipv6.xid,
+                DHCPV6_SOLICIT,
+                &empty,
+                None,
+            )
+        } else if self.ipv6.phase == IPV6_PHASE_REQUESTING {
+            let sid_len = self.ipv6.server_duid_len;
+            if sid_len > 64 {
+                return None;
+            }
+            write_dhcpv6_client_frame(
+                tx,
+                &self.mac,
+                &self.ipv6.ll,
+                &self.ipv6.xid,
+                DHCPV6_REQUEST,
+                &self.ipv6.server_duid[..sid_len],
+                Some(&self.ipv6.addr),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Write a DHCPv6 `RENEW` (includes `SERVERID`) or `REBIND` (omits `SERVERID`) frame
+    /// while in `IPV6_PHASE_BOUND`.
+    pub fn write_dhcpv6_renew(&self, tx: &mut [u8], rebind: bool) -> (r: Option<usize>)
+        requires
+            self.wf(),
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        if self.ipv6.phase != IPV6_PHASE_BOUND || !self.ipv6.addr_valid {
+            return None;
+        }
+        if rebind {
+            let empty: [u8; 0] = [];
+            write_dhcpv6_client_frame(
+                tx,
+                &self.mac,
+                &self.ipv6.ll,
+                &self.ipv6.xid,
+                DHCPV6_REBIND,
+                &empty,
+                Some(&self.ipv6.addr),
+            )
+        } else {
+            let sid_len = self.ipv6.server_duid_len;
+            if sid_len == 0 || sid_len > 64 {
+                return None;
+            }
+            write_dhcpv6_client_frame(
+                tx,
+                &self.mac,
+                &self.ipv6.ll,
+                &self.ipv6.xid,
+                DHCPV6_RENEW,
+                &self.ipv6.server_duid[..sid_len],
+                Some(&self.ipv6.addr),
+            )
         }
     }
 
@@ -345,8 +475,65 @@ impl NetState {
         !c.is_reclaimable() && !(c.state == TCP_ESTABLISHED && c.tls_stage == TLS_STAGE_APP_DATA)
     }
 
+    pub(crate) fn find_matching_tls_slot_v6(
+        &self,
+        peer_ip: &[u8; 16],
+        local_ip: &[u8; 16],
+        peer_port: u16,
+        local_port: u16,
+    ) -> (res: Option<usize>)
+        requires
+            self.wf(),
+        ensures
+            res matches Some(idx) ==> idx < TLS_POOL_SIZE,
+    {
+        let mut i: usize = 0;
+        while i < TLS_POOL_SIZE
+            invariant
+                0 <= i <= TLS_POOL_SIZE,
+                self.wf(),
+            decreases TLS_POOL_SIZE - i,
+        {
+            if self.tls[i].matches_peer_v6(peer_ip, local_ip, peer_port, local_port) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[inline]
+    fn tls_slot_same_prefix_v6(slot: &TlsTcpConn, peer_ip6: &[u8; 16]) -> bool {
+        slot.peer_is_ipv6
+            && slot.peer_ip6[0] == peer_ip6[0]
+            && slot.peer_ip6[1] == peer_ip6[1]
+            && slot.peer_ip6[2] == peer_ip6[2]
+            && slot.peer_ip6[3] == peer_ip6[3]
+            && slot.peer_ip6[4] == peer_ip6[4]
+            && slot.peer_ip6[5] == peer_ip6[5]
+            && slot.peer_ip6[6] == peer_ip6[6]
+            && slot.peer_ip6[7] == peer_ip6[7]
+    }
+
+    #[inline]
+    fn tls_slot_same_bucket(a: &TlsTcpConn, b: &TlsTcpConn) -> bool {
+        if a.peer_is_ipv6 != b.peer_is_ipv6 {
+            return false;
+        }
+        if a.peer_is_ipv6 {
+            Self::tls_slot_same_prefix_v6(a, &b.peer_ip6)
+        } else {
+            ipv4_eq(&a.peer_ip, &b.peer_ip)
+        }
+    }
+
     #[inline(never)]
-    fn find_fair_share_eviction_slot(&self, peer_ip: &[u8; 4]) -> (res: Option<usize>)
+    fn find_fair_share_eviction_slot_common(
+        &self,
+        is_v6: bool,
+        peer_ip4: &[u8; 4],
+        peer_ip6: &[u8; 16],
+    ) -> (res: Option<usize>)
         requires
             self.wf(),
         ensures
@@ -365,7 +552,12 @@ impl NetState {
                 self.wf(),
             decreases TLS_POOL_SIZE - i,
         {
-            if !self.tls[i].is_reclaimable() && ipv4_eq(&self.tls[i].peer_ip, peer_ip) {
+            let matches = if is_v6 {
+                Self::tls_slot_same_prefix_v6(&self.tls[i], peer_ip6)
+            } else {
+                !self.tls[i].peer_is_ipv6 && ipv4_eq(&self.tls[i].peer_ip, peer_ip4)
+            };
+            if !self.tls[i].is_reclaimable() && matches {
                 let cyc = self.tls[i].cycle_age_ticks;
                 let idl = self.tls[i].idle_ticks;
                 if peer_oldest_idx == TLS_POOL_SIZE
@@ -397,7 +589,6 @@ impl NetState {
             decreases TLS_POOL_SIZE - outer,
         {
             if !self.tls[outer].is_reclaimable() {
-                let cand_ip = self.tls[outer].peer_ip;
                 let mut ip_count: usize = 0;
                 let mut inner: usize = 0;
                 while inner < TLS_POOL_SIZE
@@ -409,7 +600,7 @@ impl NetState {
                     decreases TLS_POOL_SIZE - inner,
                 {
                     if !self.tls[inner].is_reclaimable()
-                        && ipv4_eq(&self.tls[inner].peer_ip, &cand_ip)
+                        && Self::tls_slot_same_bucket(&self.tls[inner], &self.tls[outer])
                     {
                         ip_count += 1;
                     }
@@ -459,7 +650,10 @@ impl NetState {
                 self.wf(),
             decreases TLS_POOL_SIZE - i,
         {
-            if self.tls_slot_is_incomplete_handshake(i) && ipv4_eq(&self.tls[i].peer_ip, peer_ip) {
+            if self.tls_slot_is_incomplete_handshake(i)
+                && !self.tls[i].peer_is_ipv6
+                && ipv4_eq(&self.tls[i].peer_ip, peer_ip)
+            {
                 let cyc = self.tls[i].cycle_age_ticks;
                 let ticks = self.tls[i].idle_ticks;
                 if oldest_idx == TLS_POOL_SIZE
@@ -480,7 +674,58 @@ impl NetState {
         if let Some(idx) = self.find_allocatable_tls_slot() {
             return Some(idx);
         }
-        self.find_fair_share_eviction_slot(peer_ip)
+        let zero6 = [0u8; 16];
+        self.find_fair_share_eviction_slot_common(false, peer_ip, &zero6)
+    }
+
+    #[inline(never)]
+    pub(crate) fn find_allocatable_tls_slot_for_ip6(
+        &self,
+        peer_ip6: &[u8; 16],
+    ) -> (res: Option<usize>)
+        requires
+            self.wf(),
+        ensures
+            res matches Some(idx) ==> idx < TLS_POOL_SIZE,
+    {
+        let mut count: usize = 0;
+        let mut oldest_idx: usize = TLS_POOL_SIZE;
+        let mut oldest_cycle: u16 = 0;
+        let mut oldest_ticks: u16 = 0;
+        let mut i: usize = 0;
+        while i < TLS_POOL_SIZE
+            invariant
+                0 <= i <= TLS_POOL_SIZE,
+                count <= i,
+                oldest_idx <= TLS_POOL_SIZE,
+                self.wf(),
+            decreases TLS_POOL_SIZE - i,
+        {
+            if self.tls_slot_is_incomplete_handshake(i)
+                && Self::tls_slot_same_prefix_v6(&self.tls[i], peer_ip6)
+            {
+                let cyc = self.tls[i].cycle_age_ticks;
+                let ticks = self.tls[i].idle_ticks;
+                if oldest_idx == TLS_POOL_SIZE
+                    || cyc > oldest_cycle
+                    || (cyc == oldest_cycle && ticks > oldest_ticks)
+                {
+                    oldest_idx = i;
+                    oldest_cycle = cyc;
+                    oldest_ticks = ticks;
+                }
+                count += 1;
+            }
+            i += 1;
+        }
+        if count >= MAX_HANDSHAKE_SLOTS_PER_IP && oldest_idx < TLS_POOL_SIZE {
+            return Some(oldest_idx);
+        }
+        if let Some(idx) = self.find_allocatable_tls_slot() {
+            return Some(idx);
+        }
+        let zero4 = [0u8; 4];
+        self.find_fair_share_eviction_slot_common(true, &zero4, peer_ip6)
     }
 
     #[inline(never)]
@@ -564,6 +809,58 @@ impl NetState {
                     assert((old(self).tls@[j]).wf());
                 }
             }
+        }
+    }
+
+    fn tls_accept_cookie_slot_v6(
+        &mut self,
+        idx: usize,
+        reply_mac: &[u8; 6],
+        peer_ip6: &[u8; 16],
+        local_ip6: &[u8; 16],
+        peer_port: u16,
+        local_port: u16,
+        cookie_iss: u32,
+        client_next_seq: u32,
+        peer_wnd: u16,
+    )
+        requires
+            old(self).wf(),
+            idx < TLS_POOL_SIZE,
+        ensures
+            final(self).wf(),
+    {
+        self.tls[idx].accept_syn_cookie_v6(
+            reply_mac,
+            peer_ip6,
+            local_ip6,
+            peer_port,
+            local_port,
+            cookie_iss,
+            client_next_seq,
+        );
+        self.tls[idx].peer_wnd = peer_wnd;
+        proof {
+            assert forall|j: int| 0 <= j < TLS_POOL_SIZE implies (#[trigger] self.tls@[j]).wf() by {
+                if j != idx as int {
+                    assert((old(self).tls@[j]).wf());
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn resolve_reply_mac_v6(&self, eth_src_mac: &[u8; 6], peer_ip6: &[u8; 16]) -> Option<[u8; 6]> {
+        if is_link_local_ipv6(peer_ip6) {
+            if mac_is_valid_unicast(eth_src_mac) {
+                Some(*eth_src_mac)
+            } else {
+                None
+            }
+        } else if self.ipv6.router_known && mac_is_valid_unicast(&self.ipv6.router_mac) {
+            Some(self.ipv6.router_mac)
+        } else {
+            None
         }
     }
 
@@ -933,8 +1230,370 @@ impl NetState {
         None
     }
 
-    /// Process one incoming Ethernet frame `rx` (DHCP + ARP + ICMP) and optionally write a response frame into `tx`.
+    /// Handle an incoming IPv6 Ethernet frame (NDP NS/RA, ICMPv6 Echo Request, DHCPv6).
+    #[inline(never)]
+    fn handle_ipv6_frame(&mut self, rx: &[u8], tx: &mut [u8]) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        let n = self.handle_ipv6_frame_len(rx, tx);
+        if n > 0 && n <= MIN_TX_BUF_LEN {
+            Some(n)
+        } else {
+            None
+        }
+    }
+
+    #[inline(never)]
+    fn handle_ipv6_frame_len(&mut self, rx: &[u8], tx: &mut [u8]) -> (r: usize)
+        requires
+            old(self).wf(),
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r <= final(tx)@.len(),
+    {
+        if rx.len() < ETH_HDR_LEN + IPV6_HDR_LEN {
+            return 0;
+        }
+        let Some(eth) = EthFrame::parse(rx) else {
+            return 0;
+        };
+        if eth.ethertype != ETHERTYPE_IPV6 {
+            return 0;
+        }
+        let Some(ip) = Ipv6Packet::parse(eth.payload) else {
+            return 0;
+        };
+        let is_unicast_dst = mac_eq(&eth.dst_mac, &self.mac);
+        let is_mcast_v6_dst = eth.dst_mac[0] == 0x33 && eth.dst_mac[1] == 0x33;
+        if !is_unicast_dst && !is_mcast_v6_dst {
+            return 0;
+        }
+
+        if ip.next_header == IPV6_PROTO_ICMPV6 && ip.payload.len() >= 1 {
+            let itype = ip.payload[0];
+            if itype == ICMPV6_TYPE_NS {
+                let my_mac = self.mac;
+                let r = handle_icmpv6_ns(&self.ipv6, &eth.src_mac, &my_mac, &ip, tx);
+                if let Some(n) = r {
+                    if self.ipv6.ndp_na_sent < 0xffff_ffff_ffff_ffff {
+                        self.ipv6.ndp_na_sent += 1;
+                    }
+                    return n;
+                }
+                return 0;
+            }
+            if itype == ICMPV6_TYPE_RA {
+                apply_icmpv6_ra(&mut self.ipv6, &ip);
+                return 0;
+            }
+            if itype == ICMPV6_TYPE_ECHO_REQUEST {
+                // Strictly require unicast L2 dst/src and scope parity for Echo.
+                if !is_unicast_dst
+                    || !mac_is_valid_unicast(&eth.src_mac)
+                    || !is_valid_unicast_ipv6(&ip.src)
+                    || !self.ipv6.owns_local_ip(&ip.dst)
+                    || is_link_local_ipv6(&ip.src) != is_link_local_ipv6(&ip.dst)
+                {
+                    return 0;
+                }
+                let Some(echo) = Icmpv6Echo::parse_request(&ip) else {
+                    return 0;
+                };
+                let r = write_icmpv6_echo_reply_frame(
+                    tx,
+                    &eth.src_mac,
+                    &self.mac,
+                    &ip.dst,
+                    &ip.src,
+                    &echo,
+                );
+                if let Some(n) = r {
+                    if self.ipv6.icmpv6_echo_replies_sent < 0xffff_ffff_ffff_ffff {
+                        self.ipv6.icmpv6_echo_replies_sent += 1;
+                    }
+                    return n;
+                }
+                return 0;
+            }
+            return 0;
+        }
+
+        if ip.next_header == IPV4_PROTO_UDP {
+            // Strictly require unicast L2 dst/src and link-local destination for DHCPv6.
+            if !is_unicast_dst
+                || !mac_is_valid_unicast(&eth.src_mac)
+                || !is_link_local_ipv6(&ip.src)
+                || !ipv6_eq(&ip.dst, &self.ipv6.ll)
+            {
+                return 0;
+            }
+            return self.handle_dhcpv6_udp(&ip, tx).unwrap_or(0);
+        }
+        0
+    }
+
+    #[inline(never)]
+    fn handle_dhcpv6_udp(
+        &mut self,
+        ip: &Ipv6Packet<'_>,
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+            ip.payload@.len() <= 0xffff,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        if ip.payload.len() < UDP_HDR_LEN {
+            return None;
+        }
+        let Some(udp) = UdpPacket::parse(ip.payload) else {
+            return None;
+        };
+        if udp.src_port != DHCPV6_SERVER_PORT || udp.dst_port != DHCPV6_CLIENT_PORT {
+            return None;
+        }
+        if !udp_ipv6_checksum_valid(&ip.src, &ip.dst, ip.payload) {
+            return None;
+        }
+        let mut lease = Dhcpv6Lease::zeroed();
+        if !parse_dhcpv6_reply_into(udp.payload, &self.ipv6.xid, &self.mac, &mut lease) {
+            return None;
+        }
+        if lease.server_duid_len == 0 || lease.server_duid_len > 64 {
+            return None;
+        }
+        if lease.msg_type == DHCPV6_ADVERTISE && self.ipv6.phase == IPV6_PHASE_DISCOVERING {
+            self.ipv6.addr = lease.addr;
+            self.ipv6.server_duid = lease.server_duid;
+            self.ipv6.server_duid_len = lease.server_duid_len;
+            self.ipv6.phase = IPV6_PHASE_REQUESTING;
+            let sid_len = lease.server_duid_len;
+            return write_dhcpv6_client_frame(
+                tx,
+                &self.mac,
+                &self.ipv6.ll,
+                &self.ipv6.xid,
+                DHCPV6_REQUEST,
+                &self.ipv6.server_duid[..sid_len],
+                Some(&self.ipv6.addr),
+            );
+        }
+        if lease.msg_type == DHCPV6_REPLY
+            && (self.ipv6.phase == IPV6_PHASE_REQUESTING
+                || self.ipv6.phase == IPV6_PHASE_BOUND)
+        {
+            if self.ipv6.phase == IPV6_PHASE_BOUND
+                && self.ipv6.addr_valid
+                && !ipv6_eq(&lease.addr, &self.ipv6.addr)
+            {
+                return None;
+            }
+            self.ipv6.addr = lease.addr;
+            self.ipv6.addr_valid = true;
+            self.ipv6.server_duid = lease.server_duid;
+            self.ipv6.server_duid_len = lease.server_duid_len;
+            self.ipv6.t1_secs = lease.t1_secs;
+            self.ipv6.t2_secs = lease.t2_secs;
+            self.ipv6.valid_secs = lease.valid_secs;
+            self.ipv6.lease_gen = if self.ipv6.lease_gen == 0xff {
+                0
+            } else {
+                self.ipv6.lease_gen + 1
+            };
+            self.ipv6.phase = IPV6_PHASE_BOUND;
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn handle_https_v6_frame<'a>(
+        &mut self,
+        content: &Content<'a>,
+        tls_cfg: &TlsServerConfig,
+        eth: &EthFrame<'_>,
+        ip: &Ipv6Packet<'_>,
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            tls_cfg.wf(),
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+            ip.payload@.len() <= 0xffff,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        if !mac_eq(&eth.dst_mac, &self.mac)
+            || !mac_is_valid_unicast(&eth.src_mac)
+            || !is_valid_unicast_ipv6(&ip.src)
+            || !self.ipv6.owns_local_ip(&ip.dst)
+            || is_link_local_ipv6(&ip.src) != is_link_local_ipv6(&ip.dst)
+        {
+            return None;
+        }
+        if !tcp_ipv6_checksum_valid(&ip.src, &ip.dst, ip.payload) {
+            return None;
+        }
+        let Some(seg) = TcpSegment::parse(ip.payload) else {
+            return None;
+        };
+        if seg.dst_port != HTTPS_PORT || (seg.flags & (TCP_SYN | TCP_RST)) == (TCP_SYN | TCP_RST) {
+            return None;
+        }
+        let Some(reply_mac) = self.resolve_reply_mac_v6(&eth.src_mac, &ip.src) else {
+            return None;
+        };
+        let my_mac = self.mac;
+        let my_ip = self.ip;
+        let local_ip6 = ip.dst;
+
+        if (seg.flags & TCP_SYN) != 0 && (seg.flags & TCP_ACK) == 0 {
+            if let Some(idx) = self.find_matching_tls_slot_v6(&ip.src, &local_ip6, seg.src_port, seg.dst_port) {
+                if !self.tls_slot(idx).is_reclaimable() {
+                    return self.tls_handle_slot(
+                        idx,
+                        content,
+                        tls_cfg,
+                        &reply_mac,
+                        &my_mac,
+                        &my_ip,
+                        &seg,
+                        tx,
+                    );
+                }
+                self.tls_close_slot(idx);
+            }
+            let cookie = compute_syn_cookie_v6(
+                &self.isn_secret,
+                &ip.src,
+                seg.src_port,
+                &local_ip6,
+                seg.dst_port,
+                seg.seq,
+                self.syn_cookie_epoch,
+            );
+            let n = TlsTcpConn::write_conn_tcp_ctrl_frame(
+                tx,
+                &reply_mac,
+                &my_mac,
+                &my_ip,
+                &self.router,
+                true,
+                &local_ip6,
+                &ip.src,
+                0,
+                seg.dst_port,
+                seg.src_port,
+                cookie,
+                seq_add(seg.seq, 1),
+                TCP_SYN | TCP_ACK,
+                TCP_ADV_WND,
+                true,
+            );
+            return Some(n);
+        }
+
+        if let Some(idx) = self.find_matching_tls_slot_v6(&ip.src, &local_ip6, seg.src_port, seg.dst_port) {
+            return self.tls_handle_slot(
+                idx,
+                content,
+                tls_cfg,
+                &reply_mac,
+                &my_mac,
+                &my_ip,
+                &seg,
+                tx,
+            );
+        }
+
+        if (seg.flags & TCP_ACK) != 0 && (seg.flags & (TCP_SYN | TCP_RST | TCP_FIN)) == 0 {
+            let client_isn = seq_sub(seg.seq, 1);
+            let cookie = seq_sub(seg.ack, 1);
+            if verify_syn_cookie_v6(
+                &self.isn_secret,
+                &ip.src,
+                seg.src_port,
+                &local_ip6,
+                seg.dst_port,
+                client_isn,
+                cookie,
+                self.syn_cookie_epoch,
+            ) {
+                if let Some(raw_idx) = self.find_allocatable_tls_slot_for_ip6(&ip.src) {
+                    let idx = raw_idx % TLS_POOL_SIZE;
+                    self.tls_accept_cookie_slot_v6(
+                        idx,
+                        &reply_mac,
+                        &ip.src,
+                        &local_ip6,
+                        seg.src_port,
+                        seg.dst_port,
+                        cookie,
+                        seg.seq,
+                        seg.window,
+                    );
+                    return self.tls_handle_slot(
+                        idx,
+                        content,
+                        tls_cfg,
+                        &reply_mac,
+                        &my_mac,
+                        &my_ip,
+                        &seg,
+                        tx,
+                    );
+                }
+                return None;
+            }
+        }
+        write_closed_rst_reply_v6(
+            tx,
+            &eth.dst_mac,
+            &reply_mac,
+            &my_mac,
+            &local_ip6,
+            &ip.src,
+            &seg,
+        )
+    }
+
+    /// Process one incoming Ethernet frame `rx` (DHCP + ARP + ICMP + IPv6 NDP/Echo/DHCPv6)
+    /// and optionally write a response frame into `tx`.
     pub fn handle_frame(&mut self, rx: &[u8], tx: &mut [u8]) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        let Some(eth) = EthFrame::parse(rx) else {
+            return None;
+        };
+        if eth.ethertype == ETHERTYPE_IPV6 {
+            return self.handle_ipv6_frame(rx, tx);
+        }
+        self.handle_frame_v4(rx, tx)
+    }
+
+    #[inline(never)]
+    fn handle_frame_v4(&mut self, rx: &[u8], tx: &mut [u8]) -> (r: Option<usize>)
         requires
             old(self).wf(),
             old(tx)@.len() >= MIN_TX_BUF_LEN,
@@ -1308,7 +1967,331 @@ impl NetState {
                 }
             }
         }
-        self.handle_frame(rx, tx)
+        self.handle_frame_v4(rx, tx)
+    }
+
+    #[inline(never)]
+    /// @ct_contract(id = ServerHandleDhcpv6, dae(self), globals(LIVE_NET), len(rx = 54..=2048), tx_modes(tx, sink_pub_secret), dae_len(tx = 1514), alt_untouched(tx), ret = opt_usize(0..=1514))
+    pub fn handle_dhcpv6_frame(
+        &mut self,
+        rx: &[u8],
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            rx@.len() >= ETH_HDR_LEN + IPV6_HDR_LEN,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        let Some(eth) = EthFrame::parse(rx) else {
+            return None;
+        };
+        if eth.ethertype != ETHERTYPE_IPV6 {
+            return None;
+        }
+        let Some(ip) = Ipv6Packet::parse(eth.payload) else {
+            return None;
+        };
+        if ip.next_header != IPV4_PROTO_UDP
+            || !mac_eq(&eth.dst_mac, &self.mac)
+            || !mac_is_valid_unicast(&eth.src_mac)
+            || !is_link_local_ipv6(&ip.src)
+            || !ipv6_eq(&ip.dst, &self.ipv6.ll)
+        {
+            return None;
+        }
+        self.handle_dhcpv6_udp(&ip, tx)
+    }
+
+    #[inline(never)]
+    /// @ct_contract(id = ServerHandleV6Control, dae(self), globals(LIVE_NET), len(rx = 54..=2048), tx_modes(tx, sink_pub_secret), dae_len(tx = 1514), alt_untouched(tx), ret = opt_usize(0..=1514))
+    pub fn handle_ipv6_control_frame(
+        &mut self,
+        rx: &[u8],
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            rx@.len() >= ETH_HDR_LEN + IPV6_HDR_LEN,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        let Some(eth) = EthFrame::parse(rx) else {
+            return None;
+        };
+        if eth.ethertype != ETHERTYPE_IPV6 {
+            return None;
+        }
+        let Some(ip) = Ipv6Packet::parse(eth.payload) else {
+            return None;
+        };
+        let is_unicast_dst = mac_eq(&eth.dst_mac, &self.mac);
+        let is_mcast_v6_dst = eth.dst_mac[0] == 0x33 && eth.dst_mac[1] == 0x33;
+        if !is_unicast_dst && !is_mcast_v6_dst {
+            return None;
+        }
+        if ip.next_header == IPV6_PROTO_ICMPV6 && ip.payload.len() >= 1 {
+            let itype = ip.payload[0];
+            if itype == ICMPV6_TYPE_NS {
+                let my_mac = self.mac;
+                if let Some(n) = handle_icmpv6_ns(&self.ipv6, &eth.src_mac, &my_mac, &ip, tx) {
+                    self.ipv6.ndp_na_sent = self.ipv6.ndp_na_sent.wrapping_add(1);
+                    return Some(n);
+                }
+                return None;
+            }
+            if itype == ICMPV6_TYPE_RA {
+                apply_icmpv6_ra(&mut self.ipv6, &ip);
+                return None;
+            }
+            if itype == ICMPV6_TYPE_ECHO_REQUEST {
+                if !is_unicast_dst
+                    || !mac_is_valid_unicast(&eth.src_mac)
+                    || !is_valid_unicast_ipv6(&ip.src)
+                    || !self.ipv6.owns_local_ip(&ip.dst)
+                    || is_link_local_ipv6(&ip.src) != is_link_local_ipv6(&ip.dst)
+                {
+                    return None;
+                }
+                if let Some(echo) = Icmpv6Echo::parse_request(&ip) {
+                    if let Some(n) = write_icmpv6_echo_reply_frame(
+                        tx,
+                        &eth.src_mac,
+                        &self.mac,
+                        &ip.dst,
+                        &ip.src,
+                        &echo,
+                    ) {
+                        self.ipv6.icmpv6_echo_replies_sent =
+                            self.ipv6.icmpv6_echo_replies_sent.wrapping_add(1);
+                        return Some(n);
+                    }
+                }
+                return None;
+            }
+            return None;
+        }
+        None
+    }
+
+    #[inline(never)]
+    /// @ct_contract(id = ServerHandleFrameV6, dae(self), content, globals(LIVE_NET, LIVE_TLS_CFG), static_arg(tls_cfg = tls_cfg), len(rx = 14..=2048), tx_modes(tx, sink_pub_secret), dae_len(tx = 1514), alt_untouched(tx), ret = opt_usize(0..=1514))
+    pub fn handle_frame_v6_https<'a>(
+        &mut self,
+        content: &Content<'a>,
+        tls_cfg: &TlsServerConfig,
+        rx: &[u8],
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            tls_cfg.wf(),
+            rx@.len() >= ETH_HDR_LEN,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        if rx.len() < ETH_HDR_LEN + IPV6_HDR_LEN {
+            return None;
+        }
+        let Some(eth) = EthFrame::parse(rx) else {
+            return None;
+        };
+        if eth.ethertype != ETHERTYPE_IPV6 {
+            return None;
+        }
+        let Some(ip) = Ipv6Packet::parse(eth.payload) else {
+            return None;
+        };
+        if ip.next_header == IPV4_PROTO_TCP {
+            return self.handle_https_v6_frame(content, tls_cfg, &eth, &ip, tx);
+        }
+        if ip.next_header == IPV4_PROTO_UDP {
+            return self.handle_dhcpv6_frame(rx, tx);
+        }
+        self.handle_ipv6_control_frame(rx, tx)
+    }
+
+    #[inline(never)]
+    /// @ct_contract(id = ServerHandleFrameV4, dae(self), content, globals(LIVE_NET, LIVE_TLS_CFG), static_arg(tls_cfg = tls_cfg), len(rx = 54..=2048), tx_modes(tx, sink_pub_secret), dae_len(tx = 1514), alt_untouched(tx), ret = opt_usize(0..=1514))
+    fn handle_https_v4_frame<'a>(
+        &mut self,
+        content: &Content<'a>,
+        tls_cfg: &TlsServerConfig,
+        rx: &[u8],
+        ip_id: u16,
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            tls_cfg.wf(),
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        let Some(eth) = EthFrame::parse(rx) else {
+            return None;
+        };
+        if eth.ethertype != ETHERTYPE_IPV4 {
+            return None;
+        }
+        let Some(ip) = Ipv4Packet::parse(eth.payload) else {
+            return None;
+        };
+        if ip.proto != IPV4_PROTO_TCP
+            || self.phase != PHASE_BOUND
+            || !ipv4_eq(&ip.dst, &self.ip)
+            || !tcp_ipv4_checksum_valid(&ip.src, &ip.dst, ip.payload)
+        {
+            return None;
+        }
+        let Some(seg) = TcpSegment::parse(ip.payload) else {
+            return None;
+        };
+        if seg.dst_port != HTTPS_PORT {
+            return None;
+        }
+        let bcast_mac = [0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff];
+        if !self.router_mac_known
+            && ipv4_eq(&ip.src, &self.router)
+            && !mac_eq(&eth.src_mac, &bcast_mac)
+        {
+            self.router_mac = eth.src_mac;
+            self.router_mac_known = true;
+        }
+        let my_mac = self.mac;
+        let my_ip = self.ip;
+
+        if (seg.flags & (TCP_SYN | TCP_RST)) == (TCP_SYN | TCP_RST)
+            || !mac_eq(&eth.dst_mac, &self.mac)
+            || (eth.src_mac[0] & 1u8) != 0
+            || !is_valid_unicast_ipv4(&ip.src)
+        {
+            return None;
+        }
+
+        if (seg.flags & TCP_SYN) != 0 && (seg.flags & TCP_ACK) == 0 {
+            if let Some(idx) = self.find_matching_tls_slot(&ip.src, seg.src_port, seg.dst_port) {
+                if !self.tls_slot(idx).is_reclaimable() {
+                    return self.tls_handle_slot(
+                        idx,
+                        content,
+                        tls_cfg,
+                        &eth.src_mac,
+                        &my_mac,
+                        &my_ip,
+                        &seg,
+                        tx,
+                    );
+                }
+                self.tls_close_slot(idx);
+            }
+            let cookie = compute_syn_cookie(
+                &self.isn_secret,
+                &ip.src,
+                seg.src_port,
+                &my_ip,
+                seg.dst_port,
+                seg.seq,
+                self.syn_cookie_epoch,
+            );
+            let n = TlsTcpConn::write_conn_tcp_ctrl_frame(
+                tx,
+                &eth.src_mac,
+                &my_mac,
+                &my_ip,
+                &ip.src,
+                false,
+                &self.ipv6.ll,
+                &self.ipv6.addr,
+                ip_id,
+                seg.dst_port,
+                seg.src_port,
+                cookie,
+                seq_add(seg.seq, 1),
+                TCP_SYN | TCP_ACK,
+                TCP_ADV_WND,
+                true,
+            );
+            return Some(n);
+        }
+
+        if let Some(idx) = self.find_matching_tls_slot(&ip.src, seg.src_port, seg.dst_port) {
+            return self.tls_handle_slot(
+                idx,
+                content,
+                tls_cfg,
+                &eth.src_mac,
+                &my_mac,
+                &my_ip,
+                &seg,
+                tx,
+            );
+        }
+
+        if (seg.flags & TCP_ACK) != 0 && (seg.flags & (TCP_SYN | TCP_RST | TCP_FIN)) == 0 {
+            let client_isn = seq_sub(seg.seq, 1);
+            let cookie = seq_sub(seg.ack, 1);
+            if verify_syn_cookie(
+                &self.isn_secret,
+                &ip.src,
+                seg.src_port,
+                &my_ip,
+                seg.dst_port,
+                client_isn,
+                cookie,
+                self.syn_cookie_epoch,
+            ) {
+                if let Some(raw_idx) = self.find_allocatable_tls_slot_for_ip(&ip.src) {
+                    let idx = raw_idx % TLS_POOL_SIZE;
+                    self.tls_accept_cookie_slot(
+                        idx,
+                        &eth.src_mac,
+                        &ip.src,
+                        seg.src_port,
+                        seg.dst_port,
+                        cookie,
+                        seg.seq,
+                        seg.window,
+                    );
+                    return self.tls_handle_slot(
+                        idx,
+                        content,
+                        tls_cfg,
+                        &eth.src_mac,
+                        &my_mac,
+                        &my_ip,
+                        &seg,
+                        tx,
+                    );
+                }
+                return None;
+            }
+        }
+        write_closed_rst_reply(
+            tx,
+            &eth.dst_mac,
+            &eth.src_mac,
+            &my_mac,
+            &my_ip,
+            &ip.src,
+            ip_id,
+            &seg,
+        )
     }
 
     /// Process one incoming Ethernet frame `rx` including TLS 1.3 + HTTPS on port 443
@@ -1332,158 +2315,25 @@ impl NetState {
             final(tx)@.len() == old(tx)@.len(),
             r matches Some(n) ==> n <= final(tx)@.len(),
     {
-        if let Some(eth) = EthFrame::parse(rx) {
-            let bcast_mac = [0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff];
-            if mac_eq(&eth.dst_mac, &self.mac) || mac_eq(&eth.dst_mac, &bcast_mac) {
-                if eth.ethertype == ETHERTYPE_IPV4 {
-                    if let Some(ip) = Ipv4Packet::parse(eth.payload) {
-                        if ip.proto == IPV4_PROTO_TCP
-                            && self.phase == PHASE_BOUND
-                            && ipv4_eq(&ip.dst, &self.ip)
-                        {
-                            if tcp_ipv4_checksum_valid(&ip.src, &ip.dst, ip.payload) {
-                                if let Some(seg) = TcpSegment::parse(ip.payload) {
-                                    if seg.dst_port == HTTPS_PORT {
-                                        if !self.router_mac_known
-                                            && ipv4_eq(&ip.src, &self.router)
-                                            && !mac_eq(&eth.src_mac, &bcast_mac)
-                                        {
-                                            self.router_mac = eth.src_mac;
-                                            self.router_mac_known = true;
-                                        }
-                                    let my_mac = self.mac;
-                                    let my_ip = self.ip;
-                                    let ip_id = self.next_ip_id();
-
-                                    if (seg.flags & (TCP_SYN | TCP_RST)) == (TCP_SYN | TCP_RST)
-                                        || !mac_eq(&eth.dst_mac, &self.mac)
-                                        || (eth.src_mac[0] & 1u8) != 0
-                                        || !is_valid_unicast_ipv4(&ip.src)
-                                    {
-                                        return None;
-                                    }
-
-                                    if (seg.flags & TCP_SYN) != 0 && (seg.flags & TCP_ACK) == 0 {
-                                        if let Some(idx) = self.find_matching_tls_slot(
-                                            &ip.src,
-                                            seg.src_port,
-                                            seg.dst_port,
-                                        ) {
-                                            if !self.tls_slot(idx).is_reclaimable() {
-                                                return self.tls_handle_slot(
-                                                    idx,
-                                                    content,
-                                                    tls_cfg,
-                                                    &eth.src_mac,
-                                                    &my_mac,
-                                                    &my_ip,
-                                                    &seg,
-                                                    tx,
-                                                );
-                                            }
-                                            self.tls_close_slot(idx);
-                                        }
-                                        let cookie = compute_syn_cookie(
-                                            &self.isn_secret,
-                                            &ip.src,
-                                            seg.src_port,
-                                            &my_ip,
-                                            seg.dst_port,
-                                            seg.seq,
-                                            self.syn_cookie_epoch,
-                                        );
-                                        let empty: [u8; 0] = [];
-                                        let n = write_tcp_ipv4_frame(
-                                            tx,
-                                            &eth.src_mac,
-                                            &my_mac,
-                                            &my_ip,
-                                            &ip.src,
-                                            ip_id,
-                                            seg.dst_port,
-                                            seg.src_port,
-                                            cookie,
-                                            seq_add(seg.seq, 1),
-                                            TCP_SYN | TCP_ACK,
-                                            TCP_ADV_WND,
-                                            true,
-                                            &empty,
-                                        );
-                                        return Some(n);
-                                    }
-
-                                    if let Some(idx) = self.find_matching_tls_slot(
-                                        &ip.src,
-                                        seg.src_port,
-                                        seg.dst_port,
-                                    ) {
-                                        return self.tls_handle_slot(
-                                            idx,
-                                            content,
-                                            tls_cfg,
-                                            &eth.src_mac,
-                                            &my_mac,
-                                            &my_ip,
-                                            &seg,
-                                            tx,
-                                        );
-                                    }
-
-                                    if (seg.flags & TCP_ACK) != 0
-                                        && (seg.flags & (TCP_SYN | TCP_RST | TCP_FIN)) == 0
-                                    {
-                                        let client_isn = seq_sub(seg.seq, 1);
-                                        let cookie = seq_sub(seg.ack, 1);
-                                        if verify_syn_cookie(
-                                            &self.isn_secret,
-                                            &ip.src,
-                                            seg.src_port,
-                                            &my_ip,
-                                            seg.dst_port,
-                                            client_isn,
-                                            cookie,
-                                            self.syn_cookie_epoch,
-                                        ) {
-                                            if let Some(raw_idx) =
-                                                self.find_allocatable_tls_slot_for_ip(&ip.src)
-                                            {
-                                                let idx = raw_idx % TLS_POOL_SIZE;
-                                                self.tls_accept_cookie_slot(
-                                                    idx,
-                                                    &eth.src_mac,
-                                                    &ip.src,
-                                                    seg.src_port,
-                                                    seg.dst_port,
-                                                    cookie,
-                                                    seg.seq,
-                                                    seg.window,
-                                                );
-                                                return self.tls_handle_slot(
-                                                    idx,
-                                                    content,
-                                                    tls_cfg,
-                                                    &eth.src_mac,
-                                                    &my_mac,
-                                                    &my_ip,
-                                                    &seg,
-                                                    tx,
-                                                );
-                                            }
-                                            return None;
-                                        }
-                                    }
-                                    return write_closed_rst_reply(
-                                        tx,
-                                        &eth.dst_mac,
-                                        &eth.src_mac,
-                                        &my_mac,
-                                        &my_ip,
-                                        &ip.src,
-                                        ip_id,
-                                        &seg,
-                                    );
-                                }
-                                }
+        if rx.len() >= ETH_HDR_LEN && read_u16_be(rx, 12) == ETHERTYPE_IPV6 {
+            return self.handle_frame_v6_https(content, tls_cfg, rx, tx);
+        }
+        if rx.len() >= ETH_HDR_LEN + IPV4_HDR_LEN + TCP_MIN_HDR_LEN {
+            if let Some(eth) = EthFrame::parse(rx) {
+                let bcast_mac = [0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff];
+                if mac_eq(&eth.dst_mac, &self.mac) || mac_eq(&eth.dst_mac, &bcast_mac) {
+                    if eth.ethertype == ETHERTYPE_IPV4 {
+                        if let Some(ip) = Ipv4Packet::parse(eth.payload) {
+                            if ip.proto == IPV4_PROTO_TCP
+                                && self.phase == PHASE_BOUND
+                                && ipv4_eq(&ip.dst, &self.ip)
+                                && ip.payload.len() >= TCP_MIN_HDR_LEN
+                                && read_u16_be(ip.payload, 2) == HTTPS_PORT
+                            {
+                                let ip_id = self.next_ip_id();
+                                return self.handle_https_v4_frame(
+                                    content, tls_cfg, rx, ip_id, tx,
+                                );
                             }
                         }
                     }
