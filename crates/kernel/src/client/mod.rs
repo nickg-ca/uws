@@ -11,8 +11,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use uws_net::NetState;
 
-use crate::arch;
-
 pub use dns::resolve_dns_a;
 pub use http::http_plain_exchange;
 pub use secret_manager::{gcp_boot_sync, gcp_send_heartbeat};
@@ -64,8 +62,7 @@ fn secret_id_str() -> &'static str {
 /// Draw fresh CSPRNG values for outbound DNS TX IDs (`1..=65535`), ephemeral UDP/TCP
 /// source ports (`49152..=65534`), and RFC 6528 outbound TCP initial sequence numbers.
 fn next_outbound_random(net: &NetState, tag: &[u8; 8]) -> (u16, u16, u32) {
-    let seq = OUTBOUND_RNG_SEQ.fetch_add(1, Ordering::Relaxed);
-    let ent = arch::hardware_entropy_32(tag, &net.mac, seq);
+    let ent = crate::serve::drbg_public_32(tag, &net.mac);
     let raw_id = u16::from_le_bytes([ent[0], ent[1]]);
     let tx_id = if raw_id == 0 { 1 } else { raw_id };
     let raw_port = u16::from_le_bytes([ent[2], ent[3]]);

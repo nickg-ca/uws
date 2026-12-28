@@ -1,8 +1,8 @@
 use crate::{
-    CANONICAL_UPPER_START, KernelMemoryLayout, MMIO_NOTIFY_BASE, MmuError, PAGE_MASK, PAGE_SIZE,
-    PD_HUGE_PAT_BIT, PD_HUGE_RSVD_MASK, PT_ENTRIES, PT_POOL_PAGES, PTE_ACCESSED, PTE_DIRTY,
-    PTE_GLOBAL, PTE_NX, PTE_PCD, PTE_PRESENT, PTE_PS, PTE_PWT, PTE_USER, PTE_WRITABLE,
-    PageTableArena, PeSectionSpec, build_split_2mb_pt,
+    CANONICAL_UPPER_START, KernelMemoryLayout, MMIO_ISR_BASE, MMIO_NOTIFY_BASE, MmuError,
+    PAGE_MASK, PAGE_SIZE, PD_HUGE_PAT_BIT, PD_HUGE_RSVD_MASK, PT_ENTRIES, PT_POOL_PAGES,
+    PTE_ACCESSED, PTE_DIRTY, PTE_GLOBAL, PTE_NX, PTE_PAT_4K, PTE_PCD, PTE_PRESENT, PTE_PS, PTE_PWT,
+    PTE_USER, PTE_WRITABLE, PageTableArena, PeSectionSpec, build_split_2mb_pt,
 };
 
 extern crate std;
@@ -129,6 +129,8 @@ fn build_kernel_tables_and_verify_permissions_and_guards() {
     }
 
     // Modern MMIO notify mapping at fixed MMIO_NOTIFY_BASE.
+    assert!(arena.lookup_effective(MMIO_NOTIFY_BASE as u64).is_none());
+    assert!(arena.lookup_effective(MMIO_ISR_BASE as u64).is_none());
     let notify_phys = 0xfe00_4000usize;
     let mapped = arena
         .map_notify_page_fixed_checked(
@@ -150,7 +152,64 @@ fn build_kernel_tables_and_verify_permissions_and_guards() {
     assert_eq!(ntr.phys, (notify_phys + 0x12) as u64);
     assert!(ntr.writable && !ntr.executable && ntr.pwt && ntr.pcd && !ntr.user);
 
-    // map_mmio cannot overwrite MMIO_NOTIFY_BASE!
+    // Modern MMIO read-to-clear ISR mapping immediately after MMIO_NOTIFY_BASE:
+    // shares the exact same PML4/PDPT/PD/PT page (0 extra PT pool pages).
+    let pool_used_before_isr = arena.pool_used;
+    let isr_phys = 0xfe00_2000usize;
+    let isr_mapped = arena
+        .map_isr_page_fixed_checked(
+            isr_phys,
+            PAGE_SIZE,
+            true,
+            summary.image_start,
+            summary.image_end,
+            layout.k_guard,
+            layout.k_top_guard,
+            layout.df_guard,
+        )
+        .unwrap();
+    assert_eq!(isr_mapped, MMIO_ISR_BASE);
+    assert_eq!(MMIO_ISR_BASE, MMIO_NOTIFY_BASE + PAGE_SIZE);
+    assert_eq!(arena.pool_used, pool_used_before_isr);
+    assert!(arena.check_isr_page_mapped(isr_mapped));
+    let itr = arena
+        .lookup_effective((MMIO_ISR_BASE + 0x14) as u64)
+        .unwrap();
+    assert_eq!(itr.phys, (isr_phys + 0x14) as u64);
+    assert!(
+        !itr.writable
+            && !itr.executable
+            && itr.pwt
+            && itr.pcd
+            && !itr.user
+            && !itr.global
+            && !itr.is_huge
+    );
+    // Notify mapping remains intact and writable.
+    assert!(arena.check_notify_page_mapped(MMIO_NOTIFY_BASE));
+    let ntr2 = arena
+        .lookup_effective((MMIO_NOTIFY_BASE + 0x12) as u64)
+        .unwrap();
+    assert_eq!(ntr2, ntr);
+
+    // Inspect raw PTE flags for MMIO_ISR_BASE: P | PWT | PCD | A | NX, NO W, NO D.
+    let idx_of = |e: u64| -> usize { (((e & PAGE_MASK) - arena.pool_base) / 4096) as usize };
+    let isr_va = MMIO_ISR_BASE as u64;
+    let pdpt_idx = idx_of(arena.pml4.entries[((isr_va >> 39) & 0x1ff) as usize]);
+    let pd_idx = idx_of(arena.pool[pdpt_idx].entries[((isr_va >> 30) & 0x1ff) as usize]);
+    let pt_idx = idx_of(arena.pool[pd_idx].entries[((isr_va >> 21) & 0x1ff) as usize]);
+    let isr_pte = arena.pool[pt_idx].entries[((isr_va >> 12) & 0x1ff) as usize];
+    assert_eq!(
+        isr_pte,
+        (isr_phys as u64) | PTE_PRESENT | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_NX
+    );
+    assert_eq!(isr_pte & PTE_WRITABLE, 0);
+    assert_eq!(isr_pte & PTE_DIRTY, 0);
+    assert_eq!(isr_pte & PTE_USER, 0);
+    assert_eq!(isr_pte & PTE_GLOBAL, 0);
+    assert_eq!(isr_pte & PTE_PAT_4K, 0);
+
+    // map_mmio cannot overwrite MMIO_NOTIFY_BASE or MMIO_ISR_BASE!
     assert_eq!(
         arena.map_mmio_checked(
             MMIO_NOTIFY_BASE,
@@ -159,6 +218,15 @@ fn build_kernel_tables_and_verify_permissions_and_guards() {
             summary.image_end
         ),
         Err(MmuError::OverlapsNotifyPage)
+    );
+    assert_eq!(
+        arena.map_mmio_checked(
+            MMIO_ISR_BASE,
+            PAGE_SIZE,
+            summary.image_start,
+            summary.image_end
+        ),
+        Err(MmuError::OverlapsIsrPage)
     );
     // map_mmio cannot overlap kernel image or null page.
     assert_eq!(
@@ -300,6 +368,120 @@ fn rejects_rwx_overlap_non_canonical_and_guard_in_text() {
         ),
         Err(MmuError::OverlapsUnexpectedMapping)
     );
+
+    // ISR page validation: null, unaligned, wrong length, out-of-range, guard, image, and .text.
+    assert_eq!(
+        arena.map_isr_page_fixed_checked(
+            0,
+            PAGE_SIZE,
+            true,
+            summary.image_start,
+            summary.image_end,
+            layout.k_guard,
+            layout.k_top_guard,
+            layout.df_guard,
+        ),
+        Err(MmuError::OverlapsNullPage)
+    );
+    assert_eq!(
+        arena.map_isr_page_fixed_checked(
+            0xfe00_2001,
+            PAGE_SIZE,
+            true,
+            summary.image_start,
+            summary.image_end,
+            layout.k_guard,
+            layout.k_top_guard,
+            layout.df_guard,
+        ),
+        Err(MmuError::UnalignedAddress)
+    );
+    assert_eq!(
+        arena.map_isr_page_fixed_checked(
+            0xfe00_2000,
+            1,
+            true,
+            summary.image_start,
+            summary.image_end,
+            layout.k_guard,
+            layout.k_top_guard,
+            layout.df_guard,
+        ),
+        Err(MmuError::InvalidIsrLength)
+    );
+    assert_eq!(
+        arena.map_isr_page_fixed_checked(
+            1usize << 46,
+            PAGE_SIZE,
+            true,
+            summary.image_start,
+            summary.image_end,
+            layout.k_guard,
+            layout.k_top_guard,
+            layout.df_guard,
+        ),
+        Err(MmuError::PhysOutOfRange)
+    );
+    assert_eq!(
+        arena.map_isr_page_fixed_checked(
+            layout.k_guard,
+            PAGE_SIZE,
+            false,
+            summary.image_start,
+            summary.image_end,
+            layout.k_guard,
+            layout.k_top_guard,
+            layout.df_guard,
+        ),
+        Err(MmuError::OverlapsGuardPage)
+    );
+    assert_eq!(
+        arena.map_isr_page_fixed_checked(
+            sections[1].start,
+            PAGE_SIZE,
+            true,
+            summary.image_start,
+            summary.image_end,
+            layout.k_guard,
+            layout.k_top_guard,
+            layout.df_guard,
+        ),
+        Err(MmuError::OverlapsKernelImage)
+    );
+    assert_eq!(
+        arena.map_isr_page_fixed_checked(
+            sections[0].start,
+            PAGE_SIZE,
+            false,
+            summary.image_start,
+            summary.image_end,
+            layout.k_guard,
+            layout.k_top_guard,
+            layout.df_guard,
+        ),
+        Err(MmuError::OverlapsUnexpectedMapping)
+    );
+    // Legacy dummy ISR page mapped from .rdata succeeds as RO+NX+WB (no W, no D).
+    assert_eq!(
+        arena.map_isr_page_fixed_checked(
+            sections[1].start,
+            PAGE_SIZE,
+            false,
+            summary.image_start,
+            summary.image_end,
+            layout.k_guard,
+            layout.k_top_guard,
+            layout.df_guard,
+        ),
+        Ok(MMIO_ISR_BASE)
+    );
+    assert!(arena.check_isr_page_mapped(MMIO_ISR_BASE));
+    let leg_itr = arena.lookup_effective(MMIO_ISR_BASE as u64).unwrap();
+    assert_eq!(leg_itr.phys, sections[1].start as u64);
+    assert!(
+        !leg_itr.writable && !leg_itr.executable && !leg_itr.pwt && !leg_itr.pcd && !leg_itr.user
+    );
+    assert!(!arena.check_isr_page_mapped(MMIO_NOTIFY_BASE));
 }
 
 #[test]
@@ -389,6 +571,19 @@ fn accessed_and_dirty_preset_and_mutation_soundness() {
     arena
         .map_notify_page_fixed_checked(
             notify_phys,
+            PAGE_SIZE,
+            true,
+            summary.image_start,
+            summary.image_end,
+            layout.k_guard,
+            layout.k_top_guard,
+            layout.df_guard,
+        )
+        .unwrap();
+    let isr_phys = 0xfe00_2000usize;
+    arena
+        .map_isr_page_fixed_checked(
+            isr_phys,
             PAGE_SIZE,
             true,
             summary.image_start,
@@ -513,6 +708,7 @@ fn accessed_and_dirty_preset_and_mutation_soundness() {
     assert_eq!(n_tr.phys, notify_phys_2 as u64);
     assert!(n_tr.writable && !n_tr.executable && n_tr.pwt && n_tr.pcd && !n_tr.user);
     assert!(arena.check_notify_page_mapped(MMIO_NOTIFY_BASE));
+    assert!(arena.check_isr_page_mapped(MMIO_ISR_BASE));
 }
 
 fn build_synthetic_pe32_plus_page(

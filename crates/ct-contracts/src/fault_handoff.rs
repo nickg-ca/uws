@@ -37,8 +37,8 @@ use uws_x86_ct::symbolic::step::{StepBlockCtx, SymCoreState, step_sym_inst};
 
 use crate::boundaries::{ensure_safety_func_stack_steps, ensure_safety_rsp_bounds_in_func};
 use crate::secrecy_policy::{
-    EXPECTED_TOTAL_SECRET_BYTES, LIVE_NET_BYTES, LIVE_NET_TLS_BYTES, LIVE_TLS_CFG_BYTES,
-    M3_SECRET_FIELDS,
+    EXPECTED_TOTAL_SECRET_BYTES, LIVE_DRBG_BYTES, LIVE_NET_BYTES, LIVE_NET_TLS_BYTES,
+    LIVE_TLS_CFG_BYTES, M3_SECRET_FIELDS,
 };
 use crate::steady_state::{
     build_uws_irq_eoi_isr_cert, compute_transitive_static_refs, find_symbol_vma,
@@ -50,9 +50,9 @@ pub const LIVE_NET_ISN_SECRET_LEN: u64 = 32;
 pub const LIVE_NET_TLS_OFFSET: u64 = 0x68;
 pub const SCRUB_DEFAULT_MAX_STEPS: usize = 12_000_000;
 pub const SCRUB_EXPECTED_ZEROED_BYTES: usize =
-    (LIVE_NET_ISN_SECRET_LEN + LIVE_NET_TLS_BYTES + LIVE_TLS_CFG_BYTES) as usize;
-pub const SCRUB_EXPECTED_RW_SECRET_FIELDS: usize = 15;
-pub const SCRUB_EXPECTED_RW_SECRET_BYTES: u64 = 2_142_992;
+    (LIVE_NET_ISN_SECRET_LEN + LIVE_NET_TLS_BYTES + LIVE_TLS_CFG_BYTES + LIVE_DRBG_BYTES) as usize;
+pub const SCRUB_EXPECTED_RW_SECRET_FIELDS: usize = 16;
+pub const SCRUB_EXPECTED_RW_SECRET_BYTES: u64 = 2_143_024;
 
 pub const DF_GUARD_BYTES: u64 = 4096;
 pub const DF_STACK_USABLE_BYTES: u64 = 16_384;
@@ -593,6 +593,8 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
         find_static_exact_or_contains(symbols, "LIVE_NET", "LIVE_NET", LIVE_NET_BYTES)?;
     let (live_tls_cfg_base, _) =
         find_static_exact_or_contains(symbols, "LIVE_TLS_CFG", "LIVE_TLS_CFG", LIVE_TLS_CFG_BYTES)?;
+    let (live_drbg_base, _) =
+        find_static_exact_or_contains(symbols, "LIVE_DRBG", "LIVE_DRBG", LIVE_DRBG_BYTES)?;
 
     let (span_lo, span_hi, code_span_len) = trace_reachable_code_span(pe, scrub_rip)?;
     check_code_range_reloc_free(pe, "scrub_live_secrets", span_lo, span_hi)?;
@@ -603,8 +605,11 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
     let live_tls_cfg_end = live_tls_cfg_base
         .checked_add(LIVE_TLS_CFG_BYTES)
         .ok_or("LIVE_TLS_CFG end overflow")?;
-    let arena_base = live_net_base.min(live_tls_cfg_base);
-    let arena_end = live_net_end.max(live_tls_cfg_end);
+    let live_drbg_end = live_drbg_base
+        .checked_add(LIVE_DRBG_BYTES)
+        .ok_or("LIVE_DRBG end overflow")?;
+    let arena_base = live_net_base.min(live_tls_cfg_base).min(live_drbg_base);
+    let arena_end = live_net_end.max(live_tls_cfg_end).max(live_drbg_end);
     let arena_len_u64 = arena_end - arena_base;
     if arena_len_u64 > 0x4000_0000 {
         return Err(format!(
@@ -619,7 +624,8 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
     );
     let tls_span = (live_net_base + LIVE_NET_TLS_OFFSET, LIVE_NET_TLS_BYTES);
     let cfg_span = (live_tls_cfg_base, LIVE_TLS_CFG_BYTES);
-    let rw_spans = [isn_span, tls_span, cfg_span];
+    let drbg_span = (live_drbg_base, LIVE_DRBG_BYTES);
+    let rw_spans = [isn_span, tls_span, cfg_span, drbg_span];
 
     // Confirm the 3 mapped spans are pairwise disjoint.
     for i in 0..rw_spans.len() {
@@ -721,11 +727,12 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
         ));
     }
 
-    // Verify EVERY single byte in all 3 RW spans is `SecByte::Public(0)`.
+    // Verify EVERY single byte in all 4 RW spans is `SecByte::Public(0)`.
     for &(label, base, len) in &[
         ("LIVE_NET.isn_secret", isn_span.0, isn_span.1),
         ("LIVE_NET.tls", tls_span.0, tls_span.1),
         ("LIVE_TLS_CFG", cfg_span.0, cfg_span.1),
+        ("LIVE_DRBG", drbg_span.0, drbg_span.1),
     ] {
         let start = (base - arena_base) as usize;
         let end = start + (len as usize);
@@ -782,6 +789,7 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
             RegionKind::BufferRw => {
                 let parent_base = match field.parent_region {
                     "LIVE_TLS_CFG" => live_tls_cfg_base,
+                    "LIVE_DRBG" => live_drbg_base,
                     "LIVE_NET.head" | "LIVE_NET.tls" => {
                         if field.parent_region == "LIVE_NET.tls" {
                             live_net_base + LIVE_NET_TLS_OFFSET
@@ -838,7 +846,7 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
         ));
     }
 
-    let total_zeroed_bytes = (isn_span.1 + tls_span.1 + cfg_span.1) as usize;
+    let total_zeroed_bytes = (isn_span.1 + tls_span.1 + cfg_span.1 + drbg_span.1) as usize;
     if total_zeroed_bytes != SCRUB_EXPECTED_ZEROED_BYTES {
         return Err(format!(
             "scrub zeroed byte count mismatch: got {total_zeroed_bytes}, expected {SCRUB_EXPECTED_ZEROED_BYTES}"
@@ -874,6 +882,8 @@ fn collect_fault_globals(symbols: &[(u64, String)]) -> Result<Vec<StaticGlobalRe
         find_static_exact_or_contains(symbols, "LIVE_NET", "LIVE_NET", LIVE_NET_BYTES)?;
     let (live_tls_cfg_base, _) =
         find_static_exact_or_contains(symbols, "LIVE_TLS_CFG", "LIVE_TLS_CFG", LIVE_TLS_CFG_BYTES)?;
+    let (live_drbg_base, _) =
+        find_static_exact_or_contains(symbols, "LIVE_DRBG", "LIVE_DRBG", LIVE_DRBG_BYTES)?;
 
     Ok(vec![
         StaticGlobalRegion {
@@ -901,6 +911,13 @@ fn collect_fault_globals(symbols: &[(u64, String)]) -> Result<Vec<StaticGlobalRe
             name: "LIVE_TLS_CFG",
             base: live_tls_cfg_base,
             len: LIVE_TLS_CFG_BYTES,
+            is_dma: false,
+            is_sink: false,
+        },
+        StaticGlobalRegion {
+            name: "LIVE_DRBG",
+            base: live_drbg_base,
+            len: LIVE_DRBG_BYTES,
             is_dma: false,
             is_sink: false,
         },
@@ -1762,6 +1779,8 @@ pub fn verify_post_ebs_stage_handoff(
         find_static_exact_or_contains(symbols, "LIVE_NET", "LIVE_NET", LIVE_NET_BYTES)?;
     let (live_tls_cfg_base, _) =
         find_static_exact_or_contains(symbols, "LIVE_TLS_CFG", "LIVE_TLS_CFG", LIVE_TLS_CFG_BYTES)?;
+    let (live_drbg_base, _) =
+        find_static_exact_or_contains(symbols, "LIVE_DRBG", "LIVE_DRBG", LIVE_DRBG_BYTES)?;
 
     let globals = vec![
         StaticGlobalRegion {
@@ -1789,6 +1808,13 @@ pub fn verify_post_ebs_stage_handoff(
             name: "LIVE_TLS_CFG",
             base: live_tls_cfg_base,
             len: LIVE_TLS_CFG_BYTES,
+            is_dma: false,
+            is_sink: false,
+        },
+        StaticGlobalRegion {
+            name: "LIVE_DRBG",
+            base: live_drbg_base,
+            len: LIVE_DRBG_BYTES,
             is_dma: false,
             is_sink: false,
         },

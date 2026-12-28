@@ -10,6 +10,7 @@ use vstd::prelude::*;
 use crate::MIN_TX_BUF_LEN;
 use crate::ipv6::*;
 use crate::l2_l3::*;
+use crate::virtio::{TX_OFFLOAD_CSUM, TX_OFFLOAD_TSO4, TX_OFFLOAD_TSO6, TxMeta};
 use crate::wire::*;
 
 verus! {
@@ -20,9 +21,12 @@ verus! {
 
 pub const TLS_POOL_SIZE: usize = 128;
 pub const MAX_TLS_CONNS: usize = TLS_POOL_SIZE;
+pub const MAX_TX_FRAME_LEN: usize = 16_352;
 pub const TCP_RCV_WND: u32 = 65535;
 pub const TCP_ADV_WND: u16 = 65535;
-pub const TCP_SEND_WND: usize = 32 * TCP_MSS;
+/// Maximum in-flight TCP send window: exact multiple of `TLS_APP_RECORD_MAX_ENC` (`4 * 16_260`),
+/// fitting inside an unscaled 16-bit TCP receive window (`<= 65_535`).
+pub const TCP_SEND_WND: usize = 65_040;
 
 pub open spec fn spec_seq_add(a: u32, b: nat) -> u32 {
     (((a as nat) + b) % 0x1_0000_0000) as u32
@@ -194,6 +198,31 @@ pub fn verify_syn_cookie_v6(
     cookie == c_prev
 }
 
+/// Compute the un-inverted folded RFC 9293 IPv4 TCP pseudo-header sum for Virtio TX offload.
+///
+/// Pass `tcp_len = 0` for `VIRTIO_NET_HDR_GSO_TCPV4`, or `tcp_total_len` for `GSO_NONE`.
+pub fn tcp_ipv4_pseudo_sum(src_ip: &[u8; 4], dst_ip: &[u8; 4], tcp_len: u16) -> (r: u16) {
+    let s0 = (read_u16_be(src_ip, 0) as u32)
+        + (read_u16_be(src_ip, 2) as u32)
+        + (read_u16_be(dst_ip, 0) as u32)
+        + (read_u16_be(dst_ip, 2) as u32)
+        + (IPV4_PROTO_TCP as u32)
+        + (tcp_len as u32);
+    fold_checksum_uninverted(s0)
+}
+
+/// Compute the un-inverted folded RFC 8200 §8.1 IPv6 TCP pseudo-header sum for Virtio TX offload.
+///
+/// Pass `tcp_len = 0` for `VIRTIO_NET_HDR_GSO_TCPV6`, or `tcp_total_len` for `GSO_NONE`.
+pub fn tcp_ipv6_pseudo_sum(src_ip: &[u8; 16], dst_ip: &[u8; 16], tcp_len: u16) -> (r: u16) {
+    fold_checksum_uninverted(ipv6_pseudo_header_sum(
+        src_ip,
+        dst_ip,
+        IPV4_PROTO_TCP,
+        tcp_len as usize,
+    ))
+}
+
 /// Compute the RFC 9293 TCP checksum over the IPv4 pseudo-header and `tcp_bytes`.
 pub fn tcp_ipv4_checksum(src_ip: &[u8; 4], dst_ip: &[u8; 4], tcp_bytes: &[u8]) -> (r: u16)
     requires
@@ -282,10 +311,488 @@ impl<'a> TcpSegment<'a> {
             payload: &b[hdr_len..b.len()],
         })
     }
+
+    /// Parse the TCP Maximum Segment Size option (kind 2, len 4) from a raw TCP segment `b`.
+    /// Clamps any parsed MSS to `536..=1420` (IPv4) or `536..=1220` (IPv6); returns `1220`
+    /// when the peer omits the option or provides a malformed option list.
+    pub fn parse_mss(b: &[u8], is_ipv6: bool) -> (mss: u16)
+        ensures
+            536u16 <= mss,
+            mss <= (if is_ipv6 { TCP_MSS as u16 } else { TCP_MSS_V4 as u16 }),
+    {
+        if b.len() < TCP_MIN_HDR_LEN {
+            return TCP_MSS as u16;
+        }
+        let dof_byte: u8 = b[12];
+        let dof_words = (dof_byte >> 4u8) as usize;
+        assert(dof_words <= 15usize) by (bit_vector)
+            requires
+                dof_words == ((dof_byte >> 4u8) as usize),
+        ;
+        let hdr_len = dof_words * 4;
+        if hdr_len <= TCP_MIN_HDR_LEN || hdr_len > b.len() {
+            return TCP_MSS as u16;
+        }
+        let mut off: usize = TCP_MIN_HDR_LEN;
+        while off < hdr_len
+            invariant
+                TCP_MIN_HDR_LEN <= off <= hdr_len,
+                hdr_len <= b@.len(),
+            decreases hdr_len - off,
+        {
+            let kind = b[off];
+            if kind == 0 {
+                break;
+            }
+            if kind == 1 {
+                off = off + 1;
+            } else {
+                if off + 1 >= hdr_len {
+                    break;
+                }
+                let opt_len = b[off + 1] as usize;
+                if opt_len < 2 || opt_len > hdr_len - off {
+                    break;
+                }
+                if kind == 2 && opt_len == 4 {
+                    let raw = read_u16_be(b, off + 2);
+                    return clamp_peer_mss(raw, is_ipv6);
+                }
+                off = off + opt_len;
+            }
+        }
+        TCP_MSS as u16
+    }
+}
+
+/// Clamp a peer-advertised TCP MSS to `[536, 1420]` (IPv4) or `[536, 1220]` (IPv6).
+/// A value of `0` yields the conservative default `TCP_MSS` (`1220`).
+#[inline]
+pub fn clamp_peer_mss(raw_mss: u16, is_ipv6: bool) -> (mss: u16)
+    ensures
+        536u16 <= mss,
+        mss <= (if is_ipv6 { TCP_MSS as u16 } else { TCP_MSS_V4 as u16 }),
+{
+    let max_mss: u16 = if is_ipv6 {
+        TCP_MSS as u16
+    } else {
+        TCP_MSS_V4 as u16
+    };
+    if raw_mss == 0 {
+        TCP_MSS as u16
+    } else if raw_mss < 536 {
+        536
+    } else if raw_mss > max_mss {
+        max_mss
+    } else {
+        raw_mss
+    }
+}
+
+/// Write a complete Ethernet + IPv4 + TCP frame into `buf` with optional Virtio CSUM / TSO offload.
+///
+/// Supports super-frames up to `MAX_TX_FRAME_LEN` (`16,352 B`) when `buf.len() >= frame_total_len`.
+/// - When `gso_size > 0`: computes the IPv4 header checksum in SW, writes the un-inverted
+///   pseudo-header sum with `tcp_len = 0` when `TX_OFFLOAD_TSO4` is active (or `0` for SW GSO),
+///   and records `TxMeta::tcp_offload(gso_size, 34, false, true)` in `*meta_out`.
+/// - When `gso_size == 0` and `TX_OFFLOAD_CSUM` is active: writes the un-inverted pseudo-header
+///   sum with `tcp_len = tcp_total_len` and records `TxMeta::tcp_offload(0, 34, false, true)`.
+/// - Otherwise: computes the full SW RFC 1071 TCP checksum and records `TxMeta::plain()`.
+pub fn write_tcp_ipv4_frame_ex(
+    buf: &mut [u8],
+    dst_mac: &[u8; 6],
+    src_mac: &[u8; 6],
+    src_ip: &[u8; 4],
+    dst_ip: &[u8; 4],
+    ip_id: u16,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    with_mss_opt: bool,
+    payload: &[u8],
+    gso_size: u16,
+    hw_offloads: u8,
+    meta_out: &mut TxMeta,
+) -> (n: usize)
+    requires
+        old(buf)@.len() >= MIN_TX_BUF_LEN,
+    ensures
+        final(buf)@.len() == old(buf)@.len(),
+        n <= final(buf)@.len(),
+        n <= MAX_TX_FRAME_LEN,
+{
+    *meta_out = TxMeta::plain();
+    let opts_len: usize = if with_mss_opt { 4 } else { 0 };
+    let tcp_hdr_len: usize = TCP_MIN_HDR_LEN + opts_len;
+    let hdr_end: usize = ETH_HDR_LEN + IPV4_HDR_LEN + tcp_hdr_len;
+    if buf.len() < hdr_end || buf.len() < MIN_TX_BUF_LEN {
+        return 0;
+    }
+    let max_frame: usize = if buf.len() < MAX_TX_FRAME_LEN {
+        buf.len()
+    } else {
+        MAX_TX_FRAME_LEN
+    };
+    if payload.len() > max_frame - hdr_end {
+        return 0;
+    }
+    let tcp_total_len: usize = tcp_hdr_len + payload.len();
+    let ip_total_len: usize = IPV4_HDR_LEN + tcp_total_len;
+    let frame_total_len: usize = ETH_HDR_LEN + ip_total_len;
+
+    write_eth_header(buf, dst_mac, src_mac, ETHERTYPE_IPV4);
+
+    // IPv4 header at offset 14..34
+    let ip_off: usize = ETH_HDR_LEN;
+    buf[ip_off] = 0x45;
+    buf[ip_off + 1] = 0;
+    write_u16_be(buf, ip_off + 2, ip_total_len as u16);
+    write_u16_be(buf, ip_off + 4, ip_id);
+    write_u16_be(buf, ip_off + 6, 0x4000); // DF
+    buf[ip_off + 8] = 64;
+    buf[ip_off + 9] = IPV4_PROTO_TCP;
+    write_u16_be(buf, ip_off + 10, 0);
+    write_ipv4_addr(buf, ip_off + 12, src_ip);
+    write_ipv4_addr(buf, ip_off + 16, dst_ip);
+    let ip_csum = internet_checksum(&buf[ip_off..ip_off + IPV4_HDR_LEN]);
+    write_u16_be(buf, ip_off + 10, ip_csum);
+
+    // TCP header at offset 34
+    let tcp_off: usize = ETH_HDR_LEN + IPV4_HDR_LEN;
+    write_u16_be(buf, tcp_off, src_port);
+    write_u16_be(buf, tcp_off + 2, dst_port);
+    write_u32_be(buf, tcp_off + 4, seq);
+    write_u32_be(buf, tcp_off + 8, ack);
+    buf[tcp_off + 12] = if with_mss_opt { 0x60 } else { 0x50 };
+    buf[tcp_off + 13] = flags;
+    write_u16_be(buf, tcp_off + 14, window);
+    write_u16_be(buf, tcp_off + 16, 0); // checksum placeholder
+    write_u16_be(buf, tcp_off + 18, 0); // urgent pointer
+
+    if with_mss_opt {
+        buf[tcp_off + 20] = 2;
+        buf[tcp_off + 21] = 4;
+        write_u16_be(buf, tcp_off + 22, TCP_MSS_V4 as u16);
+    }
+
+    let plen = payload.len();
+    let mut i: usize = 0;
+    while i < plen
+        invariant
+            0 <= i <= plen,
+            plen == payload@.len(),
+            hdr_end + plen == frame_total_len,
+            frame_total_len <= max_frame,
+            max_frame <= buf@.len(),
+            buf@.len() == old(buf)@.len(),
+        decreases plen - i,
+    {
+        buf[hdr_end + i] = payload[i];
+        i += 1;
+    }
+
+    let hw_csum = (hw_offloads & TX_OFFLOAD_CSUM) != 0;
+    let hw_tso = hw_csum && (hw_offloads & TX_OFFLOAD_TSO4) != 0;
+    if gso_size > 0 {
+        let tcp_csum = if hw_tso {
+            tcp_ipv4_pseudo_sum(src_ip, dst_ip, 0)
+        } else {
+            0u16
+        };
+        write_u16_be(buf, tcp_off + 16, tcp_csum);
+        *meta_out = TxMeta::tcp_offload(gso_size, tcp_off as u16, false, true);
+    } else if hw_csum {
+        let tcp_csum = tcp_ipv4_pseudo_sum(src_ip, dst_ip, tcp_total_len as u16);
+        write_u16_be(buf, tcp_off + 16, tcp_csum);
+        *meta_out = TxMeta::tcp_offload(0, tcp_off as u16, false, true);
+    } else {
+        let tcp_csum = tcp_ipv4_checksum(src_ip, dst_ip, &buf[tcp_off..frame_total_len]);
+        write_u16_be(buf, tcp_off + 16, tcp_csum);
+    }
+    frame_total_len
+}
+
+/// Write a complete Ethernet + IPv6 + TCP frame into `buf` with optional Virtio CSUM / TSO offload.
+pub fn write_tcp_ipv6_frame_ex(
+    buf: &mut [u8],
+    dst_mac: &[u8; 6],
+    src_mac: &[u8; 6],
+    src_ip: &[u8; 16],
+    dst_ip: &[u8; 16],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    with_mss_opt: bool,
+    payload: &[u8],
+    gso_size: u16,
+    hw_offloads: u8,
+    meta_out: &mut TxMeta,
+) -> (n: usize)
+    requires
+        old(buf)@.len() >= MIN_TX_BUF_LEN,
+    ensures
+        final(buf)@.len() == old(buf)@.len(),
+        n <= final(buf)@.len(),
+        n <= MAX_TX_FRAME_LEN,
+{
+    *meta_out = TxMeta::plain();
+    let opts_len: usize = if with_mss_opt { 4 } else { 0 };
+    let tcp_hdr_len: usize = TCP_MIN_HDR_LEN + opts_len;
+    let hdr_end: usize = ETH_HDR_LEN + IPV6_HDR_LEN + tcp_hdr_len;
+    if buf.len() < hdr_end || buf.len() < MIN_TX_BUF_LEN {
+        return 0;
+    }
+    let max_frame: usize = if buf.len() < MAX_TX_FRAME_LEN {
+        buf.len()
+    } else {
+        MAX_TX_FRAME_LEN
+    };
+    if payload.len() > max_frame - hdr_end {
+        return 0;
+    }
+    let tcp_total_len: usize = tcp_hdr_len + payload.len();
+    let frame_total_len: usize = ETH_HDR_LEN + IPV6_HDR_LEN + tcp_total_len;
+
+    write_eth_header(buf, dst_mac, src_mac, ETHERTYPE_IPV6);
+    write_ipv6_header(
+        buf,
+        ETH_HDR_LEN,
+        IPV4_PROTO_TCP,
+        64,
+        src_ip,
+        dst_ip,
+        tcp_total_len,
+    );
+
+    let tcp_off: usize = ETH_HDR_LEN + IPV6_HDR_LEN; // 54
+    write_u16_be(buf, tcp_off, src_port);
+    write_u16_be(buf, tcp_off + 2, dst_port);
+    write_u32_be(buf, tcp_off + 4, seq);
+    write_u32_be(buf, tcp_off + 8, ack);
+    buf[tcp_off + 12] = if with_mss_opt { 0x60 } else { 0x50 };
+    buf[tcp_off + 13] = flags;
+    write_u16_be(buf, tcp_off + 14, window);
+    write_u16_be(buf, tcp_off + 16, 0);
+    write_u16_be(buf, tcp_off + 18, 0);
+
+    if with_mss_opt {
+        buf[tcp_off + 20] = 2;
+        buf[tcp_off + 21] = 4;
+        write_u16_be(buf, tcp_off + 22, TCP_MSS as u16);
+    }
+
+    let plen = payload.len();
+    let mut i: usize = 0;
+    while i < plen
+        invariant
+            0 <= i <= plen,
+            plen == payload@.len(),
+            hdr_end + plen == frame_total_len,
+            frame_total_len <= max_frame,
+            max_frame <= buf@.len(),
+            buf@.len() == old(buf)@.len(),
+        decreases plen - i,
+    {
+        buf[hdr_end + i] = payload[i];
+        i += 1;
+    }
+
+    let hw_csum = (hw_offloads & TX_OFFLOAD_CSUM) != 0;
+    let hw_tso = hw_csum && (hw_offloads & TX_OFFLOAD_TSO6) != 0;
+    if gso_size > 0 {
+        let tcp_csum = if hw_tso {
+            tcp_ipv6_pseudo_sum(src_ip, dst_ip, 0)
+        } else {
+            0u16
+        };
+        write_u16_be(buf, tcp_off + 16, tcp_csum);
+        *meta_out = TxMeta::tcp_offload(gso_size, tcp_off as u16, true, true);
+    } else if hw_csum {
+        let tcp_csum = tcp_ipv6_pseudo_sum(src_ip, dst_ip, tcp_total_len as u16);
+        write_u16_be(buf, tcp_off + 16, tcp_csum);
+        *meta_out = TxMeta::tcp_offload(0, tcp_off as u16, true, true);
+    } else {
+        let tcp_csum = tcp_ipv6_checksum(src_ip, dst_ip, &buf[tcp_off..frame_total_len]);
+        write_u16_be(buf, tcp_off + 16, tcp_csum);
+    }
+    frame_total_len
+}
+
+/// Verified software-GSO segment builder: extracts one valid Ethernet+IP+TCP segment from a
+/// TCP super-frame into `dst`, updating `tot_len`/`payload_len`, `ip_id`, `seq`, `FIN`/`PSH`
+/// (kept only when `is_last`), and full RFC 1071 IPv4/TCP checksums.
+#[inline(never)]
+/// @ct_contract(id = NetBuildGsoSegment, public_only, tx_modes(dst, sink_pub_secret), len(superframe = 0..=16352), dae_len(dst = 16352), ret = opt_usize(0..=16352))
+pub fn build_gso_segment_from_superframe(
+    superframe: &[u8],
+    tcp_off: usize,
+    is_ipv6: bool,
+    seg_idx: usize,
+    payload_off: usize,
+    seg_payload_len: usize,
+    is_last: bool,
+    dst: &mut [u8],
+) -> (res: Option<usize>)
+    ensures
+        final(dst)@.len() == old(dst)@.len(),
+        res matches Some(n) ==> n <= final(dst)@.len() && n >= tcp_off + TCP_MIN_HDR_LEN,
+{
+    let expected_tcp_off: usize = if is_ipv6 {
+        ETH_HDR_LEN + IPV6_HDR_LEN
+    } else {
+        ETH_HDR_LEN + IPV4_HDR_LEN
+    };
+    if tcp_off != expected_tcp_off {
+        return None;
+    }
+    let t_off = expected_tcp_off;
+    if superframe.len() < t_off + TCP_MIN_HDR_LEN {
+        return None;
+    }
+    if superframe.len() > 0xffff {
+        return None;
+    }
+    let dof_byte: u8 = if is_ipv6 {
+        superframe[ETH_HDR_LEN + IPV6_HDR_LEN + 12]
+    } else {
+        superframe[ETH_HDR_LEN + IPV4_HDR_LEN + 12]
+    };
+    let dof_words = (dof_byte >> 4u8) as usize;
+    assert(dof_words <= 15usize) by (bit_vector)
+        requires
+            dof_words == ((dof_byte >> 4u8) as usize),
+    ;
+    let tcp_hdr_len = dof_words * 4;
+    if tcp_hdr_len < TCP_MIN_HDR_LEN || tcp_hdr_len > superframe.len() - tcp_off {
+        return None;
+    }
+    let hdr_end = tcp_off + tcp_hdr_len;
+    let total_payload = superframe.len() - hdr_end;
+    if payload_off > total_payload || seg_payload_len > total_payload - payload_off {
+        return None;
+    }
+    if hdr_end > dst.len() || seg_payload_len > dst.len() - hdr_end {
+        return None;
+    }
+    let out_len = hdr_end + seg_payload_len;
+    if out_len > 0xffff {
+        return None;
+    }
+    let tcp_total_len = tcp_hdr_len + seg_payload_len;
+    if tcp_total_len > 0xffff {
+        return None;
+    }
+
+    // Copy Ethernet + IP + TCP headers.
+    let mut h: usize = 0;
+    while h < hdr_end
+        invariant
+            0 <= h <= hdr_end,
+            hdr_end <= superframe@.len(),
+            hdr_end <= dst@.len(),
+            dst@.len() == old(dst)@.len(),
+        decreases hdr_end - h,
+    {
+        dst[h] = superframe[h];
+        h += 1;
+    }
+
+    // Copy segment payload slice.
+    let src_pay_off = hdr_end + payload_off;
+    let mut p: usize = 0;
+    while p < seg_payload_len
+        invariant
+            0 <= p <= seg_payload_len,
+            src_pay_off + seg_payload_len <= superframe@.len(),
+            superframe@.len() <= 0xffff,
+            hdr_end + seg_payload_len == out_len,
+            out_len <= dst@.len(),
+            dst@.len() == old(dst)@.len(),
+        decreases seg_payload_len - p,
+    {
+        let di = hdr_end + p;
+        let si = src_pay_off + p;
+        if di >= dst.len() || si >= superframe.len() {
+            break;
+        }
+        dst[di] = superframe[si];
+        p += 1;
+    }
+
+    // Advance TCP sequence number and mask FIN/PSH on non-final segments.
+    if is_ipv6 {
+        let v6_tcp_off: usize = ETH_HDR_LEN + IPV6_HDR_LEN;
+        if out_len < v6_tcp_off + TCP_MIN_HDR_LEN || out_len > dst.len() {
+            return None;
+        }
+        let orig_seq = read_u32_be(dst, v6_tcp_off + 4);
+        let seg_seq = seq_add(orig_seq, payload_off as u32);
+        write_u32_be(dst, v6_tcp_off + 4, seg_seq);
+        if !is_last {
+            let orig_flags = dst[v6_tcp_off + 13];
+            dst[v6_tcp_off + 13] = orig_flags & !(TCP_FIN | TCP_PSH);
+        }
+        // Zero TCP checksum before software RFC 1071 computation.
+        write_u16_be(dst, v6_tcp_off + 16, 0);
+        write_u16_be(dst, ETH_HDR_LEN + 4, tcp_total_len as u16);
+        let src_ip6 = read_ipv6_addr(dst, ETH_HDR_LEN + 8);
+        let dst_ip6 = read_ipv6_addr(dst, ETH_HDR_LEN + 24);
+        let csum = tcp_ipv6_checksum(&src_ip6, &dst_ip6, &dst[v6_tcp_off..out_len]);
+        write_u16_be(dst, v6_tcp_off + 16, csum);
+    } else {
+        let v4_tcp_off: usize = ETH_HDR_LEN + IPV4_HDR_LEN;
+        if out_len < v4_tcp_off + TCP_MIN_HDR_LEN || out_len > dst.len() {
+            return None;
+        }
+        let orig_seq = read_u32_be(dst, v4_tcp_off + 4);
+        let seg_seq = seq_add(orig_seq, payload_off as u32);
+        write_u32_be(dst, v4_tcp_off + 4, seg_seq);
+        if !is_last {
+            let orig_flags = dst[v4_tcp_off + 13];
+            dst[v4_tcp_off + 13] = orig_flags & !(TCP_FIN | TCP_PSH);
+        }
+        // Zero TCP checksum before software RFC 1071 computation.
+        write_u16_be(dst, v4_tcp_off + 16, 0);
+        let ip_total_len = IPV4_HDR_LEN + tcp_total_len;
+        write_u16_be(dst, ETH_HDR_LEN + 2, ip_total_len as u16);
+        let orig_id = read_u16_be(dst, ETH_HDR_LEN + 4);
+        let seg_lo_usize: usize = seg_idx & 0xffffusize;
+        proof {
+            assert(seg_lo_usize <= 0xffffusize) by (bit_vector)
+                requires
+                    seg_lo_usize == (seg_idx & 0xffffusize),
+            ;
+        }
+        let seg_lo: u32 = seg_lo_usize as u32;
+        let sum_id: u32 = (orig_id as u32) + seg_lo;
+        let masked_id: u32 = sum_id & 0xffffu32;
+        proof {
+            assert(masked_id <= 0xffffu32) by (bit_vector)
+                requires
+                    masked_id == (sum_id & 0xffffu32),
+            ;
+        }
+        let new_id = masked_id as u16;
+        write_u16_be(dst, ETH_HDR_LEN + 4, new_id);
+        write_u16_be(dst, ETH_HDR_LEN + 10, 0);
+        let ip_csum = internet_checksum(&dst[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN]);
+        write_u16_be(dst, ETH_HDR_LEN + 10, ip_csum);
+        let src_ip4 = read_ipv4_addr(dst, ETH_HDR_LEN + 12);
+        let dst_ip4 = read_ipv4_addr(dst, ETH_HDR_LEN + 16);
+        let csum = tcp_ipv4_checksum(&src_ip4, &dst_ip4, &dst[v4_tcp_off..out_len]);
+        write_u16_be(dst, v4_tcp_off + 16, csum);
+    }
+    Some(out_len)
 }
 
 /// Write a complete Ethernet + IPv4 + TCP frame into `buf`.
-/// When `with_mss_opt` is true, appends the 4-byte MSS option (`1220` bytes) to the TCP header.
+/// When `with_mss_opt` is true, appends the 4-byte MSS option (`1420` bytes) to the TCP header.
 pub fn write_tcp_ipv4_frame(
     buf: &mut [u8],
     dst_mac: &[u8; 6],
@@ -353,7 +860,7 @@ pub fn write_tcp_ipv4_frame(
     if with_mss_opt {
         buf[tcp_off + 20] = 2;
         buf[tcp_off + 21] = 4;
-        write_u16_be(buf, tcp_off + 22, TCP_MSS as u16);
+        write_u16_be(buf, tcp_off + 22, TCP_MSS_V4 as u16);
     }
 
     let plen = payload.len();

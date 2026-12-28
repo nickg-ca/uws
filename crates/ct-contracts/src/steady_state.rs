@@ -27,17 +27,17 @@ use uws_ct_explorer::explorer::{
 
 /// Concrete fallback layout constants re-exported from `uws_ct_dag::pe` (single source of truth).
 pub use uws_ct_dag::pe::{
-    CONTENT_REF_BASE, CONTENT_REF_LEN, MMIO_NOTIFY_BASE, MMIO_NOTIFY_LEN, NIC_STRUCT_BASE,
-    NIC_STRUCT_LEN, STEADY_STATE_STACK_BYTES, STEADY_STATE_STACK_TOP, SteadyStatePlacement,
-    is_dead_panic_symbol,
+    CONTENT_REF_BASE, CONTENT_REF_LEN, MMIO_ISR_BASE, MMIO_ISR_LEN, MMIO_NOTIFY_BASE,
+    MMIO_NOTIFY_LEN, NIC_STRUCT_BASE, NIC_STRUCT_LEN, STEADY_STATE_STACK_BYTES,
+    STEADY_STATE_STACK_TOP, SteadyStatePlacement, is_dead_panic_symbol,
 };
 pub const STEADY_STATE_MIN_STACK_HEADROOM_BYTES: u64 = 16 * 1024;
 #[allow(dead_code)]
 pub const STEADY_STATE_NON_ISR_STACK_FLOOR: u64 =
     (STEADY_STATE_STACK_TOP - STEADY_STATE_STACK_BYTES) + 128;
 pub const QUEUE_MEM_BYTES: u64 = 131_072;
-pub const BUFFERS_RX_BYTES: u64 = 32 * 2048; // 65,536
-pub const BUFFERS_TX_BYTES: u64 = 2048;
+pub const BUFFERS_RX_BYTES: u64 = 256 * 2048; // 524,288
+pub const BUFFERS_TX_BYTES: u64 = 64 * 16_384; // 1,048,576
 
 /// Total wall-clock budget for the M2 `run_network` steady-state certification
 /// (M1's per-entry budget `DEFAULT_PER_ENTRY_TIMEOUT_SECS` is unchanged).
@@ -177,34 +177,49 @@ fn compute_uwsc_blob_len(slice: &[u8]) -> usize {
 }
 
 /// Synthesize the exact Verus-verifiable `OwnedFuncCert` for `uws_irq_eoi_isr`:
-/// ```asm
-/// push %rax
-/// mov $0x20, %al
-/// out %al, $0xa0
-/// out %al, $0x20
-/// pop %rax
-/// iretq
-/// ```
+/// Supports both the 9-instruction PIC-masking ISR (`push rax; mov al, 0xff; out 0x21, al;
+/// out 0xa1, al; mov al, 0x20; out 0xa0, al; out 0x20, al; pop rax; iretq`) and the legacy
+/// 6-instruction synthetic test ISR (`push rax; mov al, 0x20; out 0xa0, al; out 0x20, al;
+/// pop rax; iretq`), failing closed on any unexpected opcode or length > 16.
 pub fn build_uws_irq_eoi_isr_cert(
     pe: &PeSections,
     symbols: &[(u64, String)],
 ) -> Result<OwnedFuncCert, String> {
     let isr_rip = find_symbol_vma(symbols, "uws_irq_eoi_isr")?;
 
-    // Verify exact 6-instruction sequence at `isr_rip` in `.text`.
+    // Scan straight-line ISR instructions until `Iretq` (max 16 instructions).
     let mut cur = isr_rip;
     let mut decoded = Vec::new();
-    for _ in 0..6 {
+    let mut saw_iretq = false;
+    for idx in 0..16 {
         let (inst, len) = decode_at_rip(pe.code_base, &pe.code, cur)?;
+        let is_iret = matches!(inst, X86Inst::Iretq);
+        if !is_iret
+            && !matches!(
+                inst,
+                X86Inst::Push { .. }
+                    | X86Inst::Mov { .. }
+                    | X86Inst::PortOut { .. }
+                    | X86Inst::Pop { .. }
+            )
+        {
+            return Err(format!(
+                "uws_irq_eoi_isr @ 0x{isr_rip:x} inst[{idx}]: unexpected opcode {inst:?}"
+            ));
+        }
         decoded.push((cur, inst, len));
         cur = cur.wrapping_add(len as u64);
+        if is_iret {
+            saw_iretq = true;
+            break;
+        }
     }
-    if !matches!(decoded[5].1, X86Inst::Iretq) {
+    if !saw_iretq || decoded.len() < 2 {
         return Err(format!(
-            "uws_irq_eoi_isr @ 0x{isr_rip:x}: expected 6th instruction Iretq, got {:?}",
-            decoded[5].1
+            "uws_irq_eoi_isr @ 0x{isr_rip:x}: did not terminate with Iretq within 16 instructions"
         ));
     }
+    let body_len = decoded.len() - 1;
 
     // Exact 8-node `spec_isr_func_shape_ok(..., 8)` layout:
     //   n0 = Var(0) = ret_rip
@@ -388,9 +403,9 @@ pub fn build_uws_irq_eoi_isr_cert(
     let mut ov_len = entry_overrides.len();
     ov_buf[..ov_len].copy_from_slice(&entry_overrides);
 
-    let mut inst_hints = Vec::with_capacity(5);
+    let mut inst_hints = Vec::with_capacity(body_len);
     let mut cur_var = 3u16;
-    for &(rip, inst, inst_len) in &decoded[..5] {
+    for &(rip, inst, inst_len) in &decoded[..body_len] {
         assert_eq!(core.rip, rip);
         let hint = uws_ct_explorer::explorer::build_inst_hint(
             &mut b_dag,
@@ -439,12 +454,12 @@ pub fn build_uws_irq_eoi_isr_cert(
         inst_hints.push(hint);
     }
 
-    // Build `OwnedIretqCert` at `decoded[5]` (`iretq`).
+    // Build `OwnedIretqCert` at `decoded[body_len]` (`iretq`).
     let aw_rsp = uws_ct_dag::dag::read_reg_local(&core.regs, REG_RSP, Width::W64, true);
     let rsp_hint = b_ctx
         .prove_word_pub_masked(&mut b_dag, &aw_rsp, Width::W64)
         .ok_or_else(|| "uws_irq_eoi_isr: RSP not public before iretq".to_string())?;
-    let iret_fallthrough = core.rip.wrapping_add(decoded[5].2 as u64);
+    let iret_fallthrough = core.rip.wrapping_add(decoded[body_len].2 as u64);
     let mk_frame_mem =
         |dag: &mut SymDag, ctx: &mut ProofCtx, disp: i64| -> Result<MemAccessCert, String> {
             ctx.prove_mem_access(
@@ -549,6 +564,8 @@ pub fn collect_steady_state_globals(
     let (hs_started_base, _) = find_static_symbol_span(symbols, "LAST_TLS_HANDSHAKES_STARTED", 8)?;
     let (live_net_base, live_net_len) =
         find_static_symbol_span(symbols, "LIVE_NET", crate::secrecy_policy::LIVE_NET_BYTES)?;
+    let (live_drbg_base, live_drbg_len) =
+        find_static_symbol_span(symbols, "LIVE_DRBG", crate::secrecy_policy::LIVE_DRBG_BYTES)?;
     let (rxq_base, _) = find_static_symbol_span(symbols, "RX_QUEUE_MEM", QUEUE_MEM_BYTES)?;
     let (txq_base, _) = find_static_symbol_span(symbols, "TX_QUEUE_MEM", QUEUE_MEM_BYTES)?;
     let bufs_base = find_module_static_vma(symbols, "virtio_net", "BUFFERS")?;
@@ -574,6 +591,13 @@ pub fn collect_steady_state_globals(
             name: "LIVE_TLS_CFG",
             base: tls_cfg_base,
             len: tls_cfg_len,
+            is_dma: false,
+            is_sink: false,
+        },
+        StaticGlobalRegion {
+            name: "LIVE_DRBG",
+            base: live_drbg_base,
+            len: live_drbg_len.min(crate::secrecy_policy::LIVE_DRBG_BYTES),
             is_dma: false,
             is_sink: false,
         },
@@ -691,6 +715,7 @@ pub fn compute_transitive_static_refs(
     let mut indirect_branches: usize = 0;
 
     let placement_opt = SteadyStatePlacement::from_kernel_map(symbols).ok();
+    let sym_entries: HashSet<u64> = symbols.iter().map(|(a, _)| *a).collect();
 
     func_queue.push_back(root_rip);
     seen_funcs.insert(root_rip);
@@ -713,7 +738,7 @@ pub fn compute_transitive_static_refs(
                 if ea >= p.nic_base && ea < p.nic_base + NIC_STRUCT_LEN {
                     refs.insert(p.nic_base);
                     refs.insert(p.nic_base + 0x08);
-                    refs.insert(p.nic_base + 0x68);
+                    refs.insert(p.nic_base + 0x70);
                 }
             }
             // Note: `VirtioNet::send` computes `lea BUFFERS(%rip), %rax; ... add $0x10000`
@@ -812,7 +837,12 @@ pub fn compute_transitive_static_refs(
 
                 match inst {
                     X86Inst::Jmp { target } => {
-                        if !visited_insts.contains(&target) {
+                        if target != f_rip && sym_entries.contains(&target) {
+                            f_calls.insert(target);
+                            if seen_funcs.insert(target) {
+                                func_queue.push_back(target);
+                            }
+                        } else if !visited_insts.contains(&target) {
                             work.push(target);
                         }
                         break;
@@ -991,12 +1021,25 @@ pub fn build_steady_state_layout(
         is_dma: false,
     });
 
+    // MMIO ISR status BAR region (read-to-clear, read-only, non-sink, for Modern Virtio 1.0 `ack_isr`).
+    let mmio_isr_ridx = regions.len() as u8;
+    let mmio_isr_b = dag.const_u64(placement.mmio_isr_base);
+    let mmio_isr_l = dag.const_u64(MMIO_ISR_LEN);
+    regions.push(MemRegionSpec {
+        kind: RegionKind::StackArgRo,
+        base_node: mmio_isr_b,
+        len_node: mmio_isr_l,
+        default_class: RegionDefault::PubUnknown,
+        is_sink: false,
+        is_dma: false,
+    });
+
     // `nic: &mut VirtioNet` (`RCX`) partitioned into immutable descriptor/pointer `StackArgRo`
-    // regions (`[+0x00..+0x40)` and `[+0x48..+0x68)`) and mutable ring-index `BufferRw` regions
-    // (`[+0x40..+0x48)` and `[+0x68..+0x78)`) so `PtrInRegion` invariants compose across calls.
+    // regions (`[+0x00..+0x48)` and `[+0x50..+0x70)`) and mutable ring-index `BufferRw` regions
+    // (`[+0x48..+0x50)` and `[+0x70..+0x90)`) so `PtrInRegion` invariants compose across calls.
     let nic_ro_hdr = regions.len() as u8;
     let nic_b0 = dag.const_u64(placement.nic_base);
-    let nic_l0 = dag.const_u64(0x40);
+    let nic_l0 = dag.const_u64(0x48);
     regions.push(MemRegionSpec {
         kind: RegionKind::StackArgRo,
         base_node: nic_b0,
@@ -1005,7 +1048,7 @@ pub fn build_steady_state_layout(
         is_sink: false,
         is_dma: false,
     });
-    let nic_b1 = dag.const_u64(placement.nic_base + 0x40);
+    let nic_b1 = dag.const_u64(placement.nic_base + 0x48);
     let nic_l1 = dag.const_u64(0x08);
     regions.push(MemRegionSpec {
         kind: RegionKind::BufferRw,
@@ -1016,7 +1059,7 @@ pub fn build_steady_state_layout(
         is_dma: false,
     });
     let nic_ro_txq = regions.len() as u8;
-    let nic_b2 = dag.const_u64(placement.nic_base + 0x48);
+    let nic_b2 = dag.const_u64(placement.nic_base + 0x50);
     let nic_l2 = dag.const_u64(0x20);
     regions.push(MemRegionSpec {
         kind: RegionKind::StackArgRo,
@@ -1026,8 +1069,8 @@ pub fn build_steady_state_layout(
         is_sink: false,
         is_dma: false,
     });
-    let nic_b3 = dag.const_u64(placement.nic_base + 0x68);
-    let nic_l3 = dag.const_u64(NIC_STRUCT_LEN - 0x68);
+    let nic_b3 = dag.const_u64(placement.nic_base + 0x70);
+    let nic_l3 = dag.const_u64(NIC_STRUCT_LEN - 0x70);
     regions.push(MemRegionSpec {
         kind: RegionKind::BufferRw,
         base_node: nic_b3,
@@ -1065,6 +1108,7 @@ pub fn build_steady_state_layout(
 
     // `RegionValInv`s on `nic: &mut VirtioNet` (matching exact compiled offsets in `BOOTX64.EFI`).
     let mmio_rem_c = dag.const_u64(MMIO_NOTIFY_LEN);
+    let mmio_isr_rem_c = dag.const_u64(MMIO_ISR_LEN);
     let q_rem_c = dag.const_u64(QUEUE_MEM_BYTES);
     let mk_wr = |ridx: u8, off: u32, w: Width, lo: u64, hi: u64| RegionValInv {
         region_idx: ridx,
@@ -1092,22 +1136,30 @@ pub fn build_steady_state_layout(
         };
     let region_invs = vec![
         mk_wr(nic_ro_hdr, 0x08, Width::W32, 0, 16), // `notify_mult <= 16`
+        mk_wr(nic_ro_hdr, 0x0e, Width::W16, 0, 4095), // `isr_off < 4096`
         mk_ptr(nic_ro_hdr, 0x10, mmio_ridx, MMIO_NOTIFY_LEN, mmio_rem_c), // `notify_base`
-        mk_wr(nic_ro_hdr, 0x18, Width::W64, 10, 12), // `hdr_len in 10..=12`
-        mk_ptr(nic_ro_hdr, 0x20, rxq_ridx, QUEUE_MEM_BYTES, q_rem_c), // `rxq.base`
-        mk_wr(nic_ro_hdr, 0x28, Width::W64, 1, 4096), // `rxq.size` (64-bit)
-        mk_wr(nic_ro_hdr, 0x28, Width::W32, 1, 4096), // `rxq.size` (32-bit)
-        mk_wr(nic_ro_hdr, 0x30, Width::W64, 0, 65536), // `rxq.avail_off` (64-bit)
-        mk_wr(nic_ro_hdr, 0x30, Width::W32, 0, 65536), // `rxq.avail_off` (32-bit)
-        mk_wr(nic_ro_hdr, 0x38, Width::W64, 0, 81920), // `rxq.used_off` (64-bit)
-        mk_wr(nic_ro_hdr, 0x38, Width::W32, 0, 81920), // `rxq.used_off` (32-bit)
-        mk_ptr(nic_ro_txq, 0x00, txq_ridx, QUEUE_MEM_BYTES, q_rem_c), // `txq.base` (`+0x48`)
-        mk_wr(nic_ro_txq, 0x08, Width::W64, 1, 4096), // `txq.size` (64-bit, `+0x50`)
-        mk_wr(nic_ro_txq, 0x08, Width::W32, 1, 4096), // `txq.size` (32-bit, `+0x50`)
-        mk_wr(nic_ro_txq, 0x10, Width::W64, 0, 65536), // `txq.avail_off` (64-bit, `+0x58`)
-        mk_wr(nic_ro_txq, 0x10, Width::W32, 0, 65536), // `txq.avail_off` (32-bit, `+0x58`)
-        mk_wr(nic_ro_txq, 0x18, Width::W64, 0, 81920), // `txq.used_off` (64-bit, `+0x60`)
-        mk_wr(nic_ro_txq, 0x18, Width::W32, 0, 81920), // `txq.used_off` (32-bit, `+0x60`)
+        mk_ptr(
+            nic_ro_hdr,
+            0x18,
+            mmio_isr_ridx,
+            MMIO_ISR_LEN,
+            mmio_isr_rem_c,
+        ), // `isr_base`
+        mk_wr(nic_ro_hdr, 0x20, Width::W64, 10, 12), // `hdr_len in 10..=12`
+        mk_ptr(nic_ro_hdr, 0x28, rxq_ridx, QUEUE_MEM_BYTES, q_rem_c), // `rxq.base`
+        mk_wr(nic_ro_hdr, 0x30, Width::W64, 1, 4096), // `rxq.size` (64-bit)
+        mk_wr(nic_ro_hdr, 0x30, Width::W32, 1, 4096), // `rxq.size` (32-bit)
+        mk_wr(nic_ro_hdr, 0x38, Width::W64, 0, 65536), // `rxq.avail_off` (64-bit)
+        mk_wr(nic_ro_hdr, 0x38, Width::W32, 0, 65536), // `rxq.avail_off` (32-bit)
+        mk_wr(nic_ro_hdr, 0x40, Width::W64, 0, 81920), // `rxq.used_off` (64-bit)
+        mk_wr(nic_ro_hdr, 0x40, Width::W32, 0, 81920), // `rxq.used_off` (32-bit)
+        mk_ptr(nic_ro_txq, 0x00, txq_ridx, QUEUE_MEM_BYTES, q_rem_c), // `txq.base` (`+0x50`)
+        mk_wr(nic_ro_txq, 0x08, Width::W64, 1, 4096), // `txq.size` (64-bit, `+0x58`)
+        mk_wr(nic_ro_txq, 0x08, Width::W32, 1, 4096), // `txq.size` (32-bit, `+0x58`)
+        mk_wr(nic_ro_txq, 0x10, Width::W64, 0, 65536), // `txq.avail_off` (64-bit, `+0x60`)
+        mk_wr(nic_ro_txq, 0x10, Width::W32, 0, 65536), // `txq.avail_off` (32-bit, `+0x60`)
+        mk_wr(nic_ro_txq, 0x18, Width::W64, 0, 81920), // `txq.used_off` (64-bit, `+0x68`)
+        mk_wr(nic_ro_txq, 0x18, Width::W32, 0, 81920), // `txq.used_off` (32-bit, `+0x68`)
         // `LIVE_NET.tcp0` (offset `0x000` in `LIVE_NET.tcp`, size `0x4200`): `rx_len <= 16384` at `+0x4000`.
         RegionValInv {
             region_idx: live_net_ridx,

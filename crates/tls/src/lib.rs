@@ -31,6 +31,7 @@
 )]
 
 pub mod aead;
+pub mod drbg;
 pub mod hmac_sha384;
 pub mod keccak;
 pub mod key_vault;
@@ -51,6 +52,7 @@ pub mod record;
 pub mod server_hs;
 pub mod ticket;
 
+pub use drbg::{DRBG_RESEED_INTERVAL, FastKeyErasureDrbg};
 pub use key_vault::{LongTermKeyVault, SessionKeyVault};
 pub use secret::{Pub, Secret};
 

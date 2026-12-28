@@ -1490,6 +1490,38 @@ pub fn collect_all_leaf_ct_specs(
     // `KeccakSponge::{update, finalize_xof}` & `KeccakXof::squeeze` — covered in concrete M1
     // (mutate `buf_len`/`pos` inside `BufferRw` `&mut self` across loop widening).
 
+    // `uws_tls::drbg::FastKeyErasureDrbg::{reseed, draw_32}` (Tier 1 #6)
+    {
+        let vma = find_tls_symbol(symbols, "FastKeyErasureDrbg", "reseed")?;
+        let mut b = mk_root();
+        let (_, self_ptr) = b.alloc_region_const(
+            RegionKind::BufferRw,
+            size_of::<uws_tls::drbg::FastKeyErasureDrbg>(),
+        );
+        let (_, ent_ptr) = b.alloc_region_const(RegionKind::SecretRo, 32);
+        b.set_reg_node(1, self_ptr);
+        b.set_reg_node(2, ent_ptr);
+        push_leaf_ct_spec(&mut specs, "drbg::FastKeyErasureDrbg::reseed", vma, b);
+    }
+    {
+        let vma = find_tls_symbol(symbols, "FastKeyErasureDrbg", "draw_32")?;
+        let mut b = mk_root();
+        let (self_r, self_ptr) = b.alloc_region_const(
+            RegionKind::BufferRw,
+            size_of::<uws_tls::drbg::FastKeyErasureDrbg>(),
+        );
+        let v_ctr = b.alloc_scalar_var();
+        let v_rem = b.alloc_scalar_var();
+        b.set_region_pub_u64(self_r, 0x20, v_ctr);
+        b.set_region_pub_u32(self_r, 0x28, v_rem);
+        let (_, tag_ptr) = b.alloc_region_const(RegionKind::StackArgRo, 8);
+        let (_, out_ptr) = b.alloc_region_const(RegionKind::BufferRw, 32);
+        b.set_reg_node(1, self_ptr);
+        b.set_reg_node(2, tag_ptr);
+        b.set_reg_node(8, out_ptr);
+        push_leaf_ct_spec(&mut specs, "drbg::FastKeyErasureDrbg::draw_32", vma, b);
+    }
+
     // `uws_tls::derive_client_handshake_keys_hybrid` — covered in concrete M1 & M2
     // (calls `Sha256::update` on stack-local `Sha256` state).
 

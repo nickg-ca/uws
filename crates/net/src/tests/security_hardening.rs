@@ -1216,6 +1216,7 @@ fn test_blind_off_path_fin_rejected() {
             state.tls[0].fin_acked = false;
             state.tls[0].state = TCP_FIN_WAIT_1;
             state.tls[0].rcv_nxt = c_seq.wrapping_add(1);
+            state.rebuild_conn_meta();
             let dup_fin_flen = write_tcp_ipv4_frame(
                 &mut rx,
                 &my_mac,
@@ -1348,8 +1349,10 @@ fn test_sequence_gated_idle_ticks_peer_mac_and_stalled_eviction() {
             state.tls[i].tx_len = 1220;
             state.tls[i].idle_ticks = 2;
         }
+        state.rebuild_conn_meta();
         assert_eq!(state.find_allocatable_tls_slot(), None);
         state.tls[7].idle_ticks = 6;
+        state.rebuild_conn_meta();
         assert_eq!(state.find_allocatable_tls_slot(), Some(7));
     });
 }
@@ -2032,6 +2035,7 @@ fn test_cycle_age_slowloris_and_fair_share_eviction() {
             };
         }
         state.tls[17].cycle_age_ticks = 25;
+        state.rebuild_conn_meta();
         // New unrelated IP evicts heavy IP (`peer_ip`, 40 > 32)'s oldest slot (17).
         assert_eq!(state.find_allocatable_tls_slot_for_ip(&other_ip), Some(17));
         // Heavy IP itself (>= 16 active slots) also evicts its own oldest slot (17).
@@ -2041,6 +2045,7 @@ fn test_cycle_age_slowloris_and_fair_share_eviction() {
         for i in 0..TLS_POOL_SIZE {
             state.tls[i].peer_ip = [198, 51, 100, i as u8];
         }
+        state.rebuild_conn_meta();
         assert_eq!(state.find_allocatable_tls_slot_for_ip(&other_ip), None);
     });
 }
@@ -2068,6 +2073,7 @@ fn test_go_back_n_snd_max_accepts_cumulative_ack_after_rewind() {
 
         let mut conn = TlsTcpConn::new();
         conn.accept_syn_cookie(&peer_mac, &peer_ip, 53000, 443, 1000, 2000);
+        conn.peer_mss = TCP_MSS as u16;
         conn.tls_stage = TLS_STAGE_APP_DATA;
         conn.hs_len = 4880;
         conn.tx_len = 4880;

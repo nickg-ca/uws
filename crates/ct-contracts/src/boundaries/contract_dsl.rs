@@ -1191,6 +1191,7 @@ fn known_pointee_size(ty: &str) -> Result<u64, String> {
         "HttpPlainInfo" | "HttpRetxInfo" => 40,
         "HttpLoopState" => 48,
         "ServerHsFlightMeta" => 32,
+        "TxMeta" => std::mem::size_of::<uws_net::TxMeta>() as u64,
         other => return Err(format!("unknown pointee type `{other}`")),
     };
     Ok(sz)
@@ -1205,6 +1206,7 @@ fn eval_const_size(expr: &str) -> Result<u64, String> {
         "TLS_RX_CAP" => Ok(uws_net::TLS_RX_CAP as u64),
         "STATELESS_TICKET_LEN" => Ok(70),
         "MIN_TX_BUF_LEN" => Ok(1514),
+        "MAX_TX_FRAME_LEN" => Ok(16_352),
         _ => parse_u64(e),
     }
 }

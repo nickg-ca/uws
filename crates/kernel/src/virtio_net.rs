@@ -9,12 +9,16 @@ use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, fence};
 
 use uws_net::{
+    MAX_TX_FRAME_LEN, TCP_MIN_HDR_LEN, TX_OFFLOAD_CSUM, TX_OFFLOAD_TSO4, TX_OFFLOAD_TSO6, TxMeta,
     VIRTIO_BUF_CAPACITY, VIRTIO_MAX_HDR_LEN, VIRTIO_MAX_QUEUE_SIZE, VIRTIO_MIN_HDR_LEN,
-    VIRTIO_NOTIFY_MAP_BYTES, VIRTIO_NUM_RX_BUFFERS, VIRTIO_QUEUE_MEM_BYTES, VIRTIO_RX_POOL_BYTES,
-    VerifiedVirtqDesc, build_rx_desc_plan, build_tx_desc_plan, compute_virtio_queue_offsets,
-    validate_virtio_hdr_len, validate_virtio_modern_notify, validate_virtio_pci_mmio_cap,
-    validate_virtio_queue_layout, virtio_avail_ring_offsets, virtio_desc_byte_offset,
-    virtio_used_ring_offsets,
+    VIRTIO_NET_F_CSUM, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_HOST_TSO6, VIRTIO_NOTIFY_MAP_BYTES,
+    VIRTIO_NUM_RX_BUFFERS, VIRTIO_NUM_TX_BUFFERS, VIRTIO_QUEUE_MEM_BYTES, VIRTIO_RX_POOL_BYTES,
+    VIRTIO_TX_BUF_CAPACITY, VIRTIO_TX_POOL_BYTES, VerifiedVirtqDesc,
+    build_gso_segment_from_superframe, build_rx_desc_plan, build_tx_desc_plan_slot,
+    compute_virtio_queue_offsets, negotiate_tx_offloads, validate_virtio_hdr_len,
+    validate_virtio_modern_notify, validate_virtio_pci_mmio_cap, validate_virtio_queue_layout,
+    virtio_avail_ring_offsets, virtio_desc_byte_offset, virtio_used_ring_offsets,
+    write_virtio_tx_hdr,
 };
 
 use crate::arch::{inb, inl, inw, outb, outl, outw};
@@ -25,7 +29,10 @@ const MAX_QUEUE_SIZE: usize = VIRTIO_MAX_QUEUE_SIZE;
 const MODERN_QUEUE_CAP: usize = 256;
 const QUEUE_MEM_BYTES: usize = VIRTIO_QUEUE_MEM_BYTES;
 const NUM_RX_BUFFERS: usize = VIRTIO_NUM_RX_BUFFERS;
+const NUM_TX_BUFFERS: usize = VIRTIO_NUM_TX_BUFFERS;
 const BUF_CAPACITY: usize = VIRTIO_BUF_CAPACITY;
+const TX_BUF_CAPACITY: usize = VIRTIO_TX_BUF_CAPACITY;
+const RX_NOTIFY_BATCH_THRESHOLD: u8 = 64;
 
 // Virtio device status bits
 const STATUS_ACKNOWLEDGE: u8 = 1;
@@ -57,7 +64,7 @@ struct QueueMem([u8; QUEUE_MEM_BYTES]);
 #[repr(C, align(64))]
 struct PacketBuffers {
     rx: [[u8; BUF_CAPACITY]; NUM_RX_BUFFERS],
-    tx: [u8; BUF_CAPACITY],
+    tx: [[u8; TX_BUF_CAPACITY]; NUM_TX_BUFFERS],
 }
 
 #[repr(C, align(4096))]
@@ -67,23 +74,29 @@ static mut RX_QUEUE_MEM: QueueMem = QueueMem([0; QUEUE_MEM_BYTES]);
 static mut TX_QUEUE_MEM: QueueMem = QueueMem([0; QUEUE_MEM_BYTES]);
 static mut BUFFERS: PacketBuffers = PacketBuffers {
     rx: [[0; BUF_CAPACITY]; NUM_RX_BUFFERS],
-    tx: [0; BUF_CAPACITY],
+    tx: [[0; TX_BUF_CAPACITY]; NUM_TX_BUFFERS],
 };
 /// Dedicated 4 KiB dummy page (`RW- | NX` in `.bss`, never written) backing `notify_base`
 /// on `LegacyIo` boots so `LIVE_NIC + 0x10` satisfies M2/M3's 4 KiB `PtrInRegion` invariant
 /// identically on both Modern MMIO and Legacy I/O boots.
 static mut LEGACY_DUMMY_NOTIFY: DummyNotifyPage = DummyNotifyPage([0; VIRTIO_NOTIFY_MAP_BYTES]);
+/// Dedicated 4 KiB read-only dummy page (`R-- | NX` in `.rdata`) backing `isr_base`
+/// on `LegacyIo` boots so `LIVE_NIC + 0x18` satisfies M2/M3's 4 KiB `PtrInRegion` invariant
+/// identically on both Modern MMIO and Legacy I/O boots.
+static LEGACY_DUMMY_ISR: DummyNotifyPage = DummyNotifyPage([0; VIRTIO_NOTIFY_MAP_BYTES]);
 
 // M3-B compile-time sink region pins — MUST match `crates/ct-contracts/src/secrecy_policy.rs`
 // (`M3_SINK_REGIONS`).
 const _: () = {
     use core::mem::{offset_of, size_of};
     assert!(size_of::<QueueMem>() == 131_072);
-    assert!(size_of::<PacketBuffers>() == 67_584);
+    assert!(size_of::<PacketBuffers>() == 1_572_864);
     assert!(offset_of!(PacketBuffers, rx) == 0);
-    assert!(offset_of!(PacketBuffers, tx) == 65_536);
+    assert!(offset_of!(PacketBuffers, tx) == 524_288);
     assert!(size_of::<[u8; BUF_CAPACITY]>() == 2_048);
+    assert!(size_of::<[u8; TX_BUF_CAPACITY]>() == 16_384);
     assert!(size_of::<[[u8; BUF_CAPACITY]; NUM_RX_BUFFERS]>() == VIRTIO_RX_POOL_BYTES);
+    assert!(size_of::<[[u8; TX_BUF_CAPACITY]; NUM_TX_BUFFERS]>() == VIRTIO_TX_POOL_BYTES);
     assert!(size_of::<VirtqDesc>() == 16);
 };
 
@@ -96,8 +109,11 @@ struct Transport {
     rx_notify_off: u16,
     tx_notify_off: u16,
     notify_mult: u32,
-    _pad: u32,
+    irq_line: u8,
+    tx_offload_flags: u8,
+    isr_off: u16,
     notify_base: usize,
+    isr_base: usize,
 }
 
 #[repr(C)]
@@ -176,6 +192,19 @@ impl QueueState {
     }
 
     #[inline(always)]
+    fn has_used(&self) -> bool {
+        if !validate_virtio_queue_layout(self.size, self.avail_off, self.used_off, 1) {
+            return false;
+        }
+        let (idx_off, _) =
+            virtio_used_ring_offsets(self.size, self.avail_off, self.used_off, self.last_used_idx);
+        let idx_ptr = (self.base + idx_off) as *const u16;
+        // SAFETY: verified `idx_off + 2 <= QUEUE_MEM_BYTES`.
+        let used_idx = unsafe { read_volatile(idx_ptr) };
+        used_idx != self.last_used_idx
+    }
+
+    #[inline(always)]
     fn pop_used_prechecked(
         &mut self,
         q_base: usize,
@@ -208,16 +237,25 @@ pub struct VirtioNet {
     rxq: QueueState,
     txq: QueueState,
     pub mac: [u8; 6],
-    tx_in_flight: bool,
+    tx_next_slot: u8,
+    tx_in_flight: u8,
+    rx_notify_pending: u8,
+    tx_notify_pending: u8,
+    _pad_tail: [u8; 6],
+    tx_in_use: [u8; NUM_TX_BUFFERS],
 }
 
 // M2/M3 `LIVE_NIC` layout pins — MUST match `crates/ct-contracts/src/steady_state.rs` (`NIC_STRUCT_LEN`
 // and `RegionValInv` offsets on `nic_ro_hdr` / `nic_ro_txq`).
 const _: () = {
     use core::mem::{offset_of, size_of};
-    assert!(size_of::<Transport>() == 0x18);
+    assert!(size_of::<Transport>() == 0x20);
     assert!(offset_of!(Transport, notify_mult) == 0x08);
+    assert!(offset_of!(Transport, irq_line) == 0x0c);
+    assert!(offset_of!(Transport, tx_offload_flags) == 0x0d);
+    assert!(offset_of!(Transport, isr_off) == 0x0e);
     assert!(offset_of!(Transport, notify_base) == 0x10);
+    assert!(offset_of!(Transport, isr_base) == 0x18);
     assert!(size_of::<QueueState>() == 0x28);
     assert!(offset_of!(QueueState, base) == 0x00);
     assert!(offset_of!(QueueState, size) == 0x08);
@@ -225,26 +263,108 @@ const _: () = {
     assert!(offset_of!(QueueState, used_off) == 0x18);
     assert!(offset_of!(QueueState, last_used_idx) == 0x20);
     assert!(offset_of!(QueueState, next_avail_idx) == 0x22);
-    assert!(size_of::<VirtioNet>() == 0x78);
+    assert!(size_of::<VirtioNet>() == 0xc8);
     assert!(offset_of!(VirtioNet, transport) == 0x00);
-    assert!(offset_of!(VirtioNet, hdr_len) == 0x18);
-    assert!(offset_of!(VirtioNet, rxq) == 0x20);
-    assert!(offset_of!(VirtioNet, txq) == 0x48);
-    assert!(offset_of!(VirtioNet, mac) == 0x70);
-    assert!(offset_of!(VirtioNet, tx_in_flight) == 0x76);
+    assert!(offset_of!(VirtioNet, hdr_len) == 0x20);
+    assert!(offset_of!(VirtioNet, rxq) == 0x28);
+    assert!(offset_of!(VirtioNet, txq) == 0x50);
+    assert!(offset_of!(VirtioNet, mac) == 0x78);
+    assert!(offset_of!(VirtioNet, tx_next_slot) == 0x7e);
+    assert!(offset_of!(VirtioNet, tx_in_flight) == 0x7f);
+    assert!(offset_of!(VirtioNet, rx_notify_pending) == 0x80);
+    assert!(offset_of!(VirtioNet, tx_notify_pending) == 0x81);
+    assert!(offset_of!(VirtioNet, tx_in_use) == 0x88);
 };
 
+/// Unaligned volatile 64-bit load from DMA-shared memory (`mov {out}, qword ptr [{ptr}]`).
+/// Avoids Rust UB from `core::ptr::read_volatile::<u64>` when `hdr_len` is 10 or 12 bytes
+/// (2-byte aligned, not 8-byte aligned).
+#[inline(always)]
+unsafe fn read_volatile_u64_unaligned(src: *const u8) -> u64 {
+    let val: u64;
+    // SAFETY: caller guarantees `src..src + 8` is mapped readable DMA memory.
+    unsafe {
+        core::arch::asm!(
+            "mov {out}, qword ptr [{ptr}]",
+            ptr = in(reg) src,
+            out = out(reg) val,
+            options(nostack, preserves_flags)
+        );
+    }
+    val
+}
+
+fn read_pci_irq_line(pci: PciAddr) -> u8 {
+    let pin = pci.read_u8(0x3d);
+    let line = pci.read_u8(0x3c);
+    if pin != 0 && (1..=15).contains(&line) {
+        line
+    } else {
+        0
+    }
+}
+
 impl VirtioNet {
+    /// Return the negotiated TX hardware offload bitmask (`TX_OFFLOAD_{CSUM,TSO4,TSO6}`).
+    #[inline]
+    pub fn tx_offload_flags(&self) -> u8 {
+        self.transport.tx_offload_flags
+    }
+
+    fn log_tx_offloads(offloads: u8) {
+        if (offloads & TX_OFFLOAD_CSUM) == 0 {
+            println!("uws: virtio-net TX offloads=sw");
+        } else {
+            println!(
+                "uws: virtio-net TX offloads=csum",
+                if (offloads & TX_OFFLOAD_TSO4) != 0 {
+                    "+tso4"
+                } else {
+                    ""
+                },
+                if (offloads & TX_OFFLOAD_TSO6) != 0 {
+                    "+tso6"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+
     /// Return the active notify page virtual base address (must equal `mmu::MMIO_NOTIFY_BASE`).
     #[inline]
     pub fn notify_base(&self) -> usize {
         self.transport.notify_base
     }
 
+    /// Return the active ISR status page virtual base address (must equal `mmu::MMIO_ISR_BASE`).
+    #[inline]
+    pub fn isr_base(&self) -> usize {
+        self.transport.isr_base
+    }
+
+    /// Scrub all `VIRTIO_RX_POOL_BYTES` (`524_288` B) of `BUFFERS.rx` once at the
+    /// `boot_phase -> serve_loop` handoff so no stale boot-phase DMA bytes can survive
+    /// into steady-state serving.
+    #[inline(never)]
+    pub fn scrub_rx_buffers() {
+        // SAFETY: called once at the single-threaded `boot_phase -> serve_loop` boundary.
+        unsafe {
+            let rx_ptr = addr_of_mut!(BUFFERS.rx).cast::<u8>();
+            let mut i = 0usize;
+            while i < VIRTIO_RX_POOL_BYTES {
+                write_volatile(rx_ptr.add(i), 0);
+                i += 1;
+            }
+        }
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+
     /// Discover and initialize the PCI `virtio-net` device.
     pub fn init() -> Option<Self> {
         let (pci, device_id) = find_virtio_net()?;
         pci.enable_bus_master();
+        let irq_line = read_pci_irq_line(pci);
         println!(
             "uws: virtio-net at PCI ",
             crate::serial::Hex02(pci.bus),
@@ -254,22 +374,24 @@ impl VirtioNet {
             pci.func,
             " (device ",
             crate::serial::Hex04(device_id),
+            ", irq=",
+            irq_line,
             ")"
         );
 
         // Prefer Modern Virtio 1.0 MMIO when PCI vendor capabilities are present;
         // do not fall back to legacy if modern capabilities or layout checks fail.
         match find_modern_caps(pci) {
-            ModernCapsProbe::Valid(caps) => Self::init_modern_with_caps(caps),
+            ModernCapsProbe::Valid(caps) => Self::init_modern_with_caps(caps, irq_line),
             ModernCapsProbe::Invalid => {
                 println!("uws: virtio-net modern PCI capabilities failed layout validation");
                 None
             }
-            ModernCapsProbe::None => Self::init_legacy(pci),
+            ModernCapsProbe::None => Self::init_legacy(pci, irq_line),
         }
     }
 
-    fn init_legacy(pci: PciAddr) -> Option<Self> {
+    fn init_legacy(pci: PciAddr, irq_line: u8) -> Option<Self> {
         let raw_bar0 = pci.read_u32(0x10);
         let Some(io_base) = pci.bar_io_base(0) else {
             println!(
@@ -285,7 +407,19 @@ impl VirtioNet {
         outb(io_base + 0x12, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
         // 3. Negotiate features.
         let dev_features = inl(io_base);
-        let guest_features = dev_features & (VIRTIO_NET_F_MAC | VIRTIO_F_ANY_LAYOUT);
+        let tx_offload_flags = negotiate_tx_offloads(dev_features);
+        let mut offload_feature_bits = 0u32;
+        if (tx_offload_flags & TX_OFFLOAD_CSUM) != 0 {
+            offload_feature_bits |= VIRTIO_NET_F_CSUM;
+            if (tx_offload_flags & TX_OFFLOAD_TSO4) != 0 {
+                offload_feature_bits |= VIRTIO_NET_F_HOST_TSO4;
+            }
+            if (tx_offload_flags & TX_OFFLOAD_TSO6) != 0 {
+                offload_feature_bits |= VIRTIO_NET_F_HOST_TSO6;
+            }
+        }
+        let guest_features =
+            dev_features & (VIRTIO_NET_F_MAC | VIRTIO_F_ANY_LAYOUT | offload_feature_bits);
         outl(io_base + 0x04, guest_features);
         let chain_hdr = (guest_features & VIRTIO_F_ANY_LAYOUT) == 0;
 
@@ -342,9 +476,15 @@ impl VirtioNet {
             txq.size,
             ")"
         );
+        Self::log_tx_offloads(tx_offload_flags);
 
         let notify_base = crate::mmu::map_notify_page_fixed(
             addr_of!(LEGACY_DUMMY_NOTIFY) as usize,
+            VIRTIO_NOTIFY_MAP_BYTES,
+            false,
+        );
+        let isr_base = crate::mmu::map_isr_page_fixed(
+            addr_of!(LEGACY_DUMMY_ISR) as usize,
             VIRTIO_NOTIFY_MAP_BYTES,
             false,
         );
@@ -356,15 +496,24 @@ impl VirtioNet {
                 rx_notify_off: 0,
                 tx_notify_off: 0,
                 notify_mult: 0,
-                _pad: 0,
+                irq_line,
+                tx_offload_flags,
+                isr_off: 0,
                 notify_base,
+                isr_base,
             },
             hdr_len,
             rxq,
             txq,
             mac,
-            tx_in_flight: false,
+            tx_next_slot: 0,
+            tx_in_flight: 0,
+            rx_notify_pending: 0,
+            tx_notify_pending: 0,
+            _pad_tail: [0; 6],
+            tx_in_use: [0; NUM_TX_BUFFERS],
         };
+        nic.ack_isr();
         nic.populate_rx_ring();
         Some(nic)
     }
@@ -386,7 +535,7 @@ impl VirtioNet {
         Some(q)
     }
 
-    fn init_modern_with_caps(caps: ModernCaps) -> Option<Self> {
+    fn init_modern_with_caps(caps: ModernCaps, irq_line: u8) -> Option<Self> {
         let common = caps.common_cfg;
 
         // 1. Reset device and wait for status == 0 (bounded spin to fail closed on hung device).
@@ -405,7 +554,7 @@ impl VirtioNet {
         mmio_write_u8(common + 0x14, STATUS_ACKNOWLEDGE);
         mmio_write_u8(common + 0x14, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
 
-        // 3. Negotiate features: word 0 (MAC) + word 1 (VERSION_1).
+        // 3. Negotiate features: word 0 (MAC + CSUM/TSO4/TSO6) + word 1 (VERSION_1).
         mmio_write_u32(common, 0);
         let dev_f0 = mmio_read_u32(common + 0x04);
         mmio_write_u32(common, 1);
@@ -415,8 +564,22 @@ impl VirtioNet {
             println!("uws: virtio-net modern device missing VIRTIO_F_VERSION_1");
             return None;
         }
+        let tx_offload_flags = negotiate_tx_offloads(dev_f0);
+        let mut offload_feature_bits = 0u32;
+        if (tx_offload_flags & TX_OFFLOAD_CSUM) != 0 {
+            offload_feature_bits |= VIRTIO_NET_F_CSUM;
+            if (tx_offload_flags & TX_OFFLOAD_TSO4) != 0 {
+                offload_feature_bits |= VIRTIO_NET_F_HOST_TSO4;
+            }
+            if (tx_offload_flags & TX_OFFLOAD_TSO6) != 0 {
+                offload_feature_bits |= VIRTIO_NET_F_HOST_TSO6;
+            }
+        }
         mmio_write_u32(common + 0x08, 0);
-        mmio_write_u32(common + 0x0c, dev_f0 & VIRTIO_NET_F_MAC);
+        mmio_write_u32(
+            common + 0x0c,
+            dev_f0 & (VIRTIO_NET_F_MAC | offload_feature_bits),
+        );
         mmio_write_u32(common + 0x08, 1);
         mmio_write_u32(common + 0x0c, VIRTIO_F_VERSION_1_HI);
 
@@ -487,6 +650,7 @@ impl VirtioNet {
             txq.size,
             ")"
         );
+        Self::log_tx_offloads(tx_offload_flags);
 
         let mut nic = Self {
             transport: Transport {
@@ -496,15 +660,24 @@ impl VirtioNet {
                 rx_notify_off,
                 tx_notify_off,
                 notify_mult: caps.notify_mult,
-                _pad: 0,
+                irq_line,
+                tx_offload_flags,
+                isr_off: caps.isr_off,
                 notify_base: caps.notify_base,
+                isr_base: caps.isr_base,
             },
             hdr_len,
             rxq,
             txq,
             mac,
-            tx_in_flight: false,
+            tx_next_slot: 0,
+            tx_in_flight: 0,
+            rx_notify_pending: 0,
+            tx_notify_pending: 0,
+            _pad_tail: [0; 6],
+            tx_in_use: [0; NUM_TX_BUFFERS],
         };
+        nic.ack_isr();
         nic.populate_rx_ring();
         Some(nic)
     }
@@ -553,8 +726,71 @@ impl VirtioNet {
         }
     }
 
+    #[inline(always)]
+    fn rx_ring_cap(&self) -> usize {
+        let chain_hdr = !self.transport.is_modern && self.transport.chain_hdr;
+        let max_by_q = if chain_hdr {
+            self.rxq.size / 2
+        } else {
+            self.rxq.size
+        };
+        NUM_RX_BUFFERS.min(max_by_q)
+    }
+
+    #[inline(always)]
+    fn tx_ring_cap(&self) -> usize {
+        let chain_hdr = !self.transport.is_modern && self.transport.chain_hdr;
+        let max_by_q = if chain_hdr {
+            self.txq.size / 2
+        } else {
+            self.txq.size
+        };
+        NUM_TX_BUFFERS.min(max_by_q)
+    }
+
+    #[inline(always)]
+    fn ack_isr(&self) {
+        if !self.transport.is_modern {
+            let _ = inb(self.transport.io_base + 0x13);
+        } else if (self.transport.isr_off as usize) < VIRTIO_NOTIFY_MAP_BYTES {
+            let _ = mmio_read_u8(self.transport.isr_base + (self.transport.isr_off as usize));
+        }
+    }
+
+    /// Flush any deferred RX descriptor ring notification doorbell.
+    #[inline(never)]
+    pub fn flush_rx_notify(&mut self) {
+        if self.rx_notify_pending != 0 {
+            self.rx_notify_pending = 0;
+            self.notify_queue(0);
+        }
+    }
+
+    /// Flush any deferred TX descriptor ring notification doorbell.
+    #[inline(never)]
+    pub fn flush_tx(&mut self) {
+        if self.tx_notify_pending != 0 {
+            self.tx_notify_pending = 0;
+            self.notify_queue(1);
+        }
+    }
+
+    /// Flush deferred RX/TX notifications, check for already-arrived RX frames while `IF == 0`,
+    /// sleep until either the 1000 Hz PIT tick or the Virtio PCI INTx line fires, and
+    /// read-to-clear the Virtio ISR status register immediately after `cli`.
+    #[inline(never)]
+    pub fn idle_wait(&mut self) {
+        self.flush_rx_notify();
+        self.flush_tx();
+        if self.rxq.has_used() {
+            return;
+        }
+        crate::arch::idle_wait_irq(self.transport.irq_line);
+        self.ack_isr();
+    }
+
     fn populate_rx_ring(&mut self) {
-        let count = NUM_RX_BUFFERS.min(self.rxq.size / 2);
+        let count = self.rx_ring_cap();
         for i in 0..count {
             self.post_rx_buffer(i);
         }
@@ -582,13 +818,14 @@ impl VirtioNet {
     }
 
     /// Pop one completed RX descriptor, copy any payload frame out of DMA memory into
-    /// `local_frame`, and immediately recycle the DMA RX buffer.
+    /// `local_frame` using unaligned volatile 64-bit loads, and recycle the RX descriptor
+    /// with batched doorbell notification.
     ///
     /// Returns `(0, 0)` if the RX used ring is empty, `(1, 0)` if a descriptor was consumed
     /// with no valid frame payload, or `(1, frame_len)` (`1 <= frame_len <= BUF_CAPACITY`)
     /// when `local_frame[..frame_len]` holds the copied Ethernet frame.
     #[inline(never)]
-    fn pop_rx_frame(&mut self, local_frame: &mut [u8; BUF_CAPACITY]) -> (usize, usize) {
+    pub(crate) fn pop_rx_frame(&mut self, local_frame: &mut [u8; BUF_CAPACITY]) -> (usize, usize) {
         let Some(used) = self.rxq.pop_used() else {
             return (0, 0);
         };
@@ -601,31 +838,43 @@ impl VirtioNet {
             used.id as usize
         };
         let mut frame_len = 0usize;
-        let rx_count = NUM_RX_BUFFERS.min(self.rxq.size / 2);
+        let rx_count = self.rx_ring_cap();
         if buf_idx < rx_count {
             let total_len = (used.len as usize).min(BUF_CAPACITY);
             // Serialize bounds check before reading DMA-shared RX memory (`Spectre-v1` + `TOCTOU` barrier).
             crate::arch::lfence();
             if total_len > self.hdr_len {
                 let flen = total_len - self.hdr_len;
-                // Copy frame bytes out of DMA-shared `BUFFERS.rx` via `read_volatile` into
+                // Copy frame bytes out of DMA-shared `BUFFERS.rx` via volatile loads into
                 // private kernel stack memory before invoking verified `uws-net`/`uws-tls`
                 // parsers so a concurrent/buggy hypervisor cannot mutate packet bytes mid-parse.
+                // `BUFFERS.rx` is scrubbed in bulk once at the `boot_phase -> serve_loop` handoff
+                // via `VirtioNet::scrub_rx_buffers()`.
                 // SAFETY: `buf_idx < NUM_RX_BUFFERS` and `self.hdr_len + flen <= BUF_CAPACITY`.
-                // Scrub the DMA RX buffer slot in place immediately after copying so stale
-                // `boot_phase` secrets (e.g. GCE metadata OAuth2 tokens) cannot persist into
-                // `serve_loop` across the boot-to-serve handoff.
                 unsafe {
-                    let dma_base = core::ptr::addr_of_mut!(BUFFERS.rx[buf_idx]) as *mut u8;
-                    for (i, dst) in local_frame[..flen].iter_mut().enumerate() {
-                        *dst = read_volatile(dma_base.add(self.hdr_len + i));
-                        write_volatile(dma_base.add(self.hdr_len + i), 0);
+                    let src = (addr_of!(BUFFERS.rx) as *const u8)
+                        .add(buf_idx * BUF_CAPACITY + self.hdr_len);
+                    let dst = local_frame.as_mut_ptr();
+                    let mut i = 0usize;
+                    let words_end = flen & !7usize;
+                    while i < words_end {
+                        let word = read_volatile_u64_unaligned(src.add(i));
+                        core::ptr::write_unaligned(dst.add(i).cast::<u64>(), word);
+                        i += 8;
+                    }
+                    while i < flen {
+                        *dst.add(i) = read_volatile(src.add(i));
+                        core::arch::asm!("/* rx-tail */", options(nostack, preserves_flags));
+                        i += 1;
                     }
                 }
                 frame_len = flen;
             }
             self.post_rx_buffer(buf_idx);
-            self.notify_queue(0);
+            self.rx_notify_pending = self.rx_notify_pending.saturating_add(1);
+            if self.rx_notify_pending >= RX_NOTIFY_BATCH_THRESHOLD {
+                self.flush_rx_notify();
+            }
         }
         (1, frame_len)
     }
@@ -637,6 +886,9 @@ impl VirtioNet {
         if had == 0 {
             return false;
         }
+        // Keep the runtime `frame_len <= BUF_CAPACITY` branch intact for post-link M2 callers
+        // (`drain_rx_boot` / `drain_rx_and_tx`) even when LLVM infers the bound from `pop_rx_frame`.
+        let frame_len = core::hint::black_box(frame_len);
         if frame_len > 0 && frame_len <= BUF_CAPACITY {
             f(&local_frame[..frame_len]);
             crate::arch::zeroize_bytes(&mut local_frame[..frame_len]);
@@ -644,13 +896,8 @@ impl VirtioNet {
         true
     }
 
-    /// Transmit a single Ethernet frame synchronously.
-    /// @ct_contract(id = VirtioNetSend, name = "virtio_net::VirtioNet::send", public_only, len(frame = 0..=2048))
     #[inline(never)]
-    pub fn send(&mut self, frame: &[u8]) {
-        if frame.is_empty() || self.hdr_len + frame.len() > BUF_CAPACITY {
-            return;
-        }
+    fn reclaim_tx_used(&mut self, tx_cap: usize, chain_hdr: bool) {
         let q_base = self.txq.base;
         let q_size = self.txq.size;
         let q_avail = self.txq.avail_off;
@@ -658,61 +905,295 @@ impl VirtioNet {
         if !validate_virtio_queue_layout(q_size, q_avail, q_used, 2) {
             return;
         }
-        if self.tx_in_flight {
-            if self
+        for _ in 0..NUM_TX_BUFFERS {
+            let Some(used) = self
                 .txq
                 .pop_used_prechecked(q_base, q_size, q_avail, q_used)
-                .is_none()
-            {
-                return;
+            else {
+                break;
+            };
+            let slot = if chain_hdr {
+                if (used.id & 1) != 0 {
+                    continue;
+                }
+                (used.id as usize) / 2
+            } else {
+                used.id as usize
+            };
+            if slot < tx_cap && slot < NUM_TX_BUFFERS && self.tx_in_use[slot] != 0 {
+                self.tx_in_use[slot] = 0;
+                self.tx_in_flight = self.tx_in_flight.saturating_sub(1);
             }
-            self.tx_in_flight = false;
         }
-        // Reclaim any completed TX descriptors first (bounded to <= 256 iterations).
-        for _ in 0..256 {
-            if self
-                .txq
-                .pop_used_prechecked(q_base, q_size, q_avail, q_used)
-                .is_none()
-            {
+    }
+
+    #[inline(never)]
+    fn alloc_free_tx_slot(&self, tx_cap: usize) -> Option<usize> {
+        let start = (self.tx_next_slot as usize) & (NUM_TX_BUFFERS - 1);
+        for k in 0..NUM_TX_BUFFERS {
+            if k >= tx_cap {
                 break;
             }
+            let slot = (start + k) & (NUM_TX_BUFFERS - 1);
+            if slot < tx_cap && self.tx_in_use[slot] == 0 {
+                return Some(slot);
+            }
+            // Prevent LLVM from unrolling the 64-slot scan into nested blocks in `ct-explorer`.
+            unsafe {
+                core::arch::asm!("/* tx-slot */", options(nomem, nostack, preserves_flags));
+            }
         }
+        None
+    }
 
-        // SAFETY: taking the raw base address of the static DMA TX buffer (no reference created).
-        let tx_buf_base = unsafe { addr_of!(BUFFERS.tx) as u64 };
+    /// Acquire a free TX slot index (`0..NUM_TX_BUFFERS`), reclaiming used descriptors and
+    /// flushing/waiting (bounded) if the ring is full. Does **not** mark `tx_in_use[slot]` yet,
+    /// so returning early without calling `commit_tx_slot` is a zero-cost abort.
+    #[inline(never)]
+    pub fn acquire_tx_slot(&mut self) -> Option<usize> {
+        let q_size = self.txq.size;
+        let q_avail = self.txq.avail_off;
+        let q_used = self.txq.used_off;
+        if !validate_virtio_queue_layout(q_size, q_avail, q_used, 2) {
+            return None;
+        }
         let chain_hdr = !self.transport.is_modern && self.transport.chain_hdr;
+        let tx_cap = self.tx_ring_cap();
+        if tx_cap == 0 {
+            return None;
+        }
+        self.reclaim_tx_used(tx_cap, chain_hdr);
+        if let Some(s) = self.alloc_free_tx_slot(tx_cap) {
+            return Some(s);
+        }
+        self.flush_tx();
+        for _ in 0..100_000u32 {
+            self.reclaim_tx_used(tx_cap, chain_hdr);
+            if let Some(s) = self.alloc_free_tx_slot(tx_cap) {
+                return Some(s);
+            }
+            crate::arch::pause();
+        }
+        None
+    }
+
+    /// Borrow the writable frame payload window directly inside `BUFFERS.tx[slot]`
+    /// (`MAX_TX_FRAME_LEN = 16,352 B`, immediately following the 10/12 B `virtio_net_hdr`).
+    ///
+    /// # Safety
+    /// Caller must own `slot` from `acquire_tx_slot()` (i.e. `tx_in_use[slot] == 0` and no
+    /// live TX DMA descriptor references `BUFFERS.tx[slot]`), and must only write already-public
+    /// bytes (headers or post-`RP-1` TLS ciphertext) because `BUFFERS.tx` is an M3 sink.
+    #[inline(always)]
+    pub unsafe fn tx_slot_payload_mut(&mut self, slot: usize) -> &mut [u8] {
+        let s = slot & (NUM_TX_BUFFERS - 1);
+        let hdr_len = self.hdr_len;
+        // SAFETY: `s < NUM_TX_BUFFERS`, `hdr_len in 10..=12`, and `12 + MAX_TX_FRAME_LEN <= TX_BUF_CAPACITY`.
+        unsafe {
+            let ptr = (addr_of_mut!(BUFFERS.tx) as *mut u8).add(s * TX_BUF_CAPACITY + hdr_len);
+            core::slice::from_raw_parts_mut(ptr, MAX_TX_FRAME_LEN)
+        }
+    }
+
+    #[inline(never)]
+    fn submit_tx_slot(&mut self, slot: usize, frame_len: usize, meta: TxMeta, hw_offloads: u8) {
+        let s = slot & (NUM_TX_BUFFERS - 1);
+        let hdr_len = self.hdr_len;
+        if frame_len == 0
+            || !validate_virtio_hdr_len(hdr_len)
+            || frame_len > MAX_TX_FRAME_LEN
+            || hdr_len + frame_len > TX_BUF_CAPACITY
+        {
+            return;
+        }
+        let q_size = self.txq.size;
+        let q_avail = self.txq.avail_off;
+        let q_used = self.txq.used_off;
+        if !validate_virtio_queue_layout(q_size, q_avail, q_used, 2) {
+            return;
+        }
+        let chain_hdr = !self.transport.is_modern && self.transport.chain_hdr;
+        let tx_cap = self.tx_ring_cap();
+        if tx_cap == 0 || s >= tx_cap {
+            return;
+        }
+        // SAFETY: taking the raw base address of the static DMA TX pool (no reference created).
+        let tx_pool_base = unsafe { addr_of!(BUFFERS.tx) as u64 };
         let Some(plan) =
-            build_tx_desc_plan(tx_buf_base, q_size, self.hdr_len, chain_hdr, frame.len())
+            build_tx_desc_plan_slot(tx_pool_base, q_size, hdr_len, chain_hdr, s, frame_len)
         else {
             return;
         };
-        // SAFETY: single-threaded kernel and `!self.tx_in_flight`, so no live TX DMA
-        // references `BUFFERS.tx` or TX descriptors 0..2.
-        let tx_buf = unsafe { &mut *core::ptr::addr_of_mut!(BUFFERS.tx) };
-        for b in &mut tx_buf[..self.hdr_len] {
-            *b = 0;
+        // SAFETY: single-threaded kernel and `s` is owned by the caller (not yet visible to NIC).
+        unsafe {
+            let hdr_ptr = (addr_of_mut!(BUFFERS.tx) as *mut u8).add(s * TX_BUF_CAPACITY);
+            let hdr_buf = core::slice::from_raw_parts_mut(hdr_ptr, hdr_len);
+            write_virtio_tx_hdr(hdr_buf, hdr_len, meta, hw_offloads);
         }
-        tx_buf[self.hdr_len..self.hdr_len + frame.len()].copy_from_slice(frame);
-
         self.txq.write_desc(plan.d0_idx, plan.d0);
         if plan.count == 2 {
             self.txq.write_desc(plan.d1_idx, plan.d1);
         }
         self.txq.push_avail(plan.head);
-        self.tx_in_flight = true;
-        self.notify_queue(1);
-        for _ in 0..1_000_000u32 {
-            if self
-                .txq
-                .pop_used_prechecked(q_base, q_size, q_avail, q_used)
-                .is_some()
-            {
-                self.tx_in_flight = false;
+        self.tx_in_use[s] = 1;
+        self.tx_in_flight = self.tx_in_flight.saturating_add(1);
+        self.tx_next_slot = ((s + 1) & (NUM_TX_BUFFERS - 1)) as u8;
+        self.tx_notify_pending = 1;
+        if (self.tx_in_flight as usize) >= tx_cap {
+            self.flush_tx();
+        }
+    }
+
+    #[inline(never)]
+    fn commit_tx_slot_sw_gso(&mut self, slot: usize, frame_len: usize, meta: TxMeta) {
+        let s = slot & (NUM_TX_BUFFERS - 1);
+        let hdr_len = self.hdr_len;
+        if !validate_virtio_hdr_len(hdr_len) || frame_len == 0 || frame_len > MAX_TX_FRAME_LEN {
+            return;
+        }
+        // Pin `s` so `acquire_tx_slot()` can never re-allocate the super-frame slot while reading it.
+        self.tx_in_use[s] = 1;
+        let is_v6 = meta.is_ipv6();
+        let tcp_off = meta.tcp_off as usize;
+        let gso_size = meta.gso_size as usize;
+        if gso_size == 0 || tcp_off > frame_len || frame_len - tcp_off < TCP_MIN_HDR_LEN {
+            self.tx_in_use[s] = 0;
+            return;
+        }
+        // SAFETY: `s` is pinned in `tx_in_use` and unsubmitted to the NIC; `hdr_len + frame_len <= TX_BUF_CAPACITY`.
+        let super_info = unsafe {
+            let super_ptr = (addr_of!(BUFFERS.tx) as *const u8).add(s * TX_BUF_CAPACITY + hdr_len);
+            let superframe = core::slice::from_raw_parts(super_ptr, frame_len);
+            let dof_words = (superframe[tcp_off + 12] >> 4) as usize;
+            let tcp_hdr_len = dof_words * 4;
+            let hdr_end = tcp_off.saturating_add(tcp_hdr_len);
+            if tcp_hdr_len < TCP_MIN_HDR_LEN || hdr_end > frame_len {
+                None
+            } else {
+                Some((hdr_end, frame_len - hdr_end))
+            }
+        };
+        let Some((hdr_end, total_payload)) = super_info else {
+            self.tx_in_use[s] = 0;
+            return;
+        };
+        if total_payload == 0 {
+            self.tx_in_use[s] = 0;
+            self.submit_tx_slot(s, frame_len, TxMeta::plain(), 0);
+            return;
+        }
+        let mut payload_off = 0usize;
+        for seg_idx in 0..64usize {
+            if payload_off >= total_payload {
                 break;
             }
-            crate::arch::pause();
+            let rem = total_payload - payload_off;
+            let seg_len = rem.min(gso_size);
+            let is_last = payload_off + seg_len >= total_payload;
+            let Some(child) = self.acquire_tx_slot() else {
+                break;
+            };
+            let c = child & (NUM_TX_BUFFERS - 1);
+            if c == s {
+                break;
+            }
+            // SAFETY: `s != c`, `s` is pinned unsubmitted, `c` is free from `acquire_tx_slot()`,
+            // and both slices lie strictly inside their respective `BUFFERS.tx` slots.
+            let built_len = unsafe {
+                let super_ptr =
+                    (addr_of!(BUFFERS.tx) as *const u8).add(s * TX_BUF_CAPACITY + hdr_len);
+                let child_ptr =
+                    (addr_of_mut!(BUFFERS.tx) as *mut u8).add(c * TX_BUF_CAPACITY + hdr_len);
+                let super_addr = super_ptr as usize;
+                let child_addr = child_ptr as usize;
+                // Explicit disjointness guard proves `Disjoint(superframe, child_dst)` for M2/M3
+                // (`NetBuildGsoSegment`) without any `ct-dag` slot-stride multiplication heuristic.
+                if super_addr + frame_len > child_addr && child_addr + MAX_TX_FRAME_LEN > super_addr
+                {
+                    break;
+                }
+                let superframe = core::slice::from_raw_parts(super_ptr, frame_len);
+                let child_dst = core::slice::from_raw_parts_mut(child_ptr, MAX_TX_FRAME_LEN);
+                let _ = hdr_end;
+                build_gso_segment_from_superframe(
+                    superframe,
+                    tcp_off,
+                    is_v6,
+                    seg_idx,
+                    payload_off,
+                    seg_len,
+                    is_last,
+                    child_dst,
+                )
+            };
+            if let Some(out_len) = built_len {
+                self.submit_tx_slot(c, out_len, TxMeta::plain(), 0);
+            }
+            payload_off += seg_len;
+            if is_last {
+                break;
+            }
         }
+        self.tx_in_use[s] = 0;
+    }
+
+    /// Commit a frame staged directly in `BUFFERS.tx[slot][hdr_len..hdr_len + frame_len]`.
+    /// When `meta.is_gso()` and HW TSO for that IP family is not negotiated, segments in
+    /// software into in-order child slots via verified `build_gso_segment_from_superframe`.
+    #[inline(never)]
+    pub fn commit_tx_slot(&mut self, slot: usize, frame_len: usize, meta: TxMeta) {
+        if slot >= NUM_TX_BUFFERS
+            || frame_len == 0
+            || frame_len > MAX_TX_FRAME_LEN
+            || !validate_virtio_hdr_len(self.hdr_len)
+            || self.hdr_len + frame_len > TX_BUF_CAPACITY
+        {
+            return;
+        }
+        let hw_offloads = self.transport.tx_offload_flags;
+        let hw_csum = (hw_offloads & TX_OFFLOAD_CSUM) != 0;
+        let hw_tso = hw_csum
+            && if meta.is_ipv6() {
+                (hw_offloads & TX_OFFLOAD_TSO6) != 0
+            } else {
+                (hw_offloads & TX_OFFLOAD_TSO4) != 0
+            };
+        if meta.is_gso() && !hw_tso {
+            self.commit_tx_slot_sw_gso(slot, frame_len, meta);
+        } else {
+            self.submit_tx_slot(slot, frame_len, meta, hw_offloads);
+        }
+    }
+
+    /// Queue a single Ethernet frame into the 64-slot async TX ring without ringing
+    /// the doorbell unless the TX ring is full (auto-flush).
+    #[inline(never)]
+    pub fn send_queued(&mut self, frame: &[u8]) {
+        if frame.is_empty()
+            || frame.len() > MAX_TX_FRAME_LEN
+            || !validate_virtio_hdr_len(self.hdr_len)
+            || self.hdr_len + frame.len() > TX_BUF_CAPACITY
+        {
+            return;
+        }
+        let Some(slot) = self.acquire_tx_slot() else {
+            return;
+        };
+        // SAFETY: single-threaded kernel and `self.tx_in_use[slot] == 0`, so no live
+        // TX DMA references `BUFFERS.tx[slot]`.
+        unsafe {
+            let tx_dst = self.tx_slot_payload_mut(slot);
+            tx_dst[..frame.len()].copy_from_slice(frame);
+        }
+        self.submit_tx_slot(slot, frame.len(), TxMeta::plain(), 0);
+    }
+
+    /// Transmit a single Ethernet frame asynchronously (enqueue + ring doorbell).
+    /// @ct_contract(id = VirtioNetSend, name = "virtio_net::VirtioNet::send", public_only, len(frame = 0..=2048))
+    #[inline(never)]
+    pub fn send(&mut self, frame: &[u8]) {
+        self.send_queued(frame);
+        self.flush_tx();
     }
 }
 
@@ -725,6 +1206,8 @@ struct ModernCaps {
     notify_base: usize,
     notify_cap_len: usize,
     notify_mult: u32,
+    isr_base: usize,
+    isr_off: u16,
     device_cfg: usize,
 }
 
@@ -744,6 +1227,8 @@ fn find_modern_caps(pci: PciAddr) -> ModernCapsProbe {
     let mut notify_base = 0usize;
     let mut notify_cap_len = 0usize;
     let mut notify_mult = 0u32;
+    let mut isr_base = 0usize;
+    let mut isr_off = 0u16;
     let mut device_cfg = 0usize;
 
     let mut ptr = pci.read_u8(0x34) & !0x3;
@@ -810,6 +1295,28 @@ fn find_modern_caps(pci: PciAddr) -> ModernCapsProbe {
                     notify_cap_len = cap_len as usize;
                     notify_mult = mult;
                 }
+                3 => {
+                    let Some(bar_base) = pci.bar_mmio_base(bar) else {
+                        return ModernCapsProbe::Invalid;
+                    };
+                    let Some((addr, _map_len)) = validate_virtio_pci_mmio_cap(
+                        cfg_type,
+                        pci_cap_len,
+                        bar_base,
+                        offset,
+                        cap_len,
+                        0,
+                    ) else {
+                        return ModernCapsProbe::Invalid;
+                    };
+                    let page_mask = uws_mmu::PAGE_SIZE - 1;
+                    let page_addr = addr & !page_mask;
+                    let page_off = addr & page_mask;
+                    let mapped_isr =
+                        crate::mmu::map_isr_page_fixed(page_addr, uws_mmu::PAGE_SIZE, true);
+                    isr_base = mapped_isr;
+                    isr_off = page_off as u16;
+                }
                 4 => {
                     let Some(bar_base) = pci.bar_mmio_base(bar) else {
                         return ModernCapsProbe::Invalid;
@@ -835,7 +1342,7 @@ fn find_modern_caps(pci: PciAddr) -> ModernCapsProbe {
     if !saw_virtio_cap {
         return ModernCapsProbe::None;
     }
-    if common_cfg == 0 || notify_base == 0 {
+    if common_cfg == 0 || notify_base == 0 || isr_base == 0 {
         return ModernCapsProbe::Invalid;
     }
     ModernCapsProbe::Valid(ModernCaps {
@@ -843,6 +1350,8 @@ fn find_modern_caps(pci: PciAddr) -> ModernCapsProbe {
         notify_base,
         notify_cap_len,
         notify_mult,
+        isr_base,
+        isr_off,
         device_cfg,
     })
 }

@@ -118,7 +118,7 @@ fn test_dual_stack_struct_layouts() {
 
     assert_eq!(size_of::<Ipv6NetState>(), 0xa8);
 
-    assert_eq!(size_of::<NetState>(), 0x51f148);
+    assert_eq!(size_of::<NetState>(), 0x520178);
     assert_eq!(offset_of!(NetState, isn_secret), 0x00);
     assert_eq!(offset_of!(NetState, active_tx_slot), 0x20);
     assert_eq!(offset_of!(NetState, tls), 0x68);
@@ -128,6 +128,14 @@ fn test_dual_stack_struct_layouts() {
     assert_eq!(offset_of!(NetState, ip_id), 0x51f076);
     assert_eq!(offset_of!(NetState, mac), 0x51f07c);
     assert_eq!(offset_of!(NetState, router_mac), 0x51f082);
+    assert_eq!(offset_of!(NetState, conn_meta), 0x51f148);
+    assert_eq!(offset_of!(NetState, active_lo), 0x520148);
+    assert_eq!(offset_of!(NetState, active_hi), 0x520150);
+    assert_eq!(offset_of!(NetState, tx_pending_lo), 0x520158);
+    assert_eq!(offset_of!(NetState, tx_pending_hi), 0x520160);
+    assert_eq!(offset_of!(NetState, tx_rr_quantum), 0x520168);
+    assert_eq!(offset_of!(NetState, tx_offload_flags), 0x520169);
+    assert_eq!(offset_of!(NetState, last_tx_meta), 0x520170);
     assert_eq!(offset_of!(NetState, ip), 0x51f088);
     assert_eq!(offset_of!(NetState, ipv6), 0x51f0a0);
     assert_eq!(size_of::<TlsTcpConn>() % 8, 0);
@@ -490,6 +498,7 @@ fn test_syn_cookie_v6_and_pool_isolation() {
             net.tls[i].peer_ip6 = peer;
             net.tls[i].cycle_age_ticks = (i as u16) + 1;
         }
+        net.rebuild_conn_meta();
         // New peer in same /64 MUST evict oldest incomplete handshake (slot 15)
         let mut peer_new = PEER_GUA;
         peer_new[15] = 0xfe;

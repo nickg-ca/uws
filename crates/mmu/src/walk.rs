@@ -17,9 +17,11 @@ pub const PT_ENTRIES: usize = 512;
 ///
 /// Sizing analysis:
 /// - The kernel maps only its contiguous PE image, up to two 64 KiB Virtio MMIO
-///   windows (`common_cfg`, `device_cfg`), and the 4 KiB `MMIO_NOTIFY_BASE` window.
+///   windows (`common_cfg`, `device_cfg`), and the two adjacent 4 KiB pages
+///   `MMIO_NOTIFY_BASE` and `MMIO_ISR_BASE` (sharing the same PML4/PDPT/PD/PT page).
 /// - Worst-case post-boot MMIO allocation consumes at most 15 tables (two 64 KiB
-///   BARs each straddling a 512 GiB boundary = 2 * 6, plus `MMIO_NOTIFY_BASE` = 3).
+///   BARs each straddling a 512 GiB boundary = 2 * 6, plus `MMIO_NOTIFY_BASE` +
+///   `MMIO_ISR_BASE` = 3, zero extra PT pool pages for `MMIO_ISR_BASE`).
 /// - Reserving 128 tables (512 KiB `.bss`, 0 bytes on disk) leaves >= 113 tables
 ///   for the PE image (> 200 MiB contiguous image even across 512 GiB boundaries).
 pub const PT_POOL_PAGES: usize = 128;
@@ -27,6 +29,11 @@ pub const PT_POOL_PAGES: usize = 128;
 /// Fixed virtual address for the 4 KiB Virtio-net notify page (`[H-1]`), matching
 /// `uws_ct_dag::pe::MMIO_NOTIFY_BASE` (`0x1_6000_0000`).
 pub const MMIO_NOTIFY_BASE: usize = 0x1_6000_0000;
+
+/// Fixed virtual address for the 4 KiB Virtio-net read-to-clear ISR status page,
+/// immediately after [`MMIO_NOTIFY_BASE`] so both share the exact same
+/// PML4/PDPT/PD/PT page (0 extra `PT_POOL_PAGES`).
+pub const MMIO_ISR_BASE: usize = 0x1_6000_1000;
 
 /// Exclusive upper bound of lower-half canonical 48-bit virtual addresses (`1 << 47`).
 /// Addresses in `[0x0000_8000_0000_0000, 0xffff_7fff_ffff_ffff]` are non-canonical
@@ -151,11 +158,13 @@ pub enum MmuError {
     OverlapsGuardPage,
     OverlapsKernelImage,
     OverlapsNotifyPage,
+    OverlapsIsrPage,
     OverlapsUnexpectedMapping,
     RwxSection,
     OverlappingSections,
     InvalidPeLayout,
     InvalidNotifyLength,
+    InvalidIsrLength,
     HugePageEncountered,
     VerificationFailed,
 }
@@ -458,6 +467,7 @@ pub proof fn lemma_fixed_leaf_flags()
         spec_valid_leaf_flags(PTE_PRESENT | PTE_NX),
         spec_valid_leaf_flags(PTE_PRESENT),
         spec_valid_leaf_flags(PTE_PRESENT | PTE_WRITABLE | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_DIRTY | PTE_NX),
+        spec_valid_leaf_flags(PTE_PRESENT | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_NX),
         spec_valid_leaf_flags(PTE_PRESENT | PTE_WRITABLE | PTE_ACCESSED | PTE_DIRTY | PTE_NX),
         spec_valid_leaf_flags(PTE_PRESENT | PTE_ACCESSED | PTE_NX),
         spec_valid_leaf_flags(PTE_PRESENT | PTE_ACCESSED),
@@ -465,6 +475,16 @@ pub proof fn lemma_fixed_leaf_flags()
         ((PTE_PRESENT | PTE_WRITABLE | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_DIRTY | PTE_NX) & PTE_NX) != 0,
         ((PTE_PRESENT | PTE_WRITABLE | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_DIRTY | PTE_NX) & PTE_PWT) != 0,
         ((PTE_PRESENT | PTE_WRITABLE | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_DIRTY | PTE_NX) & PTE_PCD) != 0,
+        ((PTE_PRESENT | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_NX) & PTE_WRITABLE) == 0,
+        ((PTE_PRESENT | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_NX) & PTE_NX) != 0,
+        ((PTE_PRESENT | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_NX) & PTE_PWT) != 0,
+        ((PTE_PRESENT | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_NX) & PTE_PCD) != 0,
+        ((PTE_PRESENT | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_NX) & PTE_DIRTY) == 0,
+        ((PTE_PRESENT | PTE_ACCESSED | PTE_NX) & PTE_WRITABLE) == 0,
+        ((PTE_PRESENT | PTE_ACCESSED | PTE_NX) & PTE_NX) != 0,
+        ((PTE_PRESENT | PTE_ACCESSED | PTE_NX) & PTE_PWT) == 0,
+        ((PTE_PRESENT | PTE_ACCESSED | PTE_NX) & PTE_PCD) == 0,
+        ((PTE_PRESENT | PTE_ACCESSED | PTE_NX) & PTE_DIRTY) == 0,
         ((PTE_PRESENT | PTE_WRITABLE | PTE_ACCESSED | PTE_DIRTY | PTE_NX) & PTE_WRITABLE) != 0,
         ((PTE_PRESENT | PTE_WRITABLE | PTE_ACCESSED | PTE_DIRTY | PTE_NX) & PTE_NX) != 0,
         ((PTE_PRESENT | PTE_WRITABLE | PTE_ACCESSED | PTE_DIRTY | PTE_NX) & PTE_PWT) == 0,
@@ -482,6 +502,8 @@ pub proof fn lemma_fixed_leaf_flags()
         == 0x8000_0000_0000_001bu64) by (bit_vector);
     assert((0x1u64 | 0x2u64 | 0x8u64 | 0x10u64 | 0x20u64 | 0x40u64 | 0x8000_0000_0000_0000u64)
         == 0x8000_0000_0000_007bu64) by (bit_vector);
+    assert((0x1u64 | 0x8u64 | 0x10u64 | 0x20u64 | 0x8000_0000_0000_0000u64)
+        == 0x8000_0000_0000_0039u64) by (bit_vector);
     assert((0x1u64 | 0x2u64 | 0x8000_0000_0000_0000u64)
         == 0x8000_0000_0000_0003u64) by (bit_vector);
     assert((0x1u64 | 0x2u64 | 0x20u64 | 0x40u64 | 0x8000_0000_0000_0000u64)
@@ -506,7 +528,17 @@ pub proof fn lemma_fixed_leaf_flags()
     assert((0x8000_0000_0000_0021u64 & 1u64) != 0
         && (0x8000_0000_0000_0021u64 & !0x8000_0000_0000_007bu64) == 0
         && (0x8000_0000_0000_0021u64 & 2u64) == 0
+        && (0x8000_0000_0000_0021u64 & 8u64) == 0
+        && (0x8000_0000_0000_0021u64 & 16u64) == 0
+        && (0x8000_0000_0000_0021u64 & 64u64) == 0
         && (0x8000_0000_0000_0021u64 & 0x8000_0000_0000_0000u64) != 0) by (bit_vector);
+    assert((0x8000_0000_0000_0039u64 & 1u64) != 0
+        && (0x8000_0000_0000_0039u64 & !0x8000_0000_0000_007bu64) == 0
+        && (0x8000_0000_0000_0039u64 & 2u64) == 0
+        && (0x8000_0000_0000_0039u64 & 8u64) != 0
+        && (0x8000_0000_0000_0039u64 & 16u64) != 0
+        && (0x8000_0000_0000_0039u64 & 64u64) == 0
+        && (0x8000_0000_0000_0039u64 & 0x8000_0000_0000_0000u64) != 0) by (bit_vector);
     assert((0x21u64 & 1u64) != 0
         && (0x21u64 & !0x8000_0000_0000_007bu64) == 0
         && (0x21u64 & 2u64) == 0) by (bit_vector);

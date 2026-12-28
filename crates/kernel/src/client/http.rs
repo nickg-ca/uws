@@ -13,21 +13,29 @@ use crate::virtio_net::VirtioNet;
 
 use super::next_outbound_random;
 
-/// Drain any queued inbound server TX frames.
-/// Marked `#[inline(never)]` so `tx` stays a clean constant-size `BufferRw` argument across
-/// `poll_tcp_tx` calls without outer poll-loop pointer widening.
+/// Drain any queued inbound server TX frames using zero-copy direct TX staging.
 #[inline(never)]
 pub(super) fn drain_server_tx(
     nic: &mut VirtioNet,
     net: &mut NetState,
     content: &Content<'static>,
-    tx: &mut [u8; MIN_TX_BUF_LEN],
+    _tx: &mut [u8; MIN_TX_BUF_LEN],
 ) {
-    while let Some(n) = net.poll_tcp_tx(content, tx) {
-        if n <= tx.len() {
-            nic.send(&tx[..n]);
+    while let Some(slot) = nic.acquire_tx_slot() {
+        // SAFETY: `slot` is free from `acquire_tx_slot()`; `poll_tcp_tx` writes only public
+        // headers or post-`RP-1` TLS ciphertext into the `BUFFERS.tx` sink.
+        let tx_slice = unsafe { nic.tx_slot_payload_mut(slot) };
+        let Some(n) = net.poll_tcp_tx(content, tx_slice) else {
+            break;
+        };
+        if n <= tx_slice.len() {
+            let meta = net.last_tx_meta;
+            nic.commit_tx_slot(slot, n, meta);
+        } else {
+            break;
         }
     }
+    nic.flush_tx();
 }
 
 /// Perform a synchronous outbound HTTP/1.1 request over TCP (`dst_ip:dst_port`)
@@ -50,9 +58,8 @@ struct HttpRetxInfo {
     tick: u32,
     dst_port: u16,
     local_port: u16,
-    established: u8,
-    resp_empty: u8,
-    _pad: [u8; 2],
+    established: u16,
+    resp_empty: u16,
 }
 
 #[inline(never)]
@@ -250,7 +257,46 @@ fn try_handle_http_rx_frame(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-/// @ct_contract(id = HttpPlainExchange, globals(LIVE_NET, LIVE_TLS_CFG, OUTBOUND_RNG_SEQ), dae(dst_ip, dst_port), stack_win = 0x28, len(req = 1..=1400), dae_len(out_resp = 4096), ret = opt_usize_split(0..=4096))
+fn send_http_tcp_frame(
+    nic: &mut VirtioNet,
+    net: &mut NetState,
+    dst_ip: [u8; 4],
+    local_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    syn_opts: bool,
+    payload: &[u8],
+) {
+    // Keep `tx` inside this callee frame so non-contract `write_tcp_ipv4_frame` never receives a
+    // pointer into `http_plain_exchange`'s frame that spans across `asm` in M3 `filter_caller_prs_across_call`.
+    let mut tx = [0u8; MIN_TX_BUF_LEN];
+    net.ip_id = net.ip_id.wrapping_add(1).max(1);
+    let n = write_tcp_ipv4_frame(
+        &mut tx,
+        &net.router_mac,
+        &net.mac,
+        &net.ip,
+        &dst_ip,
+        net.ip_id,
+        local_port,
+        dst_port,
+        seq,
+        ack,
+        flags,
+        16384,
+        syn_opts,
+        payload,
+    );
+    if n <= tx.len() {
+        nic.send(&tx[..n]);
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+/// @ct_contract(id = HttpPlainExchange, globals(LIVE_NET, LIVE_TLS_CFG, LIVE_DRBG, EPHEMERAL_RNG_COUNTER), dae(dst_ip, dst_port), stack_win = 0x28, len(req = 1..=1400), dae_len(out_resp = 4096), ret = opt_usize_split(0..=4096))
 pub fn http_plain_exchange(
     nic: &mut VirtioNet,
     net: &mut NetState,
@@ -317,74 +363,80 @@ pub fn http_plain_exchange(
             tick,
             dst_port,
             local_port,
-            established: (state.established != 0) as u8,
-            resp_empty: (state.resp_len == 0) as u8,
-            _pad: [0; 2],
+            // Use `u16` fields so x86 emits `movw` instead of `setcc mem8`, keeping adjacent
+            // `state`/`retx_info` `PubMemRange`s intact across the loop header in `HttpPlainExchange`.
+            established: state.established,
+            resp_empty: (state.resp_len == 0) as u16,
         };
         maybe_retransmit_http_tick(nic, net, &retx_info, req, &mut tx);
 
+        let mut rx_buf = [0u8; uws_net::VIRTIO_BUF_CAPACITY];
         for _ in 0..64usize {
-            let mut bg_reply = None;
             let mut out_flags: u64 = 0;
-            let had = nic.poll_rx(|rx| {
-                let f = try_handle_http_rx_frame(net, rx, &mut asm, out_resp, &mut state, tick);
+            let (had, frame_len) = nic.pop_rx_frame(&mut rx_buf);
+            if had == 0 {
+                break;
+            }
+            let frame_len = core::hint::black_box(frame_len);
+            if frame_len > 0 && frame_len <= uws_net::VIRTIO_BUF_CAPACITY {
+                let f = try_handle_http_rx_frame(
+                    net,
+                    &rx_buf[..frame_len],
+                    &mut asm,
+                    out_resp,
+                    &mut state,
+                    tick,
+                );
                 if (f & 1) != 0 {
                     out_flags = f;
-                    return;
+                } else if let Some(slot) = nic.acquire_tx_slot() {
+                    // SAFETY: `slot` is free from `acquire_tx_slot()`; `handle_frame_https` writes
+                    // only public headers or post-`RP-1` TLS ciphertext into the `BUFFERS.tx` sink.
+                    let tx_slice = unsafe { nic.tx_slot_payload_mut(slot) };
+                    let bg_reply =
+                        net.handle_frame_https(content, tls_cfg, &rx_buf[..frame_len], tx_slice);
+                    if let Some(n) = bg_reply
+                        && n <= tx_slice.len()
+                    {
+                        let meta = net.last_tx_meta;
+                        nic.commit_tx_slot(slot, n, meta);
+                        crate::rotate_tls_ephemeral_if_needed(&net.mac, net, tls_cfg);
+                        drain_server_tx(nic, net, content, &mut tx);
+                    }
                 }
-                bg_reply = net.handle_frame_https(content, tls_cfg, rx, &mut tx);
-            });
-            if !had {
-                break;
+                crate::arch::zeroize_bytes(&mut rx_buf[..frame_len]);
             }
             let client_tx_flags = ((out_flags >> 8) & 0xff) as u8;
             let send_initial_req = ((out_flags >> 16) & 1) != 0;
-            crate::rotate_tls_ephemeral_if_needed(&nic.mac, net, tls_cfg);
+            crate::rotate_tls_ephemeral_if_needed(&net.mac, net, tls_cfg);
             if client_tx_flags != 0 {
-                net.ip_id = net.ip_id.wrapping_add(1).max(1);
-                let n = write_tcp_ipv4_frame(
-                    &mut tx,
-                    &net.router_mac,
-                    &net.mac,
-                    &net.ip,
-                    &dst_ip,
-                    net.ip_id,
+                send_http_tcp_frame(
+                    nic,
+                    net,
+                    dst_ip,
                     local_port,
                     dst_port,
                     state.tx_seq,
                     state.rcv_nxt,
                     client_tx_flags,
-                    16384,
                     false,
                     &[],
                 );
-                if n <= tx.len() {
-                    nic.send(&tx[..n]);
-                }
                 if send_initial_req {
-                    net.ip_id = net.ip_id.wrapping_add(1).max(1);
-                    let req_n = write_tcp_ipv4_frame(
-                        &mut tx,
-                        &net.router_mac,
-                        &net.mac,
-                        &net.ip,
-                        &dst_ip,
-                        net.ip_id,
+                    send_http_tcp_frame(
+                        nic,
+                        net,
+                        dst_ip,
                         local_port,
                         dst_port,
                         state.snd_nxt,
                         state.rcv_nxt,
                         TCP_PSH | TCP_ACK,
-                        16384,
                         false,
                         req,
                     );
                     state.snd_nxt = seq_add(state.snd_nxt, req.len() as u32);
-                    nic.send(&tx[..req_n]);
                 }
-            } else if let Some(n) = bg_reply {
-                nic.send(&tx[..n]);
-                drain_server_tx(nic, net, content, &mut tx);
             }
             let cur_resp_len = state.resp_len.min(out_resp.len());
             if state.done == 0 && cur_resp_len > 0 {
@@ -402,7 +454,7 @@ pub fn http_plain_exchange(
                 break 'http;
             }
         }
-        arch::idle_wait();
+        nic.idle_wait();
     }
     if send_fin_on_exit {
         net.ip_id = net.ip_id.wrapping_add(1).max(1);

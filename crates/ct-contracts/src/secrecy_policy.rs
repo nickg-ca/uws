@@ -21,7 +21,7 @@ use uws_x86_ct::symbolic::domain::{
 };
 
 use super::steady_state::{
-    BUFFERS_TX_BYTES, QUEUE_MEM_BYTES, StaticGlobalRegion, SteadyStatePlacement,
+    BUFFERS_RX_BYTES, BUFFERS_TX_BYTES, QUEUE_MEM_BYTES, StaticGlobalRegion, SteadyStatePlacement,
     build_steady_state_layout, collect_steady_state_globals, find_module_static_vma,
     find_static_symbol_span, find_symbol_vma, is_dead_panic_symbol,
 };
@@ -47,10 +47,12 @@ pub const LIVE_NET_TLS_CONN_STRIDE: u32 = 0xa2d8;
 /// Exact byte length of `LIVE_NET.tls` (`128 * 0xa2d8`).
 pub const LIVE_NET_TLS_BYTES: u64 =
     (LIVE_NET_TLS_POOL_SLOTS as u64) * (LIVE_NET_TLS_CONN_STRIDE as u64);
+/// Exact `size_of::<FastKeyErasureDrbg>()` (`LIVE_DRBG`) pinned by kernel `const _: ()` asserts.
+pub const LIVE_DRBG_BYTES: u64 = 48;
 /// Exact `size_of::<NetState>()` (`LIVE_NET`) pinned by kernel `const _: ()` asserts.
-pub const LIVE_NET_BYTES: u64 = 0x51f148;
-/// Expected total initial static Secret byte count (`64 + 240 + 32 + 2_142_720`).
-pub const EXPECTED_TOTAL_SECRET_BYTES: u64 = 2_143_056;
+pub const LIVE_NET_BYTES: u64 = 0x520178;
+/// Expected total initial static Secret byte count (`64 + 240 + 32 + 32 + 2_142_720`).
+pub const EXPECTED_TOTAL_SECRET_BYTES: u64 = 2_143_088;
 
 // ============================================================================
 // Table 1: Static Initial Secret Field Inventory (`docs/hardware-contract.md` §5)
@@ -237,6 +239,16 @@ pub const M3_SECRET_FIELDS: &[SecretFieldPolicy] = &[
         offset: 0xa054,
         len: 44,
     },
+    SecretFieldPolicy {
+        contract_ref: "§5.2 #9",
+        parent_region: "LIVE_DRBG",
+        field_name: "key",
+        kind: RegionKind::BufferRw,
+        stride: LIVE_DRBG_BYTES as u32,
+        instances: 1,
+        offset: 0x00,
+        len: 32,
+    },
 ];
 
 // ============================================================================
@@ -261,10 +273,10 @@ pub const M3_SINK_REGIONS: &[SinkRegionPolicy] = &[
         contract_ref: "§4.1",
         name: "BUFFERS.tx",
         base_symbol: "virtio_net::BUFFERS",
-        offset: 65_536,
+        offset: BUFFERS_RX_BYTES,
         len: BUFFERS_TX_BYTES,
         is_dma: false,
-        notes: "TX packet staging buffer (DMA-read by NIC TX descriptor)",
+        notes: "TX packet staging buffer pool (64 x 16384 B, DMA-read by NIC TX descriptors)",
     },
     SinkRegionPolicy {
         contract_ref: "§4.1",
@@ -362,13 +374,7 @@ pub struct ReleasePointPolicy {
 }
 
 /// Audited secret/private-key `hardware_entropy_32` domain tags reachable from `serve_loop` (MUST emit zero RPs).
-pub const M3_RP8_SECRET_TAGS: &[(&str, &str)] = &[
-    ("drain_rx_and_tx", "uws-x255"),
-    ("http_plain_exchange", "uws-x255"),
-    ("drain_rx_and_tx", "uws-mlkm"),
-    ("http_plain_exchange", "uws-mlkm"),
-    ("rotate_session_ticket_key", "uws-tckt"),
-];
+pub const M3_RP8_SECRET_TAGS: &[(&str, &str)] = &[("drbg_reseed_from_hw", "uws-drbg")];
 
 /// Audited helper taking a dynamic `%rdx` tag exclusively for P-384 secret scalar generation (0 RPs).
 pub const M3_RP8_DYNAMIC_SECRET_CALLER: &str = "generate_p384_scalar";
@@ -684,37 +690,18 @@ pub const M3_RELEASE_POINTS: &[ReleasePointPolicy] = &[
         rp_id: ReleaseId::Rp8,
         rp_name: "RP-8",
         contract_ref: "§6 RP-8",
-        symbol: "drain_rx_and_tx",
-        trigger: RpTriggerKind::EntropyPublicCallFallthrough {
-            tag_ascii: "uws-srnd",
+        symbol: "drbg_public_32",
+        trigger: RpTriggerKind::BarrierCallSite {
+            callee: "ct_release_slice",
         },
         expected_count: 1,
-        what_released: "Server TLS 1.3 ServerHello random pool (uws-srnd, 32 B)",
-        shape: PolicyReleaseShape::FixedSlice { len: 32 },
-    },
-    ReleasePointPolicy {
-        rp_id: ReleaseId::Rp8,
-        rp_name: "RP-8",
-        contract_ref: "§6 RP-8",
-        symbol: "http_plain_exchange",
-        trigger: RpTriggerKind::EntropyPublicCallFallthrough {
-            tag_ascii: "HTTPCLNT",
+        what_released: "Public DRBG nonce output (uws-srnd ServerHello.random / HTTPCLNT TCP ISN & port, 32 B)",
+        shape: PolicyReleaseShape::DynamicSlice {
+            ptr_reg: Some(REG_RCX),
+            len_reg: Some(REG_RDX),
+            stack_slot_ptr: None,
+            max_bytes: 32,
         },
-        expected_count: 1,
-        what_released: "Metadata client TCP ISN & source port nonce (HTTPCLNT, 32 B)",
-        shape: PolicyReleaseShape::FixedSlice { len: 32 },
-    },
-    ReleasePointPolicy {
-        rp_id: ReleaseId::Rp8,
-        rp_name: "RP-8",
-        contract_ref: "§6 RP-8",
-        symbol: "http_plain_exchange",
-        trigger: RpTriggerKind::EntropyPublicCallFallthrough {
-            tag_ascii: "uws-srnd",
-        },
-        expected_count: 1,
-        what_released: "ServerHello random refresh during metadata poll (uws-srnd, 32 B)",
-        shape: PolicyReleaseShape::FixedSlice { len: 32 },
     },
 ];
 
@@ -806,6 +793,15 @@ fn resolve_secret_parent_span(
                 ));
             }
             Ok((base, LIVE_TLS_CFG_BYTES))
+        }
+        "LIVE_DRBG" => {
+            let (base, span) = find_static_symbol_span(symbols, "9LIVE_DRBG", LIVE_DRBG_BYTES)?;
+            if span < LIVE_DRBG_BYTES {
+                return Err(format!(
+                    "LIVE_DRBG span {span} < expected {LIVE_DRBG_BYTES}"
+                ));
+            }
+            Ok((base, LIVE_DRBG_BYTES))
         }
         "LIVE_NET.head" => {
             if live_net_base.1 < LIVE_NET_BYTES {
@@ -1249,6 +1245,16 @@ pub fn secrecy_global_region_specs(
             let dc = strided_secret_default_for_parent("LIVE_TLS_CFG", LIVE_TLS_CFG_BYTES as u32)?;
             Ok(vec![(g.base, LIVE_TLS_CFG_BYTES, dc, false, false)])
         }
+        "LIVE_DRBG" => {
+            if g.len != LIVE_DRBG_BYTES {
+                return Err(format!(
+                    "LIVE_DRBG map span {} != expected {LIVE_DRBG_BYTES}",
+                    g.len
+                ));
+            }
+            let dc = strided_secret_default_for_parent("LIVE_DRBG", LIVE_DRBG_BYTES as u32)?;
+            Ok(vec![(g.base, LIVE_DRBG_BYTES, dc, false, false)])
+        }
         "LIVE_NET.tls" => {
             if g.len != LIVE_NET_HEAD_BYTES + LIVE_NET_TLS_BYTES {
                 return Err(format!(
@@ -1472,11 +1478,16 @@ pub fn build_secrecy_steady_state_layout_with_ret(
         });
     }
 
-    // 2. Annotate `LIVE_TLS_CFG` (`0x1900` B).
+    // 2. Annotate `LIVE_TLS_CFG` (`0x1920` B) and `LIVE_DRBG` (`48` B).
     let tls_cfg_g = find_global("LIVE_TLS_CFG")?;
     let tls_cfg_specs = secrecy_global_region_specs(tls_cfg_g)?;
     let tls_cfg_idx = find_region_idx_by_base_len(&layout, tls_cfg_g.base, tls_cfg_g.len)?;
     layout.regions[tls_cfg_idx].default_class = tls_cfg_specs[0].2;
+
+    let drbg_g = find_global("LIVE_DRBG")?;
+    let drbg_specs = secrecy_global_region_specs(drbg_g)?;
+    let drbg_idx = find_region_idx_by_base_len(&layout, drbg_g.base, drbg_g.len)?;
+    layout.regions[drbg_idx].default_class = drbg_specs[0].2;
 
     // 3. Split M2 `LIVE_NET.tls` (`0x15d468` B = head + pool) into `LIVE_NET.head` & `LIVE_NET.tls`.
     let m2_net_tls_g = find_global("LIVE_NET.tls")?;
@@ -2950,6 +2961,11 @@ pub const BOOT_HANDOFF_GLOBALS: &[BootHandoffGlobalPolicy] = &[
         justification: "Holds P-384 cert_priv, X25519 priv, ticket keys, origin_verify_token; all secret fields in M3_SECRET_FIELDS.",
     },
     BootHandoffGlobalPolicy {
+        symbol_name: "LIVE_DRBG",
+        class: BootGlobalHandoffClass::InM3SecretFields,
+        justification: "Holds 32-byte ChaCha20 fast-key-erasure DRBG key tracked in M3_SECRET_FIELDS (`§5.2 #9`); reseeded from hardware entropy at boot and handoff.",
+    },
+    BootHandoffGlobalPolicy {
         symbol_name: "LIVE_NET",
         class: BootGlobalHandoffClass::InM3SecretFields,
         justification: "Holds isn_secret and 128-slot TlsTcpConn secret fields in M3_SECRET_FIELDS; boot_phase may process inbound :443 frames under the ephemeral boot CN=uws.test cert, and scrub_live_tls_slots_before_serve scrubs all 128 LIVE_NET.tls slots (alongside STEK rotation) prior to serve_loop (H-HANDOFF-1).",
@@ -2957,7 +2973,7 @@ pub const BOOT_HANDOFF_GLOBALS: &[BootHandoffGlobalPolicy] = &[
     BootHandoffGlobalPolicy {
         symbol_name: "BUFFERS",
         class: BootGlobalHandoffClass::DmaRxScrubbedOnPopAndTxSink,
-        justification: "BUFFERS.rx is scrubbed on each pop in VirtioNet::pop_rx_frame (any unconsumed late DMA packet arriving before serve_loop is not scrubbed prior to entry and is modeled is_dma=true/PubUnknown in M3); BUFFERS.tx is an M3 sink (is_sink=true) carrying only public or TLS-encrypted frames.",
+        justification: "BUFFERS.rx (256 x 2048 B) is bulk-scrubbed once in scrub_live_tls_slots_before_serve prior to serve_loop (unconsumed late DMA packets are modeled is_dma=true/PubUnknown in M3); BUFFERS.tx (64 x 16384 B) is an M3 sink (is_sink=true) carrying only public or TLS-encrypted frames.",
     },
     BootHandoffGlobalPolicy {
         symbol_name: "RX_QUEUE_MEM",

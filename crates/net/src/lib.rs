@@ -54,24 +54,30 @@ pub use wire::{
     ICMPV6_TYPE_RA, ICMPV6_TYPE_RS, IPV4_HDR_LEN, IPV4_PROTO_ICMP, IPV4_PROTO_TCP, IPV4_PROTO_UDP,
     IPV6_HDR_LEN, IPV6_PROTO_ICMPV6, NDP_OPT_SLLA, NDP_OPT_TLLA, TCP_ACK, TCP_CLOSED,
     TCP_ESTABLISHED, TCP_FIN, TCP_FIN_WAIT_1, TCP_FIN_WAIT_2, TCP_LAST_ACK, TCP_MIN_HDR_LEN,
-    TCP_MSS, TCP_PSH, TCP_RST, TCP_SYN, TCP_SYN_RCVD, UDP_HDR_LEN, checksum_accumulate,
-    fold_checksum, internet_checksum, ipv4_eq, ipv6_eq, mac_eq, read_ipv4_addr, read_ipv6_addr,
-    read_mac, read_u16_be, read_u32_be, write_ipv4_addr, write_ipv6_addr, write_mac, write_u16_be,
-    write_u32_be,
+    TCP_MSS, TCP_MSS_V4, TCP_PSH, TCP_RST, TCP_SYN, TCP_SYN_RCVD, UDP_HDR_LEN, checksum_accumulate,
+    fold_checksum, fold_checksum_uninverted, internet_checksum, ipv4_eq, ipv6_eq, mac_eq,
+    read_ipv4_addr, read_ipv6_addr, read_mac, read_u16_be, read_u32_be, write_ipv4_addr,
+    write_ipv6_addr, write_mac, write_u16_be, write_u32_be,
 };
 #[cfg(verus_only)]
 pub use wire::{
-    lemma_u16_be_roundtrip, lemma_u32_be_roundtrip, spec_sum_be16_pairs, spec_u16_be, spec_u32_be,
+    lemma_u16_be_roundtrip, lemma_u32_be_roundtrip, spec_fold_checksum_uninverted,
+    spec_sum_be16_pairs, spec_u16_be, spec_u32_be,
 };
 
 pub use virtio::{
-    VIRTIO_BUF_CAPACITY, VIRTIO_MAX_AVAIL_OFF, VIRTIO_MAX_HDR_LEN, VIRTIO_MAX_NOTIFY_MULT,
-    VIRTIO_MAX_QUEUE_SIZE, VIRTIO_MAX_USED_OFF, VIRTIO_MIN_HDR_LEN, VIRTIO_NOTIFY_MAP_BYTES,
-    VIRTIO_NUM_RX_BUFFERS, VIRTIO_QUEUE_MEM_BYTES, VIRTIO_RX_POOL_BYTES, VRING_DESC_F_NEXT,
+    TX_META_GSO, TX_META_IS_IPV6, TX_META_NEEDS_CSUM, TX_OFFLOAD_CSUM, TX_OFFLOAD_TSO4,
+    TX_OFFLOAD_TSO6, TxMeta, VIRTIO_BUF_CAPACITY, VIRTIO_MAX_AVAIL_OFF, VIRTIO_MAX_HDR_LEN,
+    VIRTIO_MAX_NOTIFY_MULT, VIRTIO_MAX_QUEUE_SIZE, VIRTIO_MAX_USED_OFF, VIRTIO_MIN_HDR_LEN,
+    VIRTIO_NET_F_CSUM, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_HOST_TSO6, VIRTIO_NET_HDR_F_NEEDS_CSUM,
+    VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_TCPV6,
+    VIRTIO_NOTIFY_MAP_BYTES, VIRTIO_NUM_RX_BUFFERS, VIRTIO_NUM_TX_BUFFERS, VIRTIO_QUEUE_MEM_BYTES,
+    VIRTIO_RX_POOL_BYTES, VIRTIO_TX_BUF_CAPACITY, VIRTIO_TX_POOL_BYTES, VRING_DESC_F_NEXT,
     VRING_DESC_F_WRITE, VerifiedDescPlan, VerifiedVirtqDesc, build_rx_desc_plan,
-    build_tx_desc_plan, compute_virtio_queue_offsets, ring_slot, validate_virtio_hdr_len,
-    validate_virtio_modern_notify, validate_virtio_pci_mmio_cap, validate_virtio_queue_layout,
-    virtio_avail_ring_offsets, virtio_desc_byte_offset, virtio_used_ring_offsets,
+    build_tx_desc_plan, build_tx_desc_plan_slot, compute_virtio_queue_offsets,
+    negotiate_tx_offloads, ring_slot, validate_virtio_hdr_len, validate_virtio_modern_notify,
+    validate_virtio_pci_mmio_cap, validate_virtio_queue_layout, virtio_avail_ring_offsets,
+    virtio_desc_byte_offset, virtio_used_ring_offsets, write_virtio_tx_hdr,
 };
 #[cfg(verus_only)]
 pub use virtio::{spec_clamp_mmio_len, spec_virtio_queue_layout_valid, virtio_notify_limit};
@@ -108,11 +114,13 @@ pub use udp::{
 
 pub use tcp::{
     CLIENT_OOO_MTU, CLIENT_OOO_SLOTS, CLIENT_OOO_WINDOW, ClientTcpAssembler, MAX_TLS_CONNS,
-    OooSlot, TCP_ADV_WND, TCP_RCV_WND, TCP_SEND_WND, TLS_POOL_SIZE, TcpConn, TcpSegment,
-    compute_syn_cookie, compute_syn_cookie_v6, is_valid_unicast_ipv4, seq_add, seq_in_rcv_window,
-    seq_sub, tcp_ipv4_checksum, tcp_ipv4_checksum_valid, tcp_ipv6_checksum,
-    tcp_ipv6_checksum_valid, verify_syn_cookie, verify_syn_cookie_v6, write_closed_rst_reply,
-    write_closed_rst_reply_v6, write_tcp_ipv4_frame, write_tcp_ipv6_frame,
+    MAX_TX_FRAME_LEN, OooSlot, TCP_ADV_WND, TCP_RCV_WND, TCP_SEND_WND, TLS_POOL_SIZE, TcpConn,
+    TcpSegment, build_gso_segment_from_superframe, clamp_peer_mss, compute_syn_cookie,
+    compute_syn_cookie_v6, is_valid_unicast_ipv4, seq_add, seq_in_rcv_window, seq_sub,
+    tcp_ipv4_checksum, tcp_ipv4_checksum_valid, tcp_ipv4_pseudo_sum, tcp_ipv6_checksum,
+    tcp_ipv6_checksum_valid, tcp_ipv6_pseudo_sum, verify_syn_cookie, verify_syn_cookie_v6,
+    write_closed_rst_reply, write_closed_rst_reply_v6, write_tcp_ipv4_frame,
+    write_tcp_ipv4_frame_ex, write_tcp_ipv6_frame, write_tcp_ipv6_frame_ex,
 };
 #[cfg(verus_only)]
 pub use tcp::{spec_seq_add, spec_seq_sub};
@@ -135,8 +143,10 @@ pub use sm_install::{
 };
 
 pub use pool::{
+    CONN_FLAG_FIN_ACKED, CONN_FLAG_FIN_SENT, CONN_FLAG_HTTP_REQ_NZ, CONN_FLAG_IS_V6,
+    CONN_FLAG_RESP_READY, CONN_FLAG_RX_LEN_NZ, CONN_FLAG_TX_LEN_NZ, CONN_FLAG_TX_PENDING, ConnMeta,
     MAX_FAIR_SHARE_SLOTS_PER_IP, MAX_HANDSHAKE_SLOTS_PER_IP, MIN_TX_BUF_LEN, NetState, PHASE_BOUND,
-    PHASE_DISCOVERING, PHASE_REQUESTING,
+    PHASE_DISCOVERING, PHASE_REQUESTING, TX_RR_QUANTUM_MAX,
 };
 
 #[cfg(test)]

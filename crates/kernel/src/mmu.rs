@@ -388,3 +388,56 @@ pub fn assert_notify_page_mapped(notify_base: usize) {
         );
     }
 }
+
+/// Map the active 4 KiB Virtio-net ISR status page (`phys_addr`, `len == 4096`) at fixed virtual
+/// address [`MMIO_ISR_BASE`] (`0x1_6000_1000`) as read-only, non-executable, supervisor-only
+/// (uncacheable `PWT | PCD` on Modern MMIO; normal `RW`-free `.rdata` dummy on Legacy I/O).
+pub fn map_isr_page_fixed(phys_addr: usize, len: usize, uncacheable: bool) -> usize {
+    let k_guard = addr_of!(KERNEL_STACK) as usize;
+    let k_top_guard = kernel_stack_top() + PAGE_SIZE;
+    let df_guard = addr_of!(DF_STACK) as usize;
+
+    // SAFETY: single-threaded kernel with interrupts disabled during page-table updates.
+    unsafe {
+        assert!(
+            MMU_ACTIVE,
+            "map_isr_page_fixed called before MMU activation"
+        );
+        let arena = &mut *addr_of_mut!(ARENA);
+        let vaddr = arena
+            .map_isr_page_fixed_checked(
+                phys_addr,
+                len,
+                uncacheable,
+                KERNEL_IMAGE_START,
+                KERNEL_IMAGE_END,
+                k_guard,
+                k_top_guard,
+                df_guard,
+            )
+            .expect("map_isr_page_fixed rejected by verified MMU builder");
+        invlpg_range(vaddr, vaddr + PAGE_SIZE);
+        assert!(
+            arena.check_isr_page_mapped(vaddr),
+            "fixed MMIO_ISR_BASE verification failed after map"
+        );
+        vaddr
+    }
+}
+
+/// Runtime pre-`serve_loop` assertion that `isr_base` equals [`MMIO_ISR_BASE`]
+/// (`0x1_6000_1000`) and is mapped `R-- | NX` across all 4 levels in the active page tables.
+pub fn assert_isr_page_mapped(isr_base: usize) {
+    // SAFETY: read-only walk of active kernel page tables in `.bss`.
+    unsafe {
+        assert!(
+            MMU_ACTIVE,
+            "assert_isr_page_mapped called before MMU activation"
+        );
+        let arena = &*addr_of!(ARENA);
+        assert!(
+            arena.check_isr_page_mapped(isr_base),
+            "fixed MMIO_ISR_BASE page must be mapped R-- | NX across all 4 levels"
+        );
+    }
+}

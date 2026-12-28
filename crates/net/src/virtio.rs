@@ -21,11 +21,246 @@ pub const VIRTIO_MAX_NOTIFY_MULT: u32 = 16;
 pub const VIRTIO_NOTIFY_MAP_BYTES: usize = 4096;
 pub const VIRTIO_MIN_HDR_LEN: usize = 10;
 pub const VIRTIO_MAX_HDR_LEN: usize = 12;
-pub const VIRTIO_NUM_RX_BUFFERS: usize = 32;
+pub const VIRTIO_NUM_RX_BUFFERS: usize = 256;
 pub const VIRTIO_BUF_CAPACITY: usize = 2048;
-pub const VIRTIO_RX_POOL_BYTES: usize = 65_536;
+pub const VIRTIO_RX_POOL_BYTES: usize = VIRTIO_NUM_RX_BUFFERS * VIRTIO_BUF_CAPACITY;
+pub const VIRTIO_NUM_TX_BUFFERS: usize = 64;
+pub const VIRTIO_TX_BUF_CAPACITY: usize = 16_384;
+pub const VIRTIO_TX_POOL_BYTES: usize = VIRTIO_NUM_TX_BUFFERS * VIRTIO_TX_BUF_CAPACITY;
 pub const VRING_DESC_F_NEXT: u16 = 1;
 pub const VRING_DESC_F_WRITE: u16 = 2;
+
+// Virtio-net TX offload feature bits (Virtio 1.0 §5.1.3; deprecated bit 6 `GSO` intentionally ignored).
+pub const VIRTIO_NET_F_CSUM: u32 = 1u32 << 0;
+pub const VIRTIO_NET_F_HOST_TSO4: u32 = 1u32 << 11;
+pub const VIRTIO_NET_F_HOST_TSO6: u32 = 1u32 << 12;
+
+// Virtio-net header flags & GSO types (Virtio 1.0 §5.1.6.2).
+pub const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
+pub const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
+pub const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
+pub const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
+
+// Compact negotiated TX offload flags bitmask stored in `NetState` & `VirtioNet`.
+pub const TX_OFFLOAD_CSUM: u8 = 1u8 << 0;
+pub const TX_OFFLOAD_TSO4: u8 = 1u8 << 1;
+pub const TX_OFFLOAD_TSO6: u8 = 1u8 << 2;
+
+// Per-frame TX offload metadata flags stored in `TxMeta.flags`.
+pub const TX_META_NEEDS_CSUM: u8 = 1u8 << 0;
+pub const TX_META_IS_IPV6: u8 = 1u8 << 1;
+pub const TX_META_GSO: u8 = 1u8 << 2;
+
+/// Compact 8-byte per-frame TX offload metadata recorded in `NetState::last_tx_meta`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxMeta {
+    pub gso_size: u16,
+    pub tcp_off: u16,
+    pub flags: u8,
+    pub _pad: [u8; 3],
+}
+
+impl TxMeta {
+    #[inline]
+    pub const fn plain() -> (m: TxMeta) {
+        TxMeta {
+            gso_size: 0,
+            tcp_off: 0,
+            flags: 0,
+            _pad: [0u8; 3],
+        }
+    }
+
+    #[inline]
+    pub const fn tcp_offload(gso_size: u16, tcp_off: u16, is_ipv6: bool, needs_csum: bool) -> (m: TxMeta) {
+        let f_csum = if needs_csum { TX_META_NEEDS_CSUM } else { 0u8 };
+        let f_v6 = if is_ipv6 { TX_META_IS_IPV6 } else { 0u8 };
+        let f_gso = if gso_size > 0 { TX_META_GSO } else { 0u8 };
+        TxMeta {
+            gso_size,
+            tcp_off,
+            flags: f_csum | f_v6 | f_gso,
+            _pad: [0u8; 3],
+        }
+    }
+
+    #[inline]
+    pub fn needs_csum(&self) -> bool {
+        (self.flags & TX_META_NEEDS_CSUM) != 0
+    }
+
+    #[inline]
+    pub fn is_ipv6(&self) -> bool {
+        (self.flags & TX_META_IS_IPV6) != 0
+    }
+
+    #[inline]
+    pub fn is_gso(&self) -> bool {
+        self.gso_size > 0 && (self.flags & TX_META_GSO) != 0
+    }
+}
+
+/// Negotiate supported TX offloads from `host_features` (Virtio 1.0 §5.1.3).
+///
+/// Only enables `TSO4`/`TSO6` when `VIRTIO_NET_F_CSUM` is also advertised, and
+/// intentionally ignores deprecated bit 6 (`VIRTIO_NET_F_GSO`).
+#[inline]
+pub fn negotiate_tx_offloads(host_features: u32) -> (flags: u8)
+    ensures
+        ((flags & TX_OFFLOAD_CSUM) == 0) ==> (flags == 0),
+        ((flags & !(TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4 | TX_OFFLOAD_TSO6)) == 0),
+        ((flags & TX_OFFLOAD_CSUM) != 0) <==> ((host_features & VIRTIO_NET_F_CSUM) != 0),
+        ((flags & TX_OFFLOAD_TSO4) != 0)
+            <==> ((host_features & VIRTIO_NET_F_CSUM) != 0
+                && (host_features & VIRTIO_NET_F_HOST_TSO4) != 0),
+        ((flags & TX_OFFLOAD_TSO6) != 0)
+            <==> ((host_features & VIRTIO_NET_F_CSUM) != 0
+                && (host_features & VIRTIO_NET_F_HOST_TSO6) != 0),
+{
+    if (host_features & VIRTIO_NET_F_CSUM) == 0 {
+        proof {
+            assert((0u8 & TX_OFFLOAD_CSUM) == 0u8) by (bit_vector);
+            assert((0u8 & TX_OFFLOAD_TSO4) == 0u8) by (bit_vector);
+            assert((0u8 & TX_OFFLOAD_TSO6) == 0u8) by (bit_vector);
+            assert((0u8 & !(TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4 | TX_OFFLOAD_TSO6)) == 0u8)
+                by (bit_vector);
+        }
+        return 0;
+    }
+    let has_tso4 = (host_features & VIRTIO_NET_F_HOST_TSO4) != 0;
+    let has_tso6 = (host_features & VIRTIO_NET_F_HOST_TSO6) != 0;
+    if has_tso4 {
+        if has_tso6 {
+            let flags: u8 = TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4 | TX_OFFLOAD_TSO6;
+            proof {
+                assert(((flags & TX_OFFLOAD_CSUM) != 0u8)
+                    && ((flags & TX_OFFLOAD_TSO4) != 0u8)
+                    && ((flags & TX_OFFLOAD_TSO6) != 0u8)
+                    && ((flags & !(TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4 | TX_OFFLOAD_TSO6)) == 0u8))
+                    by (bit_vector)
+                    requires
+                        flags == (TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4 | TX_OFFLOAD_TSO6),
+                ;
+            }
+            flags
+        } else {
+            let flags: u8 = TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4;
+            proof {
+                assert(((flags & TX_OFFLOAD_CSUM) != 0u8)
+                    && ((flags & TX_OFFLOAD_TSO4) != 0u8)
+                    && ((flags & TX_OFFLOAD_TSO6) == 0u8)
+                    && ((flags & !(TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4 | TX_OFFLOAD_TSO6)) == 0u8))
+                    by (bit_vector)
+                    requires
+                        flags == (TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4),
+                ;
+            }
+            flags
+        }
+    } else if has_tso6 {
+        let flags: u8 = TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO6;
+        proof {
+            assert(((flags & TX_OFFLOAD_CSUM) != 0u8)
+                && ((flags & TX_OFFLOAD_TSO4) == 0u8)
+                && ((flags & TX_OFFLOAD_TSO6) != 0u8)
+                && ((flags & !(TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4 | TX_OFFLOAD_TSO6)) == 0u8))
+                by (bit_vector)
+                requires
+                    flags == (TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO6),
+            ;
+        }
+        flags
+    } else {
+        let flags: u8 = TX_OFFLOAD_CSUM;
+        proof {
+            assert(((flags & TX_OFFLOAD_CSUM) != 0u8)
+                && ((flags & TX_OFFLOAD_TSO4) == 0u8)
+                && ((flags & TX_OFFLOAD_TSO6) == 0u8)
+                && ((flags & !(TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4 | TX_OFFLOAD_TSO6)) == 0u8))
+                by (bit_vector)
+                requires
+                    flags == TX_OFFLOAD_CSUM,
+            ;
+        }
+        flags
+    }
+}
+
+/// Write a 10- or 12-byte little-endian `virtio_net_hdr` (Virtio 1.0 §5.1.6.2) into
+/// `hdr_buf[0..hdr_len]`, setting `num_buffers = 0` when `hdr_len == 12`.
+#[inline]
+pub fn write_virtio_tx_hdr(
+    hdr_buf: &mut [u8],
+    hdr_len: usize,
+    meta: TxMeta,
+    hw_offloads: u8,
+)
+    requires
+        old(hdr_buf)@.len() >= hdr_len,
+        VIRTIO_MIN_HDR_LEN <= hdr_len && hdr_len <= VIRTIO_MAX_HDR_LEN,
+    ensures
+        final(hdr_buf)@.len() == old(hdr_buf)@.len(),
+        hdr_len == VIRTIO_MAX_HDR_LEN ==> (final(hdr_buf)@[10] == 0u8 && final(hdr_buf)@[11] == 0u8),
+        forall|k: int| hdr_len <= k < final(hdr_buf)@.len() ==> final(hdr_buf)@[k] == old(hdr_buf)@[k],
+{
+    let mut i: usize = 0;
+    while i < hdr_len
+        invariant
+            0 <= i <= hdr_len,
+            VIRTIO_MIN_HDR_LEN <= hdr_len && hdr_len <= VIRTIO_MAX_HDR_LEN,
+            hdr_buf@.len() == old(hdr_buf)@.len(),
+            hdr_buf@.len() >= hdr_len,
+            forall|k: int| 0 <= k < i ==> hdr_buf@[k] == 0u8,
+            forall|k: int| hdr_len <= k < hdr_buf@.len() ==> hdr_buf@[k] == old(hdr_buf)@[k],
+        decreases hdr_len - i,
+    {
+        hdr_buf[i] = 0;
+        i += 1;
+    }
+
+    let is_v6 = (meta.flags & TX_META_IS_IPV6) != 0;
+    let wants_csum = (meta.flags & TX_META_NEEDS_CSUM) != 0;
+    let wants_gso = meta.gso_size > 0 && (meta.flags & TX_META_GSO) != 0;
+    let hw_csum = (hw_offloads & TX_OFFLOAD_CSUM) != 0;
+    let hw_tso = if is_v6 {
+        (hw_offloads & TX_OFFLOAD_TSO6) != 0
+    } else {
+        (hw_offloads & TX_OFFLOAD_TSO4) != 0
+    };
+    let use_gso = wants_gso && hw_csum && hw_tso;
+    let use_csum = wants_csum && hw_csum;
+
+    if use_gso || use_csum {
+        hdr_buf[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+        hdr_buf[1] = if use_gso {
+            if is_v6 {
+                VIRTIO_NET_HDR_GSO_TCPV6
+            } else {
+                VIRTIO_NET_HDR_GSO_TCPV4
+            }
+        } else {
+            VIRTIO_NET_HDR_GSO_NONE
+        };
+        let total_hdr_len: u16 = if meta.tcp_off <= 0xffffu16 - 20u16 {
+            meta.tcp_off + 20u16
+        } else {
+            meta.tcp_off
+        };
+        let gso_sz: u16 = if use_gso { meta.gso_size } else { 0u16 };
+        let csum_start: u16 = meta.tcp_off;
+        let csum_off: u16 = 16u16;
+
+        hdr_buf[2] = (total_hdr_len & 0xffu16) as u8;
+        hdr_buf[3] = (total_hdr_len >> 8u16) as u8;
+        hdr_buf[4] = (gso_sz & 0xffu16) as u8;
+        hdr_buf[5] = (gso_sz >> 8u16) as u8;
+        hdr_buf[6] = (csum_start & 0xffu16) as u8;
+        hdr_buf[7] = (csum_start >> 8u16) as u8;
+        hdr_buf[8] = (csum_off & 0xffu16) as u8;
+        hdr_buf[9] = (csum_off >> 8u16) as u8;
+    }
+}
 
 /// Verified `virtq_desc` layout matching the Virtio 1.0 split-virtqueue specification (`16 B`).
 #[repr(C)]
@@ -466,8 +701,153 @@ pub fn build_tx_desc_plan(
     }
 }
 
+/// Build a verified multi-buffer TX descriptor plan (`H-VIRTIO-DESC`).
+///
+/// Guarantees device read-only (`VRING_DESC_F_WRITE == 0`) descriptors covering strictly
+/// the initialized prefix `[slot_start, slot_start + hdr_len + frame_len)` inside slot
+/// `buf_idx` of `[tx_pool_base, tx_pool_base + VIRTIO_TX_POOL_BYTES)` with zero 64-bit
+/// address overflow.
+#[inline]
+pub fn build_tx_desc_plan_slot(
+    tx_pool_base: u64,
+    qsize: usize,
+    hdr_len: usize,
+    chain_hdr: bool,
+    buf_idx: usize,
+    frame_len: usize,
+) -> (res: Option<VerifiedDescPlan>)
+    ensures
+        res.is_some() <==> (
+            buf_idx < VIRTIO_NUM_TX_BUFFERS
+            && 2 <= qsize && qsize <= VIRTIO_MAX_QUEUE_SIZE
+            && VIRTIO_MIN_HDR_LEN <= hdr_len && hdr_len <= VIRTIO_MAX_HDR_LEN
+            && 1 <= frame_len
+            && hdr_len + frame_len <= VIRTIO_TX_BUF_CAPACITY
+            && tx_pool_base <= u64::MAX - (VIRTIO_TX_POOL_BYTES as u64)
+            && (if chain_hdr { 2 * buf_idx + 1 < qsize } else { buf_idx < qsize })
+        ),
+        match res {
+            None => true,
+            Some(plan) => {
+                let slot_start =
+                    (tx_pool_base as int) + (buf_idx as int) * (VIRTIO_TX_BUF_CAPACITY as int);
+                let slot_end = slot_start + (VIRTIO_TX_BUF_CAPACITY as int);
+                let pool_end = (tx_pool_base as int) + (VIRTIO_TX_POOL_BYTES as int);
+                let total = (hdr_len as int) + (frame_len as int);
+                let init_end = slot_start + total;
+                &&& 1 <= plan.count && plan.count <= 2
+                &&& plan.d0_idx < qsize
+                &&& plan.head as usize == plan.d0_idx
+                &&& plan.d0.len > 0
+                &&& (plan.d0.flags & VRING_DESC_F_WRITE) == 0
+                &&& slot_start >= tx_pool_base as int
+                &&& slot_end <= pool_end
+                &&& pool_end <= u64::MAX as int
+                &&& plan.d0.addr as int == slot_start
+                &&& (plan.d0.addr as int) + (plan.d0.len as int) <= init_end
+                &&& init_end <= slot_end
+                &&& slot_end <= u64::MAX as int
+                &&& if !chain_hdr {
+                    &&& plan.count == 1
+                    &&& plan.d0_idx == buf_idx
+                    &&& plan.d0.flags == 0
+                    &&& (plan.d0.flags & VRING_DESC_F_NEXT) == 0
+                    &&& plan.d0.len as int == total
+                    &&& plan.d0.next == 0
+                } else {
+                    &&& plan.count == 2
+                    &&& plan.d0_idx == 2 * buf_idx
+                    &&& plan.d1_idx == plan.d0_idx + 1
+                    &&& plan.d1_idx < qsize
+                    &&& plan.d0.flags == VRING_DESC_F_NEXT
+                    &&& (plan.d0.flags & VRING_DESC_F_NEXT) != 0
+                    &&& plan.d0.next as usize == plan.d1_idx
+                    &&& plan.d0.len as int == hdr_len as int
+                    &&& plan.d1.flags == 0
+                    &&& (plan.d1.flags & VRING_DESC_F_WRITE) == 0
+                    &&& (plan.d1.flags & VRING_DESC_F_NEXT) == 0
+                    &&& plan.d1.next == 0
+                    &&& plan.d1.addr as int == slot_start + (hdr_len as int)
+                    &&& plan.d1.len as int == frame_len as int
+                    &&& (plan.d0.addr as int) + (plan.d0.len as int) == plan.d1.addr as int
+                    &&& (plan.d1.addr as int) + (plan.d1.len as int) == init_end
+                    &&& init_end <= slot_end
+                    &&& slot_end <= u64::MAX as int
+                }
+            }
+        },
+{
+    if buf_idx >= VIRTIO_NUM_TX_BUFFERS
+        || qsize < 2
+        || qsize > VIRTIO_MAX_QUEUE_SIZE
+        || hdr_len < VIRTIO_MIN_HDR_LEN
+        || hdr_len > VIRTIO_MAX_HDR_LEN
+        || frame_len == 0
+        || frame_len > VIRTIO_TX_BUF_CAPACITY - hdr_len
+        || tx_pool_base > u64::MAX - (VIRTIO_TX_POOL_BYTES as u64)
+    {
+        return None;
+    }
+    if chain_hdr {
+        if 2 * buf_idx + 1 >= qsize {
+            return None;
+        }
+    } else if buf_idx >= qsize {
+        return None;
+    }
+    let slot_off = (buf_idx * VIRTIO_TX_BUF_CAPACITY) as u64;
+    let buf_addr = tx_pool_base + slot_off;
+    proof {
+        assert((VRING_DESC_F_NEXT & VRING_DESC_F_WRITE) == 0) by (bit_vector);
+        assert((VRING_DESC_F_NEXT & VRING_DESC_F_NEXT) != 0) by (bit_vector);
+        assert((0u16 & VRING_DESC_F_WRITE) == 0) by (bit_vector);
+        assert((0u16 & VRING_DESC_F_NEXT) == 0) by (bit_vector);
+    }
+    if chain_hdr {
+        let d0_idx = 2 * buf_idx;
+        let d1_idx = d0_idx + 1;
+        Some(VerifiedDescPlan {
+            count: 2,
+            head: d0_idx as u16,
+            d0_idx,
+            d0: VerifiedVirtqDesc {
+                addr: buf_addr,
+                len: hdr_len as u32,
+                flags: VRING_DESC_F_NEXT,
+                next: d1_idx as u16,
+            },
+            d1_idx,
+            d1: VerifiedVirtqDesc {
+                addr: buf_addr + hdr_len as u64,
+                len: frame_len as u32,
+                flags: 0,
+                next: 0,
+            },
+        })
+    } else {
+        Some(VerifiedDescPlan {
+            count: 1,
+            head: buf_idx as u16,
+            d0_idx: buf_idx,
+            d0: VerifiedVirtqDesc {
+                addr: buf_addr,
+                len: (hdr_len + frame_len) as u32,
+                flags: 0,
+                next: 0,
+            },
+            d1_idx: 0,
+            d1: VerifiedVirtqDesc {
+                addr: 0,
+                len: 0,
+                flags: 0,
+                next: 0,
+            },
+        })
+    }
+}
+
 /// Validate a Modern Virtio 1.0 PCI MMIO vendor capability (`common_cfg = 1`, `notify_cfg = 2`,
-/// `device_cfg = 4`), returning overflow-free `(addr, map_len)`.
+/// `isr_cfg = 3`, `device_cfg = 4`), returning overflow-free `(addr, map_len)`.
 #[inline]
 pub fn validate_virtio_pci_mmio_cap(
     cfg_type: u8,
@@ -496,6 +876,10 @@ pub fn validate_virtio_pci_mmio_cap(
                     && mult <= VIRTIO_MAX_NOTIFY_MULT
                     && (bar_base as int) + (offset as int) + (VIRTIO_NOTIFY_MAP_BYTES as int)
                         <= usize::MAX as int)
+                || (cfg_type == 3
+                    && cap_len >= 1
+                    && (bar_base as int) + (offset as int) + (spec_clamp_mmio_len(cap_len as usize) as int)
+                        <= usize::MAX as int)
                 || (cfg_type == 4
                     && cap_len >= 6
                     && (bar_base as int) + (offset as int) + (spec_clamp_mmio_len(cap_len as usize) as int)
@@ -509,7 +893,7 @@ pub fn validate_virtio_pci_mmio_cap(
                 &&& addr >= 4096
                 &&& map_len >= 4096 && map_len <= 65_536
                 &&& (addr as int) + (map_len as int) <= usize::MAX as int
-                &&& (cfg_type == 1 || cfg_type == 2 || cfg_type == 4)
+                &&& (cfg_type == 1 || cfg_type == 2 || cfg_type == 3 || cfg_type == 4)
                 &&& cfg_type == 1 ==> (
                     pci_cap_len >= 16
                     && ((addr as u64) & 0x3u64) == 0u64
@@ -523,6 +907,11 @@ pub fn validate_virtio_pci_mmio_cap(
                     && cap_len >= 2
                     && mult <= VIRTIO_MAX_NOTIFY_MULT
                     && map_len == VIRTIO_NOTIFY_MAP_BYTES
+                )
+                &&& cfg_type == 3 ==> (
+                    pci_cap_len >= 16
+                    && cap_len >= 1
+                    && map_len == spec_clamp_mmio_len(cap_len as usize)
                 )
                 &&& cfg_type == 4 ==> (
                     pci_cap_len >= 16
@@ -564,6 +953,18 @@ pub fn validate_virtio_pci_mmio_cap(
             return None;
         }
         Some((addr, VIRTIO_NOTIFY_MAP_BYTES))
+    } else if cfg_type == 3 {
+        let map_len = if clen < 4096 {
+            4096
+        } else if clen > 65_536 {
+            65_536
+        } else {
+            clen
+        };
+        if cap_len < 1 || addr > usize::MAX - map_len {
+            return None;
+        }
+        Some((addr, map_len))
     } else if cfg_type == 4 {
         let map_len = if clen < 4096 {
             4096

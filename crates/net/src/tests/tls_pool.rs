@@ -251,10 +251,11 @@ fn tcp_https_tls13_end_to_end() {
             &client_stream[..c_fin_rec_len + req_rec_len],
         );
 
-        assert_eq!(TLS_APP_RECORD_MAX_PT, 1198);
-        assert_eq!(TLS_APP_RECORD_MAX_ENC, 1220);
-        assert_eq!(TLS_APP_RECORD_MAX_ENC, TCP_MSS);
-        assert_eq!(TCP_SEND_WND, 32 * TCP_MSS);
+        assert_eq!(TLS_APP_RECORD_MAX_PT, 16_238);
+        assert_eq!(TLS_APP_RECORD_MAX_ENC, 16_260);
+        assert_eq!(TCP_MSS, 1220);
+        assert_eq!(TCP_MSS_V4, 1420);
+        assert_eq!(TCP_SEND_WND, 4 * TLS_APP_RECORD_MAX_ENC);
         assert_eq!(TCP_ADV_WND, 65535);
         assert_eq!(state.tls_handshakes_started, 1);
 
@@ -270,9 +271,8 @@ fn tcp_https_tls13_end_to_end() {
         )
         .unwrap();
         assert_eq!(seg_app.window, 65535);
-        // First segment is a full 1:1 TLS 1.3 record inside a single TCP_MSS segment!
-        assert_eq!(seg_app.payload.len(), TCP_MSS);
-        assert_eq!(check_record_complete(seg_app.payload), Some(TCP_MSS));
+        // With a 1514 B `tx` buffer, IPv4 segment payload clamps to `TCP_MSS_V4` (1420 B).
+        assert_eq!(seg_app.payload.len(), TCP_MSS_V4);
         app_seg_lens.push(seg_app.payload.len());
         app_flight.extend_from_slice(seg_app.payload);
         while let Some(rn) = state.poll_tcp_tx(&content, &mut tx) {
@@ -283,13 +283,11 @@ fn tcp_https_tls13_end_to_end() {
             )
             .unwrap();
             assert_eq!(seg.window, 65535);
-            // Every segment carries a single self-contained TLS 1.3 application record (zero splitting!).
-            assert_eq!(check_record_complete(seg.payload), Some(seg.payload.len()));
             app_seg_lens.push(seg.payload.len());
             app_flight.extend_from_slice(seg.payload);
         }
         for &slen in &app_seg_lens[..app_seg_lens.len() - 1] {
-            assert_eq!(slen, TCP_MSS);
+            assert_eq!(slen, TCP_MSS_V4);
         }
         // Streaming and keep-alive requests do NOT increment `tls_handshakes_started`.
         assert_eq!(state.tls_handshakes_started, 1);
@@ -299,7 +297,7 @@ fn tcp_https_tls13_end_to_end() {
         let mut plain_resp = std::vec::Vec::new();
         while pos < app_flight.len() {
             let rlen = check_record_complete(&app_flight[pos..]).unwrap();
-            let mut pt = [0u8; 2048];
+            let mut pt = [0u8; 16640];
             let (ct, pt_len) = decrypt_tls13_record(
                 &keys.s_ap_keys,
                 s_seq,
@@ -315,8 +313,8 @@ fn tcp_https_tls13_end_to_end() {
         assert!(plain_resp.starts_with(b"HTTP/1.1 200 OK\r\n"));
         assert!(plain_resp.ends_with(&large_html));
         assert!(
-            s_seq >= 8,
-            "expected >= 8 app records on keep-alive response 1"
+            s_seq >= 1,
+            "expected >= 1 app record on keep-alive response 1"
         );
         assert_eq!(state.https_requests_served, 1);
         assert_eq!(state.last_https_status, 200);
@@ -378,7 +376,7 @@ fn tcp_https_tls13_end_to_end() {
         let mut saw_close_notify = false;
         while pos2 < app_flight_2.len() {
             let rlen = check_record_complete(&app_flight_2[pos2..]).unwrap();
-            let mut pt = [0u8; 2048];
+            let mut pt = [0u8; 16640];
             let (ct, pt_len) = decrypt_tls13_record(
                 &keys.s_ap_keys,
                 s_seq,
@@ -3691,6 +3689,7 @@ fn per_ip_incomplete_handshake_cap_prevents_pool_starvation_while_established_un
             cdn_state.tls[i].peer_port = 30000 + i as u16;
             cdn_state.tls[i].local_port = 443;
         }
+        cdn_state.rebuild_conn_meta();
         let extra_isn = 0x3000_0001u32;
         let extra_port = 31000u16;
         let extra_cookie = compute_syn_cookie(
@@ -3728,5 +3727,447 @@ fn per_ip_incomplete_handshake_cap_prevents_pool_starvation_while_established_un
             cdn_total, 21,
             "established slots from one IP must remain uncapped"
         );
+    });
+}
+
+#[test]
+fn tier2_layout_bitmasks_gso_fast_retx_and_rr_fairness() {
+    run_big_stack(|| {
+        // 1. Exact struct sizes & field offset preservation.
+        assert_eq!(core::mem::size_of::<ConnMeta>(), 32);
+        assert_eq!(core::mem::size_of::<TxMeta>(), 8);
+        assert_eq!(core::mem::size_of::<TlsTcpConn>(), 0xa2d8);
+        assert_eq!(core::mem::offset_of!(TlsTcpConn, peer_is_ipv6), 0xa2d0);
+        assert_eq!(core::mem::offset_of!(TlsTcpConn, dup_ack_count), 0xa2d1);
+        assert_eq!(core::mem::offset_of!(TlsTcpConn, peer_mss), 0xa2d2);
+        assert_eq!(
+            core::mem::offset_of!(TlsTcpConn, fast_retx_recovery),
+            0xa2d4
+        );
+        assert_eq!(core::mem::offset_of!(NetState, isn_secret), 0x00);
+        assert_eq!(core::mem::offset_of!(NetState, tls), 0x68);
+        assert_eq!(core::mem::offset_of!(NetState, tcp0), 0x51_6c68);
+
+        // 2. ConnMeta & lo/hi bitmask invariants crossing slot 0, 63, 64, 127.
+        let my_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let peer_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let my_ip = [10, 0, 2, 15];
+        let peer_ip = [10, 0, 2, 100];
+        let mut state = NetState::new(my_mac, 0xfeed_beef);
+        state.phase = PHASE_BOUND;
+        state.ip = my_ip;
+        state.set_tx_offload_flags(TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4 | TX_OFFLOAD_TSO6);
+        assert_eq!(
+            state.tx_offload_flags,
+            TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4 | TX_OFFLOAD_TSO6
+        );
+        state.set_tx_offload_flags(TX_OFFLOAD_TSO4);
+        assert_eq!(state.tx_offload_flags, 0);
+        state.set_tx_offload_flags(TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4);
+
+        for &slot in &[0usize, 63, 64, 127] {
+            state.tls_accept_cookie_slot(
+                slot,
+                &peer_mac,
+                &peer_ip,
+                40000 + slot as u16,
+                443,
+                1000 + slot as u32 * 100,
+                2000 + slot as u32,
+                65535,
+            );
+            assert_eq!(
+                state.find_matching_tls_slot(&peer_ip, 40000 + slot as u16, 443),
+                Some(slot)
+            );
+        }
+        assert_eq!(state.active_lo, (1u64 << 0) | (1u64 << 63));
+        assert_eq!(state.active_hi, (1u64 << 0) | (1u64 << 63));
+        state.tls_close_slot(63);
+        state.tls_close_slot(64);
+        assert_eq!(state.active_lo, 1u64 << 0);
+        assert_eq!(state.active_hi, 1u64 << 63);
+        assert_eq!(state.find_matching_tls_slot(&peer_ip, 40063, 443), None);
+        assert_eq!(state.find_matching_tls_slot(&peer_ip, 40064, 443), None);
+
+        // reset_conn_meta clears metadata/bitmasks while preserving tx_offload_flags.
+        state.reset_conn_meta();
+        assert_eq!(state.active_lo, 0);
+        assert_eq!(state.active_hi, 0);
+        assert_eq!(state.tx_pending_lo, 0);
+        assert_eq!(state.tx_pending_hi, 0);
+        assert_eq!(state.tx_rr_quantum, 0);
+        assert_eq!(state.tx_offload_flags, TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4);
+
+        // 3. RFC 5681 3-dup-ACK fast retransmit & window-update exclusion.
+        let body = [b'R'; 10_000];
+        let blob = uws_content_format::encode(&[uws_content_format::EncodeEntry {
+            path: b"/",
+            headers: b"Content-Type: text/plain\r\n",
+            identity: &body,
+            gzip: None,
+            br: None,
+        }])
+        .unwrap();
+        let content = Content::parse(&blob).unwrap();
+        let tls_cfg =
+            TlsServerConfig::new_self_signed_p384([0x11u8; 48], [0x22u8; 32], [0x33u8; 32]);
+        let mut tx = [0u8; MAX_TX_FRAME_LEN];
+        let mut tx_small = [0u8; MIN_TX_BUF_LEN];
+
+        let mut conn = TlsTcpConn::new();
+        conn.accept_syn_cookie(&peer_mac, &peer_ip, 51000, 443, 1000, 2000);
+        conn.tls_stage = TLS_STAGE_APP_DATA;
+        conn.hs_len = 3 * TCP_MSS_V4;
+        conn.tx_len = 3 * TCP_MSS_V4;
+        conn.peer_wnd = 8192;
+        assert!(
+            conn.poll_tx(&content, &my_mac, &my_ip, 1, &mut tx_small)
+                .is_some()
+        );
+        assert!(
+            conn.poll_tx(&content, &my_mac, &my_ip, 2, &mut tx_small)
+                .is_some()
+        );
+        assert!(
+            conn.poll_tx(&content, &my_mac, &my_ip, 3, &mut tx_small)
+                .is_some()
+        );
+        assert_eq!(conn.tx_sent, 3 * TCP_MSS_V4);
+        conn.idle_ticks = 4;
+
+        // Window update (different window) is NOT a dup-ACK.
+        let wnd_upd = TcpSegment {
+            src_port: 51000,
+            dst_port: 443,
+            seq: 2000,
+            ack: 1001,
+            flags: TCP_ACK,
+            window: 8193,
+            payload: &[],
+        };
+        let _ = conn.handle_segment(
+            &content,
+            &tls_cfg,
+            0,
+            &peer_mac,
+            &my_mac,
+            &my_ip,
+            4,
+            &wnd_upd,
+            &mut tx_small,
+        );
+        assert_eq!(conn.dup_ack_count, 0);
+
+        // 1st and 2nd dup-ACK increment counter without rewinding or resetting idle_ticks.
+        let dup = TcpSegment {
+            src_port: 51000,
+            dst_port: 443,
+            seq: 2000,
+            ack: 1001,
+            flags: TCP_ACK,
+            window: 8193,
+            payload: &[],
+        };
+        assert!(
+            conn.handle_segment(
+                &content,
+                &tls_cfg,
+                0,
+                &peer_mac,
+                &my_mac,
+                &my_ip,
+                5,
+                &dup,
+                &mut tx_small
+            )
+            .0
+            .is_none()
+        );
+        assert_eq!(conn.dup_ack_count, 1);
+        assert_eq!(conn.idle_ticks, 4);
+        assert!(
+            conn.handle_segment(
+                &content,
+                &tls_cfg,
+                0,
+                &peer_mac,
+                &my_mac,
+                &my_ip,
+                6,
+                &dup,
+                &mut tx_small
+            )
+            .0
+            .is_none()
+        );
+        assert_eq!(conn.dup_ack_count, 2);
+        assert_eq!(conn.idle_ticks, 4);
+
+        // 3rd dup-ACK triggers fast retransmit immediately, preserving tx_max_sent and idle_ticks.
+        let (fr, _, _, _) = conn.handle_segment(
+            &content,
+            &tls_cfg,
+            0,
+            &peer_mac,
+            &my_mac,
+            &my_ip,
+            7,
+            &dup,
+            &mut tx_small,
+        );
+        let fr_len = fr.expect("3rd dup-ACK must fast-retransmit");
+        let fr_seg = TcpSegment::parse(
+            Ipv4Packet::parse(EthFrame::parse(&tx_small[..fr_len]).unwrap().payload)
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert_eq!(fr_seg.seq, 1001);
+        assert_eq!(fr_seg.payload.len(), TCP_MSS_V4);
+        assert_eq!(conn.fast_retx_recovery, (3 * TCP_MSS_V4) as u32);
+        assert_eq!(conn.idle_ticks, 4);
+
+        // Forward ACK covering fast_retx_recovery resets both dup_ack_count and fast_retx_recovery.
+        let fwd_ack = TcpSegment {
+            src_port: 51000,
+            dst_port: 443,
+            seq: 2000,
+            ack: 1001 + (3 * TCP_MSS_V4) as u32,
+            flags: TCP_ACK,
+            window: 8193,
+            payload: &[],
+        };
+        let _ = conn.handle_segment(
+            &content,
+            &tls_cfg,
+            0,
+            &peer_mac,
+            &my_mac,
+            &my_ip,
+            8,
+            &fwd_ack,
+            &mut tx_small,
+        );
+        assert_eq!(conn.dup_ack_count, 0);
+        assert_eq!(conn.fast_retx_recovery, 0);
+
+        // 4. Fair RR per-slot TX quantum: slot 0 and slot 100 share TX without starving slot 100.
+        let mut rr_state = NetState::new(my_mac, 0xaaaa_bbbb);
+        rr_state.phase = PHASE_BOUND;
+        rr_state.ip = my_ip;
+        for &slot in &[0usize, 100] {
+            rr_state.tls[slot].accept_syn_cookie(
+                &peer_mac,
+                &peer_ip,
+                55000 + slot as u16,
+                443,
+                1000 + slot as u32 * 10000,
+                2000,
+            );
+            rr_state.tls[slot].tls_stage = TLS_STAGE_APP_DATA;
+            rr_state.tls[slot].hs_len = 7680;
+            rr_state.tls[slot].tx_len = 7680;
+            rr_state.tls[slot].peer_wnd = 65535;
+        }
+        rr_state.rebuild_conn_meta();
+        let mut served_order = std::vec::Vec::new();
+        for _ in 0..8 {
+            let n = rr_state
+                .poll_tcp_tx(&content, &mut tx_small)
+                .expect("RR frame");
+            let seg = TcpSegment::parse(
+                Ipv4Packet::parse(EthFrame::parse(&tx_small[..n]).unwrap().payload)
+                    .unwrap()
+                    .payload,
+            )
+            .unwrap();
+            served_order.push(seg.dst_port - 55000);
+        }
+        let c0 = served_order.iter().filter(|&&s| s == 0).count();
+        let c100 = served_order.iter().filter(|&&s| s == 100).count();
+        assert_eq!(c0, TX_RR_QUANTUM_MAX as usize);
+        assert_eq!(c100, TX_RR_QUANTUM_MAX as usize);
+        // Large tx buffer (16,352 B) works cleanly without overflow.
+        assert!(rr_state.poll_tcp_tx(&content, &mut tx).is_some());
+    });
+}
+
+#[test]
+fn record_aligned_window_pacing_prevents_partial_reseal() {
+    run_big_stack(|| {
+        use uws_content_format::{EncodeEntry, encode};
+        use uws_http::{parse_request_ranges, plan_cached_response_from_ranges_preauth_into};
+        use uws_tls::aead::TLS_CHACHA20_POLY1305_SHA256;
+
+        // Large 120 KiB asset (> 4 * 16,260 B TCP_SEND_WND) to test multi-window pacing.
+        let body = std::vec![b'P'; 120_000];
+        let entries = [EncodeEntry {
+            path: b"/big.bin",
+            headers: b"Content-Type: application/octet-stream\r\n",
+            identity: &body,
+            gzip: None,
+            br: None,
+        }];
+        let blob = encode(&entries).unwrap();
+        let content = Content::parse(&blob).unwrap();
+        let tls_cfg =
+            TlsServerConfig::new_self_signed_p384([0x33u8; 48], [0x22u8; 32], [0xbbu8; 32]);
+        let my_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let peer_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let my_ip = [10, 0, 0, 1];
+        let peer_ip = [10, 0, 0, 2];
+
+        let mut state = NetState::new(my_mac, 0x5152_5354);
+        state.phase = PHASE_BOUND;
+        state.ip = my_ip;
+        state.router = peer_ip;
+        state.router_mac = peer_mac;
+        state.router_mac_known = true;
+        state.set_tx_offload_flags(TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4);
+        let mut tx = std::vec![0u8; MAX_TX_FRAME_LEN];
+        let mut rx = [0u8; 2048];
+
+        // Configure an established TLS 1.3 slot with a planned 120 KiB HTTP response
+        // and a 64,240 B peer window (typical Linux unscaled 16-bit window: 3.95x 16,260 B).
+        let s_base_seq = 10_000u32;
+        let c_next_seq = 20_000u32;
+        let req = b"GET /big.bin HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let parsed = parse_request_ranges(req);
+        let mut cached_resp = uws_http::CachedResponse::zeroed();
+        plan_cached_response_from_ranges_preauth_into(
+            &content,
+            req,
+            &parsed,
+            false,
+            true,
+            &mut cached_resp,
+        );
+        assert_eq!(cached_resp.status_code, 200);
+        let total_http = cached_resp.len();
+        let full_recs = total_http / TLS_APP_RECORD_MAX_PT;
+        let rem_pt = total_http % TLS_APP_RECORD_MAX_PT;
+        let last_enc = if rem_pt > 0 { rem_pt + 22 } else { 0 };
+        let http_enc = full_recs * TLS_APP_RECORD_MAX_ENC + last_enc;
+
+        {
+            let conn = &mut state.tls[0];
+            conn.accept_syn_cookie(&peer_mac, &peer_ip, 51000, 443, s_base_seq - 1, c_next_seq);
+            conn.tls_stage = TLS_STAGE_APP_DATA;
+            let mut s_keys = Tls13ResumableSessionKeys::zeroed();
+            s_keys.s_ap_keys.key = [0x42u8; 32];
+            s_keys.s_ap_keys.iv = [0x24u8; 12];
+            s_keys.s_ap_keys.cipher_suite = TLS_CHACHA20_POLY1305_SHA256;
+            conn.keys
+                .install_handshake_keys(&s_keys, TLS_CHACHA20_POLY1305_SHA256, 0, 0, false);
+            conn.resp_ready = true;
+            conn.resp_keep_alive = true;
+            conn.cached_resp = cached_resp;
+            conn.hs_len = 0;
+            conn.http_enc_len = http_enc;
+            conn.num_http_recs = full_recs + usize::from(rem_pt > 0);
+            conn.tx_len = http_enc;
+            conn.tx_sent = 0;
+            conn.tx_acked = 0;
+            conn.tx_max_sent = 0;
+            conn.peer_wnd = 64_240;
+        }
+        state.rebuild_conn_meta();
+
+        // First burst: 3 full 16,260 B records (48,780 B in flight, 15,460 B < 16,260 B left).
+        // Pacing MUST hold Record 3 until ACKs open >= 16,260 B rather than splitting it.
+        let mut total_emitted = 0usize;
+        let mut rec_sizes = std::vec::Vec::new();
+        while let Some(n) = state.poll_tcp_tx(&content, &mut tx) {
+            let seg = TcpSegment::parse(
+                Ipv4Packet::parse(EthFrame::parse(&tx[..n]).unwrap().payload)
+                    .unwrap()
+                    .payload,
+            )
+            .unwrap();
+            rec_sizes.push(seg.payload.len());
+            total_emitted += seg.payload.len();
+        }
+        assert_eq!(rec_sizes, std::vec![TLS_APP_RECORD_MAX_ENC; 3]);
+        assert_eq!(total_emitted, 3 * TLS_APP_RECORD_MAX_ENC);
+        assert_eq!(state.tx_pending_lo, 0);
+        assert_eq!(state.tx_pending_hi, 0);
+
+        // Simulate Linux delayed ACKs (2 MSS = 2,840 B at a time) draining the entire 120 KiB response.
+        let mut s_next_ack = s_base_seq;
+        let mut ip_id = 100u16;
+        let mut iters = 0usize;
+        while total_emitted < http_enc {
+            iters += 1;
+            assert!(iters < 200, "transfer stalled under record-aligned pacing");
+            let unacked =
+                total_emitted.saturating_sub(s_next_ack.wrapping_sub(s_base_seq) as usize);
+            assert!(
+                unacked > 0,
+                "expected unacked bytes while waiting for window"
+            );
+            let ack_step = unacked.min(2 * TCP_MSS_V4);
+            s_next_ack = s_next_ack.wrapping_add(ack_step as u32);
+            let ack_len = write_tcp_ipv4_frame(
+                &mut rx,
+                &my_mac,
+                &peer_mac,
+                &peer_ip,
+                &my_ip,
+                ip_id,
+                51000,
+                443,
+                c_next_seq,
+                s_next_ack,
+                TCP_ACK,
+                64_240,
+                false,
+                &[],
+            );
+            ip_id = ip_id.wrapping_add(1);
+            if let Some(n) = state.handle_frame_https(&content, &tls_cfg, &rx[..ack_len], &mut tx) {
+                let seg = TcpSegment::parse(
+                    Ipv4Packet::parse(EthFrame::parse(&tx[..n]).unwrap().payload)
+                        .unwrap()
+                        .payload,
+                )
+                .unwrap();
+                rec_sizes.push(seg.payload.len());
+                total_emitted += seg.payload.len();
+            }
+            while let Some(n) = state.poll_tcp_tx(&content, &mut tx) {
+                let seg = TcpSegment::parse(
+                    Ipv4Packet::parse(EthFrame::parse(&tx[..n]).unwrap().payload)
+                        .unwrap()
+                        .payload,
+                )
+                .unwrap();
+                rec_sizes.push(seg.payload.len());
+                total_emitted += seg.payload.len();
+            }
+        }
+        assert_eq!(total_emitted, http_enc);
+        // Every non-final record MUST be an exact full 16,260 B record (zero partial re-seals!).
+        assert_eq!(rec_sizes.len(), full_recs + usize::from(rem_pt > 0));
+        for &sz in &rec_sizes[..full_recs] {
+            assert_eq!(sz, TLS_APP_RECORD_MAX_ENC);
+        }
+        if last_enc > 0 {
+            assert_eq!(rec_sizes[full_recs], last_enc);
+        }
+
+        // Small-window safety: peer_wnd = 4,096 (< 16,260 + 2,840) must NOT stall or pace.
+        let mut small = TlsTcpConn::zeroed();
+        small.accept_syn_cookie(&peer_mac, &peer_ip, 52000, 443, 1000, 2000);
+        small.tls_stage = TLS_STAGE_APP_DATA;
+        small.resp_ready = true;
+        small.hs_len = 0;
+        small.http_enc_len = 2 * TLS_APP_RECORD_MAX_ENC;
+        small.tx_len = 2 * TLS_APP_RECORD_MAX_ENC;
+        small.tx_acked = 0;
+        small.tx_sent = 1420;
+        small.tx_max_sent = 1420;
+        small.peer_wnd = 4096;
+        assert!(small.can_emit_tx());
     });
 }

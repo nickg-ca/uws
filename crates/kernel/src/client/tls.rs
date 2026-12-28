@@ -434,7 +434,7 @@ fn is_googleapis_host(sni_host: &[u8]) -> bool {
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 ///
-/// @ct_contract(id = TlsClientExchange, globals(LIVE_NET, LIVE_TLS_CFG, OUTBOUND_RNG_SEQ, LAST_UNIX_SECS), dae(sni_host, is_head, allow_p256), m3_stack_secret(http_req), len(http_req = 1..=11264), dae_len(out_resp = 16384), ret = opt_usize(0..=16384))
+/// @ct_contract(id = TlsClientExchange, globals(LIVE_NET, LIVE_TLS_CFG, LIVE_DRBG, EPHEMERAL_RNG_COUNTER, OUTBOUND_RNG_SEQ, LAST_UNIX_SECS), dae(sni_host, is_head, allow_p256), m3_stack_secret(http_req), len(http_req = 1..=11264), dae_len(out_resp = 16384), ret = opt_usize(0..=16384))
 pub fn https_tls13_exchange(
     nic: &mut VirtioNet,
     net: &mut NetState,
@@ -479,7 +479,7 @@ pub fn https_tls13_exchange(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 ///
-/// @ct_contract(id = TlsClientExchangeOnce, globals(LIVE_NET, LIVE_TLS_CFG, OUTBOUND_RNG_SEQ, LAST_UNIX_SECS), dae(sni_host, is_head, allow_p256), m3_stack_secret(http_req), len(http_req = 1..=11264), dae_len(out_resp = 16384), ret = opt_usize_split(0..=16384))
+/// @ct_contract(id = TlsClientExchangeOnce, globals(LIVE_NET, LIVE_TLS_CFG, LIVE_DRBG, EPHEMERAL_RNG_COUNTER, OUTBOUND_RNG_SEQ, LAST_UNIX_SECS), dae(sni_host, is_head, allow_p256), m3_stack_secret(http_req), len(http_req = 1..=11264), dae_len(out_resp = 16384), ret = opt_usize_split(0..=16384))
 fn https_tls13_exchange_once(
     nic: &mut VirtioNet,
     net: &mut NetState,
@@ -524,7 +524,6 @@ fn https_tls13_exchange_once(
     }
 
     let mut tx = [0u8; MIN_TX_BUF_LEN];
-    let mut bg_tx = [0u8; MIN_TX_BUF_LEN];
     net.ip_id = net.ip_id.wrapping_add(1).max(1);
     let syn_n = write_tcp_ipv4_frame(
         &mut tx,
@@ -565,15 +564,20 @@ fn https_tls13_exchange_once(
             &mut tx,
         );
 
+        let mut rx_buf = [0u8; uws_net::VIRTIO_BUF_CAPACITY];
         for _ in 0..64usize {
-            let mut bg_reply = None;
             let mut out_flags: u64 = 0;
 
-            let had = nic.poll_rx(|rx| {
+            let (had, frame_len) = nic.pop_rx_frame(&mut rx_buf);
+            if had == 0 {
+                break;
+            }
+            let frame_len = core::hint::black_box(frame_len);
+            if frame_len > 0 && frame_len <= uws_net::VIRTIO_BUF_CAPACITY {
                 let f = try_handle_tls13_hs_rx_frame(
                     net,
                     dst_ip,
-                    rx,
+                    &rx_buf[..frame_len],
                     &mut asm,
                     &mut rx_tls_buf,
                     &mut hs_state,
@@ -581,12 +585,22 @@ fn https_tls13_exchange_once(
                 );
                 if (f & 1) != 0 {
                     out_flags = f;
-                    return;
+                } else if let Some(slot) = nic.acquire_tx_slot() {
+                    // SAFETY: `slot` is free from `acquire_tx_slot()`; `handle_frame_https` writes
+                    // only public headers or post-`RP-1` TLS ciphertext into the `BUFFERS.tx` sink.
+                    let tx_slice = unsafe { nic.tx_slot_payload_mut(slot) };
+                    let bg_reply =
+                        net.handle_frame_https(content, tls_cfg, &rx_buf[..frame_len], tx_slice);
+                    if let Some(n) = bg_reply
+                        && n <= tx_slice.len()
+                    {
+                        let meta = net.last_tx_meta;
+                        nic.commit_tx_slot(slot, n, meta);
+                        rotate_tls_ephemeral_step(net, tls_cfg);
+                        drain_server_tx(nic, net, content, &mut tx);
+                    }
                 }
-                bg_reply = net.handle_frame_https(content, tls_cfg, rx, &mut bg_tx);
-            });
-            if !had {
-                break;
+                crate::arch::zeroize_bytes(&mut rx_buf[..frame_len]);
             }
             let client_tx_flags = ((out_flags >> 8) & 0xff) as u8;
             let send_initial_ch = ((out_flags >> 16) & 1) != 0;
@@ -627,11 +641,6 @@ fn https_tls13_exchange_once(
                     );
                     hs_state.snd_nxt = seq_add(hs_state.snd_nxt, ch_rec_len as u32);
                 }
-            } else if let Some(n) = bg_reply {
-                if n <= bg_tx.len() {
-                    nic.send(&bg_tx[..n]);
-                }
-                drain_server_tx(nic, net, content, &mut tx);
             }
 
             if got_new_tls_bytes {
@@ -663,7 +672,7 @@ fn https_tls13_exchange_once(
         if hs_state.done != 0 {
             return None;
         }
-        arch::idle_wait();
+        nic.idle_wait();
     }
     if hs_poll.status != HS_POLL_COMPLETE {
         log_https_client_hs_timeout(hs_state.established as u64, hs_state.rx_tls_len);
@@ -1296,7 +1305,6 @@ fn read_tls13_app_response(
     mut done: bool,
 ) -> Option<usize> {
     let mut tx = [0u8; MIN_TX_BUF_LEN];
-    let mut bg_tx = [0u8; MIN_TX_BUF_LEN];
     let mut s_ap_seq = 0u64;
 
     for tick in 0..12000u32 {
@@ -1357,17 +1365,22 @@ fn read_tls13_app_response(
             }
         }
 
+        let mut rx_buf = [0u8; uws_net::VIRTIO_BUF_CAPACITY];
         for _ in 0..64usize {
-            let mut bg_reply = None;
             let mut client_tx_len: usize = 0;
-            let had = nic.poll_rx(|rx| {
+            let (had, frame_len) = nic.pop_rx_frame(&mut rx_buf);
+            if had == 0 {
+                break;
+            }
+            let frame_len = core::hint::black_box(frame_len);
+            if frame_len > 0 && frame_len <= uws_net::VIRTIO_BUF_CAPACITY {
                 let mut matched = false;
                 let mut rx_done = false;
                 let tx_len = try_handle_tls13_app_rx_frame(
                     net,
                     dst_ip,
                     local_port,
-                    rx,
+                    &rx_buf[..frame_len],
                     snd_una,
                     snd_nxt,
                     rcv_nxt,
@@ -1383,26 +1396,29 @@ fn read_tls13_app_response(
                 }
                 if matched {
                     client_tx_len = tx_len;
-                    return;
+                } else if let Some(slot) = nic.acquire_tx_slot() {
+                    // SAFETY: `slot` is free from `acquire_tx_slot()`; `handle_frame_https` writes
+                    // only public headers or post-`RP-1` TLS ciphertext into the `BUFFERS.tx` sink.
+                    let tx_slice = unsafe { nic.tx_slot_payload_mut(slot) };
+                    let bg_reply =
+                        net.handle_frame_https(content, tls_cfg, &rx_buf[..frame_len], tx_slice);
+                    if let Some(n) = bg_reply
+                        && n <= tx_slice.len()
+                    {
+                        let meta = net.last_tx_meta;
+                        nic.commit_tx_slot(slot, n, meta);
+                        rotate_tls_ephemeral_step(net, tls_cfg);
+                        drain_server_tx(nic, net, content, &mut tx);
+                    }
                 }
-                bg_reply = net.handle_frame_https(content, tls_cfg, rx, &mut bg_tx);
-            });
-            if !had {
-                break;
+                crate::arch::zeroize_bytes(&mut rx_buf[..frame_len]);
             }
             rotate_tls_ephemeral_step(net, tls_cfg);
-            if client_tx_len > 0 {
-                if client_tx_len <= tx.len() {
-                    nic.send(&tx[..client_tx_len]);
-                }
-            } else if let Some(n) = bg_reply {
-                if n <= bg_tx.len() {
-                    nic.send(&bg_tx[..n]);
-                }
-                drain_server_tx(nic, net, content, &mut tx);
+            if client_tx_len > 0 && client_tx_len <= tx.len() {
+                nic.send(&tx[..client_tx_len]);
             }
         }
-        arch::idle_wait();
+        nic.idle_wait();
     }
     finish_app_response(resp_len)
 }

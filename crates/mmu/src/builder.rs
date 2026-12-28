@@ -101,6 +101,17 @@ pub open spec fn spec_notify_flags(uncacheable: bool) -> u64 {
     }
 }
 
+/// Exact leaf PTE flags emitted for `MMIO_ISR_BASE` (read-only, non-executable,
+/// supervisor-only; pre-setting `PTE_ACCESSED` with NO `PTE_WRITABLE` and NO `PTE_DIRTY`,
+/// since Virtio ISR status is read-to-clear).
+pub open spec fn spec_isr_flags(uncacheable: bool) -> u64 {
+    if uncacheable {
+        PTE_PRESENT | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_NX
+    } else {
+        PTE_PRESENT | PTE_ACCESSED | PTE_NX
+    }
+}
+
 /// True iff the 4 KiB page containing `va` lies inside `[start, start + page_ceil(len))`.
 pub open spec fn spec_page_in_range(va: u64, start: int, len: int) -> bool {
     let page_end = ((start + len + 4095) / 4096) * 4096;
@@ -574,6 +585,20 @@ pub proof fn lemma_build_preserves_global_wx(arena: &PageTableArena)
 
 /// Corollary packaging universal `W^X` after `map_notify_page_fixed_checked`.
 pub proof fn lemma_notify_preserves_global_wx(arena: &PageTableArena)
+    requires
+        arena.wf(),
+    ensures
+        forall|va: u64|
+            match #[trigger] spec_translate_4level_arena(arena, va) {
+                Some(tr) => !(tr.writable && tr.executable),
+                None => true,
+            },
+{
+    lemma_build_preserves_global_wx(arena);
+}
+
+/// Corollary packaging universal `W^X` after `map_isr_page_fixed_checked`.
+pub proof fn lemma_isr_preserves_global_wx(arena: &PageTableArena)
     requires
         arena.wf(),
     ensures
@@ -2857,7 +2882,7 @@ impl PageTableArena {
 
     /// Map PE32+ headers (`R--`) and all non-empty PE sections (`R-X`, `RW- | NX`, or `R--`),
     /// enforcing strict `W^X`, pairwise disjointness, guard-page protection, and
-    /// `MMIO_NOTIFY_BASE` disjointness.
+    /// `MMIO_NOTIFY_BASE` / `MMIO_ISR_BASE` disjointness.
     fn map_pe_headers_and_sections(
         &mut self,
         layout: &KernelMemoryLayout,
@@ -2882,6 +2907,10 @@ impl PageTableArena {
                     &&& layout.k_top_guard != MMIO_NOTIFY_BASE
                     &&& layout.df_guard != MMIO_NOTIFY_BASE
                     &&& (MMIO_NOTIFY_BASE < layout.image_base || MMIO_NOTIFY_BASE >= img_end)
+                    &&& layout.k_guard != MMIO_ISR_BASE
+                    &&& layout.k_top_guard != MMIO_ISR_BASE
+                    &&& layout.df_guard != MMIO_ISR_BASE
+                    &&& (MMIO_ISR_BASE < layout.image_base || MMIO_ISR_BASE >= img_end)
                     &&& (layout.image_base & 0xfffusize) == 0
                     &&& forall|va: u64|
                         (va as int) < layout.image_base as int || (va as int) >= img_end as int ==>
@@ -2960,6 +2989,12 @@ impl PageTableArena {
         {
             return Err(MmuError::OverlapsNotifyPage);
         }
+        if layout.k_guard == MMIO_ISR_BASE
+            || layout.k_top_guard == MMIO_ISR_BASE
+            || layout.df_guard == MMIO_ISR_BASE
+        {
+            return Err(MmuError::OverlapsIsrPage);
+        }
         if (layout.k_guard >= hdr_start && layout.k_guard < hdr_end)
             || (layout.k_top_guard >= hdr_start && layout.k_top_guard < hdr_end)
             || (layout.df_guard >= hdr_start && layout.df_guard < hdr_end)
@@ -2968,6 +3003,9 @@ impl PageTableArena {
         }
         if MMIO_NOTIFY_BASE >= layout.image_base && MMIO_NOTIFY_BASE < img_end {
             return Err(MmuError::OverlapsNotifyPage);
+        }
+        if MMIO_ISR_BASE >= layout.image_base && MMIO_ISR_BASE < img_end {
+            return Err(MmuError::OverlapsIsrPage);
         }
 
         proof {
@@ -3116,12 +3154,20 @@ impl PageTableArena {
             k_guard != MMIO_NOTIFY_BASE,
             k_top_guard != MMIO_NOTIFY_BASE,
             df_guard != MMIO_NOTIFY_BASE,
+            k_guard != MMIO_ISR_BASE,
+            k_top_guard != MMIO_ISR_BASE,
+            df_guard != MMIO_ISR_BASE,
             forall|off: u64| off < 4096 ==>
                 #[trigger] spec_translate_4level_arena(old(self), off) == None::<Translation>,
             forall|off: u64| off < 4096 ==>
                 #[trigger] spec_translate_4level_arena(
                     old(self),
                     ((MMIO_NOTIFY_BASE as u64) + off) as u64,
+                ) == None::<Translation>,
+            forall|off: u64| off < 4096 ==>
+                #[trigger] spec_translate_4level_arena(
+                    old(self),
+                    ((MMIO_ISR_BASE as u64) + off) as u64,
                 ) == None::<Translation>,
         ensures
             final(self).wf(),
@@ -3151,6 +3197,11 @@ impl PageTableArena {
                         #[trigger] spec_translate_4level_arena(
                             final(self),
                             ((MMIO_NOTIFY_BASE as u64) + off) as u64,
+                        ) == None::<Translation>
+                    &&& forall|off: u64| off < 4096 ==>
+                        #[trigger] spec_translate_4level_arena(
+                            final(self),
+                            ((MMIO_ISR_BASE as u64) + off) as u64,
                         ) == None::<Translation>
                     &&& forall|va: u64|
                         (va & !0xfffu64) != 0u64
@@ -3237,6 +3288,20 @@ impl PageTableArena {
                 assert(spec_translate_4level_arena(&s2, va) == spec_translate_4level_arena(&s1, va));
                 assert(spec_translate_4level_arena(&s3, va) == spec_translate_4level_arena(&s2, va));
             }
+            assert forall|off: u64| off < 4096 implies
+                #[trigger] spec_translate_4level_arena(self, ((MMIO_ISR_BASE as u64) + off) as u64)
+                    == None::<Translation> by {
+                let ib = MMIO_ISR_BASE as u64;
+                assert((ib & 0xfffu64) == 0u64) by (bit_vector)
+                    requires ib == 0x1_6000_1000u64;
+                assert(ib <= u64::MAX - off);
+                lemma_add_off_same_page(ib, off);
+                lemma_align_down_4k_props((ib + off) as u64);
+                assert((((ib + off) as u64) & !0xfffu64) == ib) by (bit_vector)
+                    requires off < 4096u64, ib == 0x1_6000_1000u64;
+                assert(spec_translate_4level_arena(self, ((MMIO_ISR_BASE as u64) + off) as u64)
+                    == spec_translate_4level_arena(old(self), ((MMIO_ISR_BASE as u64) + off) as u64));
+            }
         }
         Ok(())
     }
@@ -3265,7 +3330,8 @@ impl PageTableArena {
     /// Validate a complete PE32+ image & stack guard layout and populate kernel page tables.
     ///
     /// Guarantees global `W^X`, unmapped `0x0` + 3 stack guard pages, unmapped disjoint
-    /// `MMIO_NOTIFY_BASE`, identity `R--` PE headers, exact per-section permissions across
+    /// `MMIO_NOTIFY_BASE` and `MMIO_ISR_BASE`, identity `R--` PE headers, exact per-section
+    /// permissions across
     /// every non-empty section (`R-X` / `R--` unconditionally, `RW- | NX` outside the 3 stack
     /// guard pages), `R-X` `code_anchor`, `RW- | NX` `pml4_base` (`CR3`), usable stacks,
     /// `home_page`, and `PT_POOL`, and `R--` `content`.
@@ -3306,6 +3372,12 @@ impl PageTableArena {
                         #[trigger] spec_translate_4level_arena(
                             final(self),
                             ((MMIO_NOTIFY_BASE as u64) + off) as u64,
+                        ) == None::<Translation>
+                    &&& (MMIO_ISR_BASE < summary.image_start || MMIO_ISR_BASE >= summary.image_end)
+                    &&& forall|off: u64| off < 4096 ==>
+                        #[trigger] spec_translate_4level_arena(
+                            final(self),
+                            ((MMIO_ISR_BASE as u64) + off) as u64,
                         ) == None::<Translation>
                     &&& forall|va: u64|
                         match #[trigger] spec_translate_4level_arena(final(self), va) {
@@ -3477,6 +3549,12 @@ impl PageTableArena {
                     == None::<Translation> by {
                 assert(((MMIO_NOTIFY_BASE as u64) + off) >= (img_end as u64)
                     || ((MMIO_NOTIFY_BASE as u64) + off) < (layout.image_base as u64));
+            }
+            assert forall|off: u64| off < 4096 implies
+                #[trigger] spec_translate_4level_arena(self, ((MMIO_ISR_BASE as u64) + off) as u64)
+                    == None::<Translation> by {
+                assert(((MMIO_ISR_BASE as u64) + off) >= (img_end as u64)
+                    || ((MMIO_ISR_BASE as u64) + off) < (layout.image_base as u64));
             }
         }
         if let Err(e) = self.unmap_four_guards(layout.k_guard, layout.k_top_guard, layout.df_guard) {
@@ -3804,8 +3882,9 @@ impl PageTableArena {
     /// Identity-map a discovered PCI MMIO BAR window as uncacheable `RW- | PWT | PCD | NX`.
     ///
     /// Rejects null page `0x0`, `[kernel_img_start, kernel_img_end)`, the fixed
-    /// [`MMIO_NOTIFY_BASE`] virtual page (preventing accidental overwrite of the notify
-    /// mapping!), any existing non-MMIO mapping, non-canonical addresses, and `>= MAXPHYADDR`.
+    /// [`MMIO_NOTIFY_BASE`] and [`MMIO_ISR_BASE`] virtual pages (preventing accidental
+    /// overwrite of the notify/ISR mappings!), any existing non-MMIO mapping, non-canonical
+    /// addresses, and `>= MAXPHYADDR`.
     pub fn map_mmio_checked(
         &mut self,
         phys_addr: usize,
@@ -3828,6 +3907,7 @@ impl PageTableArena {
                         &&& ps % PAGE_SIZE == 0
                         &&& pe % PAGE_SIZE == 0
                         &&& (MMIO_NOTIFY_BASE < ps || MMIO_NOTIFY_BASE >= pe)
+                        &&& (MMIO_ISR_BASE < ps || MMIO_ISR_BASE >= pe)
                         &&& forall|va: u64| ps as int <= (va as int) && (va as int) < pe as int ==>
                             #[trigger] spec_translate_4level_arena(final(self), va) == Some(Translation {
                                 phys: va,
@@ -3884,6 +3964,9 @@ impl PageTableArena {
         if MMIO_NOTIFY_BASE >= page_start && MMIO_NOTIFY_BASE < page_end {
             return Err(MmuError::OverlapsNotifyPage);
         }
+        if MMIO_ISR_BASE >= page_start && MMIO_ISR_BASE < page_end {
+            return Err(MmuError::OverlapsIsrPage);
+        }
 
         // Pre-validate every target page before mutating page tables.
         let mut check = page_start;
@@ -3904,6 +3987,9 @@ impl PageTableArena {
             }
             if check == MMIO_NOTIFY_BASE {
                 return Err(MmuError::OverlapsNotifyPage);
+            }
+            if check == MMIO_ISR_BASE {
+                return Err(MmuError::OverlapsIsrPage);
             }
             if let Some(tr) = self.lookup_effective(check as u64) {
                 if !(tr.pwt && tr.pcd && tr.writable && !tr.executable) {
@@ -4073,6 +4159,161 @@ impl PageTableArena {
         }
         match self.lookup_effective(notify_base as u64) {
             Some(tr) => tr.writable && !tr.executable && !tr.user && !tr.is_huge,
+            None => false,
+        }
+    }
+
+    /// Map the active 4 KiB Virtio-net read-to-clear ISR status page at fixed
+    /// [`MMIO_ISR_BASE`] (`0x1_6000_1000`), immediately after [`MMIO_NOTIFY_BASE`] so both
+    /// share the exact same PML4/PDPT/PD/PT page (0 extra `PT_POOL_PAGES`).
+    ///
+    /// Installs read-only, non-executable, supervisor-only flags (`PTE_PRESENT | PTE_ACCESSED
+    /// | PTE_NX`, plus `PTE_PWT | PTE_PCD` when `uncacheable == true`) — never setting
+    /// `PTE_WRITABLE` or `PTE_DIRTY`. Preserves `self.wf()` (global `W^X`) and leaves every
+    /// other 4 KiB virtual page (including null page, all stack guards, `.text`, `.rdata`,
+    /// `.data`, `.bss`, and [`MMIO_NOTIFY_BASE`]) completely untouched.
+    pub fn map_isr_page_fixed_checked(
+        &mut self,
+        phys_addr: usize,
+        len: usize,
+        uncacheable: bool,
+        kernel_img_start: usize,
+        kernel_img_end: usize,
+        k_guard: usize,
+        k_top_guard: usize,
+        df_guard: usize,
+    ) -> (res: Result<usize, MmuError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).pml4_base == old(self).pml4_base,
+            final(self).pool_base == old(self).pool_base,
+            final(self).max_phys_bits == old(self).max_phys_bits,
+            match res {
+                Ok(vaddr) => {
+                    &&& vaddr == MMIO_ISR_BASE
+                    &&& forall|off: u64| off < 4096 ==>
+                        #[trigger] spec_translate_4level_arena(
+                            final(self),
+                            ((MMIO_ISR_BASE as u64) + off) as u64,
+                        ) == Some(Translation {
+                            phys: ((phys_addr as u64) + off) as u64,
+                            writable: false,
+                            executable: false,
+                            user: false,
+                            pwt: uncacheable,
+                            pcd: uncacheable,
+                            global: false,
+                            is_huge: false,
+                        })
+                    &&& forall|va: u64| (va >> 12u64) != ((MMIO_ISR_BASE as u64) >> 12u64) ==>
+                        #[trigger] spec_translate_4level_arena(final(self), va)
+                            == spec_translate_4level_arena(old(self), va)
+                },
+                Err(_) => {
+                    forall|va: u64| #[trigger] spec_translate_4level_arena(final(self), va)
+                        == spec_translate_4level_arena(old(self), va)
+                },
+            },
+    {
+        if phys_addr == 0 {
+            return Err(MmuError::OverlapsNullPage);
+        }
+        if (phys_addr & (PAGE_SIZE - 1)) != 0 {
+            return Err(MmuError::UnalignedAddress);
+        }
+        if len != PAGE_SIZE {
+            return Err(MmuError::InvalidIsrLength);
+        }
+        let limit = phys_limit_exec(self.max_phys_bits);
+        if (phys_addr as u64) >= limit {
+            return Err(MmuError::PhysOutOfRange);
+        }
+        if phys_addr == k_guard || phys_addr == k_top_guard || phys_addr == df_guard {
+            return Err(MmuError::OverlapsGuardPage);
+        }
+        let vaddr = MMIO_ISR_BASE;
+        if vaddr >= kernel_img_start && vaddr < kernel_img_end {
+            return Err(MmuError::OverlapsKernelImage);
+        }
+        if uncacheable {
+            if phys_addr >= kernel_img_start && phys_addr < kernel_img_end {
+                return Err(MmuError::OverlapsKernelImage);
+            }
+        } else {
+            // Legacy dummy ISR page must already be mapped identity non-executable (`.rdata` or `.bss`).
+            let Some(tr) = self.lookup_effective(phys_addr as u64) else {
+                return Err(MmuError::OverlapsUnexpectedMapping);
+            };
+            if tr.phys != phys_addr as u64 || tr.executable {
+                return Err(MmuError::OverlapsUnexpectedMapping);
+            }
+        }
+
+        if let Some(existing) = self.lookup_effective(vaddr as u64) {
+            let same_phys = existing.phys == phys_addr as u64;
+            let existing_mmio =
+                existing.pwt && existing.pcd && !existing.writable && !existing.executable;
+            if !(same_phys || existing_mmio) {
+                return Err(MmuError::OverlapsUnexpectedMapping);
+            }
+        }
+
+        let flags = if uncacheable {
+            PTE_PRESENT | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_NX
+        } else {
+            PTE_PRESENT | PTE_ACCESSED | PTE_NX
+        };
+        if let Err(e) = self.map_page_4k(vaddr as u64, phys_addr as u64, flags) {
+            return Err(e);
+        }
+        proof {
+            lemma_fixed_leaf_flags();
+            assert(flags == spec_isr_flags(uncacheable));
+            assert((flags & PTE_WRITABLE) == 0);
+            assert((flags & PTE_DIRTY) == 0);
+            assert((flags & PTE_NX) != 0);
+            assert(((flags & PTE_PWT) != 0) == uncacheable);
+            assert(((flags & PTE_PCD) != 0) == uncacheable);
+            assert forall|off: u64| off < 4096 implies
+                #[trigger] spec_translate_4level_arena(self, ((vaddr as u64) + off) as u64)
+                    == Some(Translation {
+                        phys: ((phys_addr as u64) + off) as u64,
+                        writable: false,
+                        executable: false,
+                        user: false,
+                        pwt: uncacheable,
+                        pcd: uncacheable,
+                        global: false,
+                        is_huge: false,
+                    }) by {
+                lemma_add_off_same_page(vaddr as u64, off);
+                assert(spec_page_off_4k(((vaddr as u64) + off) as u64) == off);
+            }
+        }
+        Ok(vaddr)
+    }
+
+    /// Pre-`serve_loop` check verifying all 4 levels map `isr_base == MMIO_ISR_BASE`
+    /// as `R-- | NX` supervisor-only non-huge 4 KiB page.
+    pub fn check_isr_page_mapped(&self, isr_base: usize) -> (ok: bool)
+        requires
+            self.wf(),
+        ensures
+            ok ==> (
+                isr_base == MMIO_ISR_BASE
+                && match spec_translate_4level_arena(self, MMIO_ISR_BASE as u64) {
+                    Some(tr) => !tr.writable && !tr.executable && !tr.user && !tr.is_huge,
+                    None => false,
+                }
+            ),
+    {
+        if isr_base != MMIO_ISR_BASE {
+            return false;
+        }
+        match self.lookup_effective(isr_base as u64) {
+            Some(tr) => !tr.writable && !tr.executable && !tr.user && !tr.is_huge,
             None => false,
         }
     }

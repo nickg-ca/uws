@@ -4593,3 +4593,173 @@ fn rfc7301_alpn_client_hello_and_encrypted_extensions() {
         );
     }
 }
+
+#[test]
+fn fast_key_erasure_drbg_layout_and_zeroed() {
+    use crate::drbg::FastKeyErasureDrbg;
+
+    assert_eq!(core::mem::size_of::<FastKeyErasureDrbg>(), 48);
+    assert_eq!(core::mem::offset_of!(FastKeyErasureDrbg, key), 0x00);
+    assert_eq!(core::mem::offset_of!(FastKeyErasureDrbg, counter), 0x20);
+    assert_eq!(core::mem::offset_of!(FastKeyErasureDrbg, reseed_rem), 0x28);
+    assert_eq!(core::mem::offset_of!(FastKeyErasureDrbg, _pad), 0x2c);
+
+    let d = FastKeyErasureDrbg::zeroed();
+    assert_eq!(d.key, [0u8; 32]);
+    assert_eq!(d.counter, 0);
+    assert_eq!(d.reseed_rem, 0);
+    assert_eq!(d._pad, 0);
+    assert!(!d.is_seeded());
+}
+
+#[test]
+fn fast_key_erasure_drbg_matches_spec_primitives_and_tag_separation() {
+    use crate::aead::chacha20_block;
+    use crate::drbg::{DRBG_RESEED_INTERVAL, FastKeyErasureDrbg};
+    use crate::sha256::sha256;
+
+    let seed = [0x42u8; 32];
+    let mut mix = [0u8; 64];
+    mix[32..64].copy_from_slice(&seed);
+    let expected_key0 = sha256(&mix);
+
+    let mut d1 = FastKeyErasureDrbg::zeroed();
+    d1.reseed(&seed);
+    assert!(d1.is_seeded());
+    assert_eq!(d1.key, expected_key0);
+    assert_eq!(d1.counter, 0);
+    assert_eq!(d1.reseed_rem, DRBG_RESEED_INTERVAL);
+
+    // Determinism: identical seed + tag produces identical key and output.
+    let mut d2 = FastKeyErasureDrbg::zeroed();
+    d2.reseed(&seed);
+    let tag_a = *b"TLS-SERV";
+    let tag_b = *b"SYN-COOK";
+    let mut out1 = [0u8; 32];
+    let mut out2 = [0u8; 32];
+    let mut out_b = [0u8; 32];
+    assert!(!d1.draw_32(&tag_a, &mut out1));
+    assert!(!d2.draw_32(&tag_a, &mut out2));
+    assert_eq!(out1, out2);
+    assert_eq!(d1.key, d2.key);
+    assert_eq!(d1.counter, 1);
+
+    // Matches direct ChaCha20 block output.
+    let mut nonce = [0u8; 12];
+    nonce[0..8].copy_from_slice(&tag_a);
+    nonce[8..12].copy_from_slice(&0u32.to_le_bytes());
+    let blk = chacha20_block(&expected_key0, 0, &nonce);
+    assert_eq!(d1.key, blk[0..32]);
+    assert_eq!(out1, blk[32..64]);
+
+    // Forward secrecy: key mutates on every draw_32 and output is distinct.
+    assert_ne!(d1.key, expected_key0);
+    let key_after_1 = d1.key;
+    let mut out1_next = [0u8; 32];
+    assert!(!d1.draw_32(&tag_a, &mut out1_next));
+    assert_ne!(d1.key, key_after_1);
+    assert_ne!(out1_next, out1);
+    assert_eq!(d1.counter, 2);
+
+    // Domain separation across tags at the same counter.
+    let mut d3 = FastKeyErasureDrbg::zeroed();
+    d3.reseed(&seed);
+    assert!(!d3.draw_32(&tag_b, &mut out_b));
+    assert_ne!(out_b, out1);
+    assert_ne!(d3.key, key_after_1);
+}
+
+#[test]
+fn fast_key_erasure_drbg_reseed_mixes_old_key_and_new_entropy() {
+    use crate::drbg::{DRBG_RESEED_INTERVAL, FastKeyErasureDrbg};
+    use crate::sha256::sha256;
+
+    let e1 = [0x11u8; 32];
+    let e2 = [0x22u8; 32];
+    let e3 = [0x33u8; 32];
+
+    let mut d_a = FastKeyErasureDrbg::zeroed();
+    d_a.reseed(&e1);
+    let old_key = d_a.key;
+    let mut tmp = [0u8; 32];
+    let _ = d_a.draw_32(b"MIX-TEST", &mut tmp);
+    let key_before_reseed = d_a.key;
+    let ctr_before_reseed = d_a.counter;
+    d_a.reseed(&e2);
+
+    let mut expected_mix = [0u8; 64];
+    expected_mix[0..32].copy_from_slice(&key_before_reseed);
+    expected_mix[32..64].copy_from_slice(&e2);
+    assert_eq!(d_a.key, sha256(&expected_mix));
+    assert_eq!(d_a.counter, ctr_before_reseed);
+    assert_eq!(d_a.reseed_rem, DRBG_RESEED_INTERVAL);
+
+    // Depends on old key (same new entropy e2, different prior key).
+    let mut d_fresh = FastKeyErasureDrbg::zeroed();
+    d_fresh.reseed(&e2);
+    assert_ne!(d_a.key, d_fresh.key);
+    assert_ne!(d_a.key, old_key);
+
+    // Depends on new entropy (same prior state, different new entropy).
+    let mut d_b = FastKeyErasureDrbg::zeroed();
+    d_b.reseed(&e1);
+    let _ = d_b.draw_32(b"MIX-TEST", &mut tmp);
+    d_b.reseed(&e3);
+    assert_ne!(d_a.key, d_b.key);
+}
+
+#[test]
+fn fast_key_erasure_drbg_countdown_counter_carry_and_zeroize() {
+    use crate::aead::chacha20_block;
+    use crate::drbg::{DRBG_RESEED_INTERVAL, FastKeyErasureDrbg};
+
+    let mut d = FastKeyErasureDrbg::zeroed();
+    d.reseed(&[0xabu8; 32]);
+    let mut out = [0u8; 32];
+
+    for step in 1..DRBG_RESEED_INTERVAL {
+        assert!(!d.draw_32(b"CT-CHECK", &mut out));
+        assert_eq!(d.reseed_rem, DRBG_RESEED_INTERVAL - step);
+    }
+    assert!(d.draw_32(b"CT-CHECK", &mut out));
+    assert_eq!(d.reseed_rem, 0);
+    assert!(!d.is_seeded());
+
+    // Saturates at 0 while still advancing key and counter.
+    let key_at_zero = d.key;
+    assert!(d.draw_32(b"CT-CHECK", &mut out));
+    assert_eq!(d.reseed_rem, 0);
+    assert_eq!(d.counter, (DRBG_RESEED_INTERVAL as u64) + 1);
+    assert_ne!(d.key, key_at_zero);
+
+    // Verify 32-bit counter split carries into block_ctr across 0xffff_ffff -> 0x1_0000_0000.
+    d.counter = 0xffff_ffffu64;
+    let key_before_carry = d.key;
+    let tag = *b"CARRYTAG";
+    let _ = d.draw_32(&tag, &mut out);
+    assert_eq!(d.counter, 0x1_0000_0000u64);
+    let mut nonce0 = [0u8; 12];
+    nonce0[0..8].copy_from_slice(&tag);
+    nonce0[8..12].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    let blk0 = chacha20_block(&key_before_carry, 0, &nonce0);
+    assert_eq!(out, blk0[32..64]);
+
+    let key_after_carry = d.key;
+    let _ = d.draw_32(&tag, &mut out);
+    assert_eq!(d.counter, 0x1_0000_0001u64);
+    let mut nonce1 = [0u8; 12];
+    nonce1[0..8].copy_from_slice(&tag);
+    nonce1[8..12].copy_from_slice(&0u32.to_le_bytes());
+    let blk1 = chacha20_block(&key_after_carry, 1, &nonce1);
+    assert_eq!(out, blk1[32..64]);
+
+    // Zeroize scrubs key, counter, reseed_rem, and _pad.
+    d.reseed(&[0xcdu8; 32]);
+    assert!(d.is_seeded());
+    d.zeroize();
+    assert_eq!(d.key, [0u8; 32]);
+    assert_eq!(d.counter, 0);
+    assert_eq!(d.reseed_rem, 0);
+    assert_eq!(d._pad, 0);
+    assert!(!d.is_seeded());
+}

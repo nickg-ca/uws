@@ -45,10 +45,11 @@ impl PciAddr {
         ((self.read_u32(offset) >> shift) & 0xff) as u8
     }
 
-    /// Enable I/O Space (bit 0), Memory Space (bit 1), and Bus Mastering (bit 2).
+    /// Enable I/O Space (bit 0), Memory Space (bit 1), and Bus Mastering (bit 2),
+    /// and clear Interrupt Disable (bit 10) so legacy PCI INTx wakeup signals reach the PIC.
     pub fn enable_bus_master(self) {
         let cmd_status = self.read_u32(0x04);
-        self.write_u32(0x04, cmd_status | 0x0007);
+        self.write_u32(0x04, (cmd_status | 0x0007) & !(1u32 << 10));
     }
 
     /// Return the I/O port base of `bar` (`0..6`) if it is an I/O-space BAR.

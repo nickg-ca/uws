@@ -48,10 +48,51 @@ use crate::virtio_net::VirtioNet;
 /// all private keys, session traffic keys, and origin tokens before resetting.
 static mut LIVE_TLS_CFG: MaybeUninit<TlsServerConfig> = MaybeUninit::zeroed();
 pub(crate) static mut LIVE_NET: NetState = NetState::zeroed();
+pub(crate) static mut LIVE_DRBG: uws_tls::drbg::FastKeyErasureDrbg =
+    uws_tls::drbg::FastKeyErasureDrbg::zeroed();
 static LAST_TLS_HANDSHAKES_STARTED: AtomicU64 = AtomicU64::new(0);
 static EPHEMERAL_RNG_COUNTER: AtomicU64 = AtomicU64::new(5);
 
-#[inline(always)]
+#[inline(never)]
+fn drbg_reseed_from_hw(mac: &[u8; 6]) {
+    let seq = EPHEMERAL_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hw = arch::hardware_entropy_32(b"uws-drbg", mac, seq);
+    // SAFETY: single-threaded unikernel with IF == 0 outside `idle_wait`.
+    unsafe { (*addr_of_mut!(LIVE_DRBG)).reseed(&hw) };
+    arch::zeroize_bytes(&mut hw);
+}
+
+#[inline(never)]
+pub(crate) fn drbg_secret_32(tag: &[u8; 8], mac: &[u8; 6]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    // SAFETY: single-threaded unikernel with IF == 0 outside `idle_wait`.
+    let seeded = unsafe { (*addr_of_mut!(LIVE_DRBG)).is_seeded() };
+    if !seeded {
+        drbg_reseed_from_hw(mac);
+    }
+    let needs_reseed = unsafe { (*addr_of_mut!(LIVE_DRBG)).draw_32(tag, &mut out) };
+    if needs_reseed {
+        drbg_reseed_from_hw(mac);
+    }
+    out
+}
+
+#[inline(never)]
+pub(crate) fn drbg_public_32(tag: &[u8; 8], mac: &[u8; 6]) -> [u8; 32] {
+    let raw = drbg_secret_32(tag, mac);
+    arch::ct_release_slice(&raw);
+    // Prevent tail-call `jmp ct_release_slice` so M3 RP-8 barrier resolution sees `call`.
+    // SAFETY: empty `asm!` emits zero instructions and has no side effects.
+    unsafe {
+        core::arch::asm!(
+            "/* keep-call-frame */",
+            options(nomem, nostack, preserves_flags)
+        )
+    };
+    raw
+}
+
+#[inline(never)]
 pub(crate) fn rotate_tls_ephemeral_if_needed(
     mac: &[u8; 6],
     net: &NetState,
@@ -60,32 +101,28 @@ pub(crate) fn rotate_tls_ephemeral_if_needed(
     let cur = net.tls_handshakes_started;
     if cur != LAST_TLS_HANDSHAKES_STARTED.load(Ordering::Relaxed) {
         LAST_TLS_HANDSHAKES_STARTED.store(cur, Ordering::Relaxed);
-        let c1 = EPHEMERAL_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut x25519_priv = arch::hardware_entropy_32(b"uws-x255", mac, c1);
+        let mut x25519_priv = drbg_secret_32(b"uws-x255", mac);
         tls_cfg
             .vault
             .set_x25519_priv(uws_tls::Secret::new(x25519_priv));
         uws_tls::aead::zeroize_32(&mut x25519_priv);
-        let c2 = EPHEMERAL_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut server_random = arch::hardware_entropy_32(b"uws-srnd", mac, c2);
+        let mut server_random = drbg_public_32(b"uws-srnd", mac);
         tls_cfg.server_random = server_random;
         uws_tls::aead::zeroize_32(&mut server_random);
-        let c3 = EPHEMERAL_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut mlkem_encaps_m = arch::hardware_entropy_32(b"uws-mlkm", mac, c3);
+        let mut mlkem_encaps_m = drbg_secret_32(b"uws-mlkm", mac);
         tls_cfg.set_mlkem_encaps_m(mlkem_encaps_m);
         uws_tls::aead::zeroize_32(&mut mlkem_encaps_m);
     }
 }
 
 /// Scrub all live server cryptographic secrets in `.bss` (including all `0..TLS_POOL_SIZE`
-/// TLS 1.3 connection slots) before resetting/halting on fault/panic.
+/// TLS 1.3 connection slots and `LIVE_DRBG`) before resetting/halting on fault/panic.
 #[inline(never)]
 pub fn scrub_live_secrets() {
     // SAFETY: called from diverging (`-> !`) panic/exception paths (or post-self-test cleanup)
     // with interrupts disabled; raw-pointer `write_volatile` byte loops avoid creating aliasing
-    // `&mut` references to `LIVE_NET` or `LIVE_TLS_CFG` if an exception interrupted live borrows,
-    // and scrub each M2/M3 static region (`LIVE_NET.head`, `LIVE_NET.tls`, `LIVE_TLS_CFG`) within
-    // its own bounds.
+    // `&mut` references to `LIVE_NET`, `LIVE_TLS_CFG`, or `LIVE_DRBG` if an exception interrupted
+    // live borrows, and scrub each M2/M3 static region within its own bounds.
     unsafe {
         let isn_ptr = addr_of_mut!(LIVE_NET.isn_secret).cast::<u8>();
         let mut k = 0usize;
@@ -104,6 +141,12 @@ pub fn scrub_live_secrets() {
         while j < size_of::<TlsServerConfig>() {
             core::ptr::write_volatile(cfg_ptr.add(j), 0);
             j += 1;
+        }
+        let drbg_ptr = addr_of_mut!(LIVE_DRBG).cast::<u8>();
+        let mut d = 0usize;
+        while d < size_of::<uws_tls::drbg::FastKeyErasureDrbg>() {
+            core::ptr::write_volatile(drbg_ptr.add(d), 0);
+            d += 1;
         }
     }
     compiler_fence(Ordering::SeqCst);
@@ -145,7 +188,9 @@ const _: () = {
 
     // 3. `LIVE_NET` (`NetState`, `TlsTcpConn`, `TcpConn`, `Tls13ResumableSessionKeys`, `TrafficKeys`)
     assert!(TLS_POOL_SIZE == 128);
-    assert!(size_of::<NetState>() == 0x51f148);
+    assert!(size_of::<uws_net::ConnMeta>() == 32);
+    assert!(size_of::<uws_net::TxMeta>() == 8);
+    assert!(size_of::<NetState>() == 0x520178);
     assert!(offset_of!(NetState, isn_secret) == 0x00);
     assert!(offset_of!(NetState, tls) == 0x68);
     assert!(size_of::<TlsTcpConn>() == 0xa2d8);
@@ -154,7 +199,7 @@ const _: () = {
     assert!(offset_of!(NetState, tcp1) == 0x51ae68);
     assert!(size_of::<uws_net::TcpConn>() == 0x4200);
     assert!(offset_of!(uws_net::TcpConn, rx_len) == 0x4000);
-    // `NetState` scalar metadata spans `[0x20..0x68)` and `[0x51f068..0x51f148)`, disjoint from
+    // `NetState` scalar metadata spans `[0x20..0x68)` and `[0x51f068..0x520178)`, disjoint from
     // `isn_secret` (`[0x00..0x20)`) and `tls` (`[0x68..0x516c68)`).
     assert!(
         offset_of!(NetState, active_tx_slot) >= 0x20 && offset_of!(NetState, active_tx_slot) < 0x68
@@ -164,6 +209,8 @@ const _: () = {
     assert!(offset_of!(NetState, router_mac) >= 0x51f068);
     assert!(offset_of!(NetState, ip_id) >= 0x51f068);
     assert!(offset_of!(NetState, ipv6) >= 0x51f068);
+    assert!(offset_of!(NetState, conn_meta) == 0x51f148);
+    assert!(offset_of!(NetState, last_tx_meta) == 0x520170);
     assert!(size_of::<uws_net::Ipv6NetState>() == 0xa8);
 
     assert!(offset_of!(TlsTcpConn, rx_buf) == 0x00);
@@ -190,6 +237,12 @@ const _: () = {
     assert!(offset_of!(TrafficKeys, key) == 0);
     assert!(offset_of!(TrafficKeys, iv) == 32);
     assert!(offset_of!(TrafficKeys, cipher_suite) == 44);
+
+    // 4. `LIVE_DRBG` (`FastKeyErasureDrbg`)
+    assert!(size_of::<uws_tls::drbg::FastKeyErasureDrbg>() == 48);
+    assert!(offset_of!(uws_tls::drbg::FastKeyErasureDrbg, key) == 0x00);
+    assert!(offset_of!(uws_tls::drbg::FastKeyErasureDrbg, counter) == 0x20);
+    assert!(offset_of!(uws_tls::drbg::FastKeyErasureDrbg, reseed_rem) == 0x28);
 };
 
 #[inline(never)]
@@ -212,6 +265,7 @@ fn init_network_state(nic: &mut VirtioNet, tx_frame: &mut [u8; MIN_TX_BUF_LEN]) 
     let mut ticket_key = arch::hardware_entropy_32(b"uws-tckt", &nic.mac, 5);
     let mut mlkem_encaps_m = arch::hardware_entropy_32(b"uws-mlkm", &nic.mac, 6);
     EPHEMERAL_RNG_COUNTER.store(7, Ordering::Relaxed);
+    drbg_reseed_from_hw(&nic.mac);
     let mut origin_token = crate::parse_origin_verify_token();
 
     // SAFETY: single-threaded unikernel; `LIVE_TLS_CFG` and `LIVE_NET` (in `.bss`, reset in-place
@@ -243,6 +297,7 @@ fn init_network_state(nic: &mut VirtioNet, tx_frame: &mut [u8; MIN_TX_BUF_LEN]) 
     let allow_plaintext_http = cfg!(any(feature = "qemu-exit", feature = "allow-plaintext-http"));
     net.set_allow_plaintext_http(allow_plaintext_http);
     net.set_ipv6_prefix_len(IPV6_PREFIX_LEN);
+    net.set_tx_offload_flags(nic.tx_offload_flags());
 
     println!(
         "uws: TLS 1.3 X.509v3 P-384 certificate ready (",
@@ -291,6 +346,7 @@ fn scrub_live_tls_slots_before_serve(nic: &VirtioNet, tls_cfg: &mut TlsServerCon
             i += 1;
         }
         let net = &mut *addr_of_mut!(LIVE_NET);
+        net.reset_conn_meta();
         net.https_requests_served = 0;
         net.last_https_status = 0;
         LAST_TLS_HANDSHAKES_STARTED.store(net.tls_handshakes_started, Ordering::Relaxed);
@@ -301,6 +357,10 @@ fn scrub_live_tls_slots_before_serve(nic: &VirtioNet, tls_cfg: &mut TlsServerCon
         .vault
         .set_ticket_key(Some(uws_tls::Secret::new(fresh_stek)));
     arch::zeroize_bytes(&mut fresh_stek);
+    // Bulk-scrub the entire 256-slot DMA RX pool once at the `boot_phase -> serve_loop` handoff.
+    VirtioNet::scrub_rx_buffers();
+    // Reseed the steady-state DRBG from fresh hardware entropy entering `serve_loop`.
+    drbg_reseed_from_hw(&nic.mac);
     compiler_fence(Ordering::SeqCst);
 }
 
@@ -335,30 +395,51 @@ fn drain_rx_and_tx(
     net: &mut NetState,
     content: &Content<'static>,
     tls_cfg: &mut TlsServerConfig,
-    tx_frame: &mut [u8; MIN_TX_BUF_LEN],
 ) -> u64 {
     let mut got_any: u64 = 0;
+    let mut rx_buf = [0u8; uws_net::VIRTIO_BUF_CAPACITY];
     for _ in 0..64usize {
-        let mut reply_len = None;
-        let had_pkt = nic.poll_rx(|rx_frame| {
-            reply_len = net.handle_frame_https(content, tls_cfg, rx_frame, tx_frame);
-        });
-        if !had_pkt {
+        let (had, frame_len) = nic.pop_rx_frame(&mut rx_buf);
+        if had == 0 {
             break;
         }
         got_any = 1;
-        if let Some(n) = reply_len
-            && n <= tx_frame.len()
-        {
-            nic.send(&tx_frame[..n]);
+        // Keep the runtime `frame_len <= VIRTIO_BUF_CAPACITY` branch intact for post-link M2.
+        let frame_len = core::hint::black_box(frame_len);
+        if frame_len > 0 && frame_len <= uws_net::VIRTIO_BUF_CAPACITY {
+            if let Some(slot) = nic.acquire_tx_slot() {
+                // SAFETY: `slot` is free from `acquire_tx_slot()`; `handle_frame_https` writes
+                // only public headers or post-`RP-1` TLS ciphertext into the `BUFFERS.tx` sink.
+                let tx_slice = unsafe { nic.tx_slot_payload_mut(slot) };
+                let reply_len =
+                    net.handle_frame_https(content, tls_cfg, &rx_buf[..frame_len], tx_slice);
+                if let Some(n) = reply_len
+                    && n <= tx_slice.len()
+                {
+                    let meta = net.last_tx_meta;
+                    nic.commit_tx_slot(slot, n, meta);
+                }
+            }
+            crate::arch::zeroize_bytes(&mut rx_buf[..frame_len]);
         }
-        rotate_tls_ephemeral_if_needed(&nic.mac, net, tls_cfg);
-        while let Some(n) = net.poll_tcp_tx(content, tx_frame) {
-            if n <= tx_frame.len() {
-                nic.send(&tx_frame[..n]);
+        rotate_tls_ephemeral_if_needed(&net.mac, net, tls_cfg);
+        while let Some(slot) = nic.acquire_tx_slot() {
+            // SAFETY: `slot` is free from `acquire_tx_slot()`; `poll_tcp_tx` writes only public
+            // headers or post-`RP-1` TLS ciphertext into the `BUFFERS.tx` sink.
+            let tx_slice = unsafe { nic.tx_slot_payload_mut(slot) };
+            let Some(n) = net.poll_tcp_tx(content, tx_slice) else {
+                break;
+            };
+            if n <= tx_slice.len() {
+                let meta = net.last_tx_meta;
+                nic.commit_tx_slot(slot, n, meta);
+            } else {
+                break;
             }
         }
     }
+    nic.flush_tx();
+    nic.flush_rx_notify();
     got_any
 }
 
@@ -496,34 +577,54 @@ fn try_send_gateway_ping(
 }
 
 #[inline(never)]
-fn poll_retransmit_and_tx(
-    nic: &mut VirtioNet,
-    net: &mut NetState,
-    content: &Content<'static>,
-    tx_frame: &mut [u8; MIN_TX_BUF_LEN],
-) {
-    if let Some(n) = net.poll_tcp_retransmit(content, tx_frame)
-        && n <= tx_frame.len()
-    {
-        nic.send(&tx_frame[..n]);
-        let mut rem = uws_net::TLS_POOL_SIZE - 1;
-        for _ in 0..15 {
-            if rem == 0 {
-                break;
-            }
-            let Some(n2) = net.poll_tcp_retransmit_only(&mut rem, content, tx_frame) else {
-                break;
-            };
-            if n2 <= tx_frame.len() {
-                nic.send(&tx_frame[..n2]);
+fn poll_retransmit_and_tx(nic: &mut VirtioNet, net: &mut NetState, content: &Content<'static>) {
+    if let Some(slot) = nic.acquire_tx_slot() {
+        // SAFETY: `slot` is free from `acquire_tx_slot()`; `poll_tcp_retransmit` writes only
+        // public headers or post-`RP-1` TLS ciphertext into the `BUFFERS.tx` sink.
+        let tx_slice = unsafe { nic.tx_slot_payload_mut(slot) };
+        if let Some(n) = net.poll_tcp_retransmit(content, tx_slice)
+            && n <= tx_slice.len()
+        {
+            let meta = net.last_tx_meta;
+            nic.commit_tx_slot(slot, n, meta);
+            let mut rem_val = uws_net::TLS_POOL_SIZE - 1;
+            for _ in 0..15 {
+                if rem_val == 0 {
+                    break;
+                }
+                let Some(s2) = nic.acquire_tx_slot() else {
+                    break;
+                };
+                // Copy `rem_val` into `rem` right before `ServerPollRetransmitOnly` so the
+                // `entry_pub(remaining)` stack slot is freshly proven public after `acquire_tx_slot`.
+                let mut rem = rem_val;
+                // SAFETY: `s2` is free from `acquire_tx_slot()`.
+                let tx_slice2 = unsafe { nic.tx_slot_payload_mut(s2) };
+                let Some(n2) = net.poll_tcp_retransmit_only(&mut rem, content, tx_slice2) else {
+                    break;
+                };
+                rem_val = rem;
+                if n2 <= tx_slice2.len() {
+                    let meta2 = net.last_tx_meta;
+                    nic.commit_tx_slot(s2, n2, meta2);
+                }
             }
         }
     }
-    while let Some(n) = net.poll_tcp_tx(content, tx_frame) {
-        if n <= tx_frame.len() {
-            nic.send(&tx_frame[..n]);
+    while let Some(slot) = nic.acquire_tx_slot() {
+        // SAFETY: `slot` is free from `acquire_tx_slot()`.
+        let tx_slice = unsafe { nic.tx_slot_payload_mut(slot) };
+        let Some(n) = net.poll_tcp_tx(content, tx_slice) else {
+            break;
+        };
+        if n <= tx_slice.len() {
+            let meta = net.last_tx_meta;
+            nic.commit_tx_slot(slot, n, meta);
+        } else {
+            break;
         }
     }
+    nic.flush_tx();
 }
 
 #[inline(never)]
@@ -583,7 +684,7 @@ fn handle_idle_tick(
     ticks: u64,
 ) {
     if ticks.is_multiple_of(500) {
-        poll_retransmit_and_tx(nic, net, content, tx_frame);
+        poll_retransmit_and_tx(nic, net, content);
     }
     // Retry DHCP DISCOVER/REQUEST, gateway ARP, or IPv6 RS/DHCPv6 every ~1500 ticks (~1.5 s).
     if ticks.is_multiple_of(1500) {
@@ -620,8 +721,7 @@ fn read_utc_and_update_syn_epoch(net: &mut NetState) -> u64 {
 
 #[inline(never)]
 fn rotate_session_ticket_key(nic: &VirtioNet, tls_cfg: &mut TlsServerConfig) {
-    let seq = EPHEMERAL_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut next_tk = arch::hardware_entropy_32(b"uws-tckt", &nic.mac, seq);
+    let mut next_tk = drbg_secret_32(b"uws-tckt", &nic.mac);
     tls_cfg.rotate_ticket_key(next_tk);
     arch::zeroize_bytes(&mut next_tk);
     println!("uws: rotated stateless TLS 1.3 session-ticket key (6h schedule)");
@@ -839,7 +939,7 @@ fn boot_phase(nic: &mut VirtioNet, content: &Content<'static>) -> u64 {
             return not_after_unix;
         }
         if !got_any {
-            arch::idle_wait();
+            nic.idle_wait();
         }
         if !got_any || outer_iters.is_multiple_of(64) {
             ticks = ticks.wrapping_add(1);
@@ -895,7 +995,7 @@ extern "C" fn serve_loop(
 
     loop {
         outer_iters = outer_iters.wrapping_add(1);
-        let got_any = drain_rx_and_tx(nic, net, content, tls_cfg, &mut tx_frame) != 0;
+        let got_any = drain_rx_and_tx(nic, net, content, tls_cfg) != 0;
 
         flags = serve_loop_step_ping(nic, net, &mut tx_frame, flags);
 
@@ -903,7 +1003,7 @@ extern "C" fn serve_loop(
         serve_loop_log_verbose(net, &mut verbose_last_counts);
 
         if !got_any {
-            arch::idle_wait();
+            nic.idle_wait();
             ticks = ticks.wrapping_add(1);
             handle_idle_tick(nic, net, content, &mut tx_frame, ticks);
         }
@@ -912,7 +1012,7 @@ extern "C" fn serve_loop(
             let now_unix = read_utc_and_update_syn_epoch(net);
             if now_unix > 0 {
                 if (got_any || !ticks.is_multiple_of(500)) && now_unix != last_retransmit_unix {
-                    poll_retransmit_and_tx(nic, net, content, &mut tx_frame);
+                    poll_retransmit_and_tx(nic, net, content);
                     last_retransmit_unix = now_unix;
                 } else if !got_any && ticks.is_multiple_of(500) {
                     last_retransmit_unix = now_unix;
@@ -947,7 +1047,7 @@ extern "C" fn serve_loop(
                     last_hb_unix,
                 );
             } else if got_any && outer_iters.is_multiple_of(65_536) {
-                poll_retransmit_and_tx(nic, net, content, &mut tx_frame);
+                poll_retransmit_and_tx(nic, net, content);
             }
         }
     }

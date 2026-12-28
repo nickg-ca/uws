@@ -12,7 +12,7 @@ permissions:
 jobs:
   checks-and-e2e:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install QEMU + OVMF
@@ -41,9 +41,43 @@ jobs:
           python3 -m unittest discover -s infra/functions/watchdog
           python3 -m unittest discover -s infra/functions/budget-guard
       - name: fmt, clippy, tests, fuzz, M1 CT proofs, QEMU & E2E
-        run: cargo xtask ci --skip-verus --skip-m2 --skip-m3
+        run: cargo xtask ci --skip-verus --skip-m2 --skip-m3 --skip-ct-contracts
         env:
           UWS_OVMF: /usr/share/OVMF/OVMF_CODE_4M.fd
+
+  ct-contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Enable 8 GiB swap for full-PE contract & fault_handoff tests
+        run: |
+          swap_path=/mnt/swapfile
+          avail_mb="$(df -Pm /mnt 2>/dev/null | awk 'NR==2 {print $4}')"
+          if [[ -z "$avail_mb" || "$avail_mb" -lt 9000 ]]; then
+            swap_path=/swapfile
+          fi
+          sudo fallocate -l 8G "$swap_path"
+          sudo chmod 600 "$swap_path"
+          sudo mkswap "$swap_path"
+          sudo swapon "$swap_path"
+          free -h
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ct-contracts-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Build release UEFI kernel + run uws-ct-contracts suite
+        run: |
+          cargo xtask kernel --release
+          cargo test --release -p uws-ct-contracts --all-features -- --test-threads=2
+        env:
+          RUSTFLAGS: "-D warnings"
+          UWS_M2_WORKERS: "1"
 
   verify-m2:
     runs-on: ubuntu-24.04

@@ -1488,7 +1488,6 @@ impl<'a> BundleBuilder<'a> {
                             ret_sites,
                         )?;
                         slots[b_idx].explored = true;
-                        let num_entry_assumptions = assumptions.len() as u16;
                         let m3_blk = self.m3.is_some().then(|| OwnedBlockReleaseCert {
                             entry_pub_ranges: slots[b_idx].entry_pub_ranges.clone(),
                             entry_untouched_regions: 0,
@@ -1819,7 +1818,6 @@ impl<'a> BundleBuilder<'a> {
                         fallthrough_ops_arg,
                     )?;
                     slots[b_idx].explored = true;
-                    let num_entry_assumptions = assumptions.len() as u16;
                     let m3_blk = self.m3.is_some().then(|| OwnedBlockReleaseCert {
                         entry_pub_ranges: slots[b_idx].entry_pub_ranges.clone(),
                         entry_untouched_regions: 0,

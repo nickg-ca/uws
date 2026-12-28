@@ -637,6 +637,7 @@ pub(crate) fn ci(args: &[String]) -> Result {
     let skip_verus = args.iter().any(|a| a == "--skip-verus");
     let skip_m2 = args.iter().any(|a| a == "--skip-m2");
     let skip_m3 = args.iter().any(|a| a == "--skip-m3");
+    let skip_ct_contracts = args.iter().any(|a| a == "--skip-ct-contracts");
     run(cargo().args(["fmt", "--all", "--check"]))?;
     run(cargo().args([
         "clippy",
@@ -683,15 +684,25 @@ pub(crate) fn ci(args: &[String]) -> Result {
     ]))?;
     fuzz::run_fuzz_campaign(12_000, 0x5557_535f_4655_5a5a, true)?;
     verify_inner(skip_verus, skip_m2, skip_m3)?;
-    run(cargo().env("RUSTFLAGS", "-D warnings").args([
-        "test",
-        "--release",
-        "-p",
-        "uws-ct-contracts",
-        "-p",
-        "xtask",
-        "--all-features",
-    ]))?;
+    if skip_ct_contracts {
+        run(cargo().env("RUSTFLAGS", "-D warnings").args([
+            "test",
+            "--release",
+            "-p",
+            "xtask",
+            "--all-features",
+        ]))?;
+    } else {
+        run(cargo().env("RUSTFLAGS", "-D warnings").args([
+            "test",
+            "--release",
+            "-p",
+            "uws-ct-contracts",
+            "-p",
+            "xtask",
+            "--all-features",
+        ]))?;
+    }
     qemu(&Opts {
         release: true,
         test: true,

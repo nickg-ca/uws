@@ -183,7 +183,7 @@ pub fn all_module_ids() -> Vec<BoundaryModuleId> {
 define_boundary_modules!(
     // Layer 0 — Leaf ISR & cryptographic primitives
     (IsrEoi, "L0", true, "uws_irq_eoi_isr"),
-    (ArchIdleWait, "L0", true, "arch::idle_wait"),
+    (ArchIdleWait, "L0", false, "arch::idle_wait"),
     (VirtioNetSend, "L0", true, "send"),
     (Sha256CompressBlock, "L0", true, "sha256::compress_block"),
     (Sha256Update, "L0", true, "Sha256::update"),
@@ -441,6 +441,12 @@ define_boundary_modules!(
         "https_tls13_exchange_once"
     ),
     // Layer 2 — Steady-state unikernel modules & orchestrators
+    (
+        NetBuildGsoSegment,
+        "L1/L2",
+        true,
+        "build_gso_segment_from_superframe"
+    ),
     (NetWriteConnTcp, "L1/L2", true, "write_conn_tcp_frame"),
     (
         NetWriteConnTcpCtrl,

@@ -27,7 +27,7 @@ use super::{
 /// - Returns `Some(tok_len)` with `1 <= tok_len <= 2048`, or `None` on HTTP/JSON error.
 #[inline(never)]
 ///
-/// @ct_contract(id = SmOauthToken, globals(LIVE_NET, LIVE_TLS_CFG, OUTBOUND_RNG_SEQ), dae_len(bearer_out = 2048), ret = opt_usize(1..=2048))
+/// @ct_contract(id = SmOauthToken, globals(LIVE_NET, LIVE_TLS_CFG, LIVE_DRBG, EPHEMERAL_RNG_COUNTER), dae_len(bearer_out = 2048), ret = opt_usize(1..=2048))
 pub(super) fn fetch_metadata_oauth_token(
     nic: &mut VirtioNet,
     net: &mut NetState,
@@ -244,7 +244,7 @@ fn install_sm_bundle_cert_v2(
 /// - Returns `Some(not_after_unix)` on success, `None` on any error.
 #[inline(never)]
 ///
-/// @ct_contract(id = SmFetchBundle, globals(LIVE_NET, LIVE_TLS_CFG, OUTBOUND_RNG_SEQ, LAST_UNIX_SECS), m3_stack_secret(bearer_token), len(bearer_token = 1..=2048), ret = opt_usize(0..=u64::MAX))
+/// @ct_contract(id = SmFetchBundle, globals(LIVE_NET, LIVE_TLS_CFG, LIVE_DRBG, EPHEMERAL_RNG_COUNTER, OUTBOUND_RNG_SEQ, LAST_UNIX_SECS), m3_stack_secret(bearer_token), len(bearer_token = 1..=2048), ret = opt_usize(0..=u64::MAX))
 pub(super) fn fetch_and_install_sm_bundle(
     nic: &mut VirtioNet,
     net: &mut NetState,
@@ -347,7 +347,7 @@ pub(super) fn boot_sleep_secs(secs: u64) {
 /// - No-ops and returns `0` unless `net.dns == METADATA_IP`.
 #[inline(never)]
 ///
-/// @ct_contract(id = SmBootSync, globals(LIVE_NET, LIVE_TLS_CFG, OUTBOUND_RNG_SEQ, LAST_UNIX_SECS))
+/// @ct_contract(id = SmBootSync, globals(LIVE_NET, LIVE_TLS_CFG, LIVE_DRBG, EPHEMERAL_RNG_COUNTER, OUTBOUND_RNG_SEQ, LAST_UNIX_SECS))
 pub fn gcp_boot_sync(
     nic: &mut VirtioNet,
     net: &mut NetState,
@@ -537,7 +537,7 @@ fn build_metadata_u64_put_request(
 ///   reads `renewal` immutably and never touches secret key material.
 #[inline(never)]
 ///
-/// @ct_contract(id = SmHeartbeat, globals(LIVE_NET, LIVE_TLS_CFG, OUTBOUND_RNG_SEQ, LAST_UNIX_SECS))
+/// @ct_contract(id = SmHeartbeat, globals(LIVE_NET, LIVE_TLS_CFG, LIVE_DRBG, EPHEMERAL_RNG_COUNTER, LAST_UNIX_SECS))
 pub fn gcp_send_heartbeat(
     nic: &mut VirtioNet,
     net: &mut NetState,

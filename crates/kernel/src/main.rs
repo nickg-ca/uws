@@ -103,10 +103,11 @@ unsafe extern "C" {
 }
 
 /// Stage `nic` and `content` into `.bss` (`LIVE_NIC` / `LIVE_CONTENT`) after re-verifying
-/// `nic.notify_base() == MMIO_NOTIFY_BASE` (aborting via `fatal_boot_sync_abort` on mismatch).
+/// `nic.notify_base() == MMIO_NOTIFY_BASE` and `nic.isr_base() == MMIO_ISR_BASE`
+/// (aborting via `fatal_boot_sync_abort` on mismatch).
 #[inline(never)]
 pub(crate) extern "C" fn post_ebs_stage_handoff(nic: &VirtioNet, content: &Content<'static>) {
-    if nic.notify_base() != uws_mmu::MMIO_NOTIFY_BASE {
+    if nic.notify_base() != uws_mmu::MMIO_NOTIFY_BASE || nic.isr_base() != uws_mmu::MMIO_ISR_BASE {
         fatal_boot_sync_abort();
     }
     // SAFETY: single-threaded post-ExitBootServices handoff; `LIVE_NIC` and `LIVE_CONTENT` are
@@ -263,6 +264,7 @@ extern "sysv64" fn kernel_post_ebs(usable_bytes: u64, regions: usize) -> ! {
     let content = self_test::self_test_content(&CONTENT.0);
     self_test::self_test_http_tcp(&content);
     self_test::self_test_ipv6(&content);
+    self_test::self_test_drbg();
 
     arch::init_timer_interrupt();
     let nic = VirtioNet::init().expect("no virtio-net PCI device found");
@@ -281,9 +283,11 @@ extern "sysv64" fn kernel_post_ebs(usable_bytes: u64, regions: usize) -> ! {
         serial::Hex02(nic.mac[5])
     );
 
-    // [H-1]: verify `LIVE_NIC.transport.notify_base` equals fixed `MMIO_NOTIFY_BASE` and is mapped
-    // `RW- | NX` before entering `run_network` / `serve_loop`.
+    // [H-1]: verify `LIVE_NIC.transport.notify_base` equals fixed `MMIO_NOTIFY_BASE` (RW- | NX)
+    // and `LIVE_NIC.transport.isr_base` equals fixed `MMIO_ISR_BASE` (R-- | NX) before entering
+    // `run_network` / `serve_loop`.
     mmu::assert_notify_page_mapped(nic.notify_base());
+    mmu::assert_isr_page_mapped(nic.isr_base());
 
     post_ebs_stage_handoff(&nic, &content);
     // SAFETY: single-threaded post-ExitBootServices handoff; `LIVE_NIC` and `LIVE_CONTENT` are

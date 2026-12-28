@@ -303,6 +303,7 @@ fn test_poll_tcp_retransmit_only_no_duplicates() {
         state.tls[0].local_port = 443;
         state.tls[0].iss = 1000;
         state.tls[0].rcv_nxt = 2000;
+        state.rebuild_conn_meta();
         assert!(state.poll_tcp_retransmit(&content, &mut tx).is_some());
         let mut rem1 = TLS_POOL_SIZE - 1;
         let opt1 = state.poll_tcp_retransmit_only(&mut rem1, &content, &mut tx);
@@ -316,6 +317,7 @@ fn test_poll_tcp_retransmit_only_no_duplicates() {
         state.tls[5].local_port = 443;
         state.tls[5].iss = 3000;
         state.tls[5].rcv_nxt = 4000;
+        state.rebuild_conn_meta();
         assert!(state.poll_tcp_retransmit(&content, &mut tx).is_some());
         let mut rem2 = TLS_POOL_SIZE - 1;
         let opt2 = state.poll_tcp_retransmit_only(&mut rem2, &content, &mut tx);
@@ -348,6 +350,7 @@ fn test_peer_wnd_flow_control_and_zero_window_probe() {
 
         let mut conn = TlsTcpConn::new();
         conn.accept_syn_cookie(&peer_mac, &peer_ip, 50000, 443, 1000, 2000);
+        conn.peer_mss = TCP_MSS as u16;
         conn.hs_len = 6100; // 5 * TCP_MSS (1220)
         conn.tx_len = 6100;
         conn.tx_sent = 0;
@@ -372,7 +375,9 @@ fn test_peer_wnd_flow_control_and_zero_window_probe() {
                 .is_none()
         );
 
-        // Dup-ACKs must NOT bypass eff_wnd in handle_segment_parts step 4!
+        // RFC 5681 3-dup-ACK fast retransmit: dup-ACKs 1 & 2 stay silent, dup-ACK 3 rewinds &
+        // retransmits segment 1, dup-ACK 4 replays segment 2 up to eff_wnd (2440), and dup-ACK 5
+        // MUST NOT bypass eff_wnd!
         let dup_ack = TcpSegment {
             src_port: 50000,
             dst_port: 443,
@@ -382,12 +387,27 @@ fn test_peer_wnd_flow_control_and_zero_window_probe() {
             window: 2440,
             payload: &[],
         };
-        for ip_id in 4..9 {
+        for ip_id in 4..6 {
             let (r, _, _, _) = conn.handle_segment(
                 &content, &tls_cfg, 0, &peer_mac, &my_mac, &my_ip, ip_id, &dup_ack, &mut tx,
             );
             assert!(r.is_none());
         }
+        let (r3, _, _, _) = conn.handle_segment(
+            &content, &tls_cfg, 0, &peer_mac, &my_mac, &my_ip, 6, &dup_ack, &mut tx,
+        );
+        assert!(r3.is_some());
+        assert_eq!(conn.tx_sent, 1220);
+        assert_eq!(conn.tx_max_sent, 2440);
+        let (r4, _, _, _) = conn.handle_segment(
+            &content, &tls_cfg, 0, &peer_mac, &my_mac, &my_ip, 7, &dup_ack, &mut tx,
+        );
+        assert!(r4.is_some());
+        assert_eq!(conn.tx_sent, 2440);
+        let (r5, _, _, _) = conn.handle_segment(
+            &content, &tls_cfg, 0, &peer_mac, &my_mac, &my_ip, 8, &dup_ack, &mut tx,
+        );
+        assert!(r5.is_none());
         assert_eq!(conn.tx_sent, 2440);
 
         // Peer advertises zero window (window == 0): ACK advances tx_acked to 2440,
@@ -478,6 +498,7 @@ fn test_tcp_close_last_ack_flags_syn_icmp_dhcp_hardening() {
         // 1. Idle FIN transitions to TCP_LAST_ACK and final 4WHS ACK closes cleanly without RST.
         state.tls[0].accept_syn_cookie(&peer_mac, &peer_ip, 52000, 443, 1000, 2000);
         state.tls[0].tls_stage = TLS_STAGE_APP_DATA;
+        state.rebuild_conn_meta();
         let fin_frame = write_tcp_ipv4_frame(
             &mut rx,
             &my_mac,
@@ -530,6 +551,7 @@ fn test_tcp_close_last_ack_flags_syn_icmp_dhcp_hardening() {
 
         // 2. ACK-less segment in TCP_ESTABLISHED is dropped.
         state.tls[1].accept_syn_cookie(&peer_mac, &peer_ip, 52001, 443, 3000, 4000);
+        state.rebuild_conn_meta();
         let no_ack = write_tcp_ipv4_frame(
             &mut rx, &my_mac, &peer_mac, &peer_ip, &my_ip, 3, 52001, 443, 4000, 3001, TCP_PSH,
             65535, false, b"abc",
@@ -666,5 +688,58 @@ fn test_tcp_close_last_ack_flags_syn_icmp_dhcp_hardening() {
         );
         assert_eq!(core::mem::offset_of!(TlsTcpConn, keys), 0x9f48);
         assert_eq!(core::mem::size_of::<TlsTcpConn>(), 0xa2d8);
+    });
+}
+
+#[test]
+fn http_req_buf_tail_zero_invariant_and_close() {
+    run_big_stack(|| {
+        let mut conn = TlsTcpConn::new();
+        assert_eq!(conn.http_req_len, 0);
+        assert!(conn.http_req_buf.iter().all(|&b| b == 0));
+
+        // Populate two pipelined HTTP requests (68 bytes).
+        let req =
+            b"GET /a HTTP/1.1\r\nHost: example\r\n\r\nGET /b HTTP/1.1\r\nHost: example\r\n\r\n";
+        let req_len = req.len();
+        conn.http_req_buf[..req_len].copy_from_slice(req);
+        conn.http_req_len = req_len;
+        conn.http_req_consumed = 34;
+
+        // Consume first request (34 bytes); remaining bytes shift left, [rem..16384] are all zero.
+        conn.consume_http_req(34);
+        let rem = req_len - 34;
+        assert_eq!(conn.http_req_len, rem);
+        assert_eq!(conn.http_req_consumed, 0);
+        assert_eq!(&conn.http_req_buf[..rem], &req[34..req_len]);
+        assert!(conn.http_req_buf[rem..].iter().all(|&b| b == 0));
+
+        // Consume remaining bytes; entire 16,384 B buffer is zero.
+        conn.consume_http_req(rem);
+        assert_eq!(conn.http_req_len, 0);
+        assert_eq!(conn.http_req_consumed, 0);
+        assert!(conn.http_req_buf.iter().all(|&b| b == 0));
+
+        // Populate active request bytes + non-zero rx_buf, then close_and_zeroize():
+        // http_req_buf is fully scrubbed while public rx_buf is left untouched with rx_len == 0.
+        let req2 = b"GET /secret-path HTTP/1.1\r\nHost: example\r\n\r\n";
+        conn.http_req_buf[..req2.len()].copy_from_slice(req2);
+        conn.http_req_len = req2.len();
+        conn.rx_buf[0] = 0x17;
+        conn.rx_len = 1;
+        conn.close_and_zeroize();
+        assert_eq!(conn.state, TCP_CLOSED);
+        assert_eq!(conn.rx_len, 0);
+        assert_eq!(conn.http_req_len, 0);
+        assert_eq!(conn.rx_buf[0], 0x17);
+        assert!(conn.http_req_buf.iter().all(|&b| b == 0));
+
+        // reset_and_zeroize() scrubs even when wf() tail-zero invariant was violated.
+        conn.http_req_buf[16383] = 0xaa;
+        conn.http_req_len = 0;
+        conn.reset_and_zeroize();
+        assert_eq!(conn.state, TCP_CLOSED);
+        assert_eq!(conn.http_req_len, 0);
+        assert!(conn.http_req_buf.iter().all(|&b| b == 0));
     });
 }

@@ -1,5 +1,5 @@
 use uws_content_format::Content;
-use uws_tls::aead::zeroize_32;
+use uws_tls::aead::{ct_barrier_u64, zeroize_32};
 use uws_tls::sha256::sha256;
 use vstd::prelude::*;
 
@@ -8,6 +8,7 @@ use crate::l2_l3::*;
 use crate::tcp::*;
 use crate::tls_conn::*;
 use crate::udp::*;
+use crate::virtio::{TX_OFFLOAD_CSUM, TX_OFFLOAD_TSO4, TX_OFFLOAD_TSO6, TxMeta};
 use crate::wire::*;
 
 verus! {
@@ -17,6 +18,348 @@ pub const PHASE_REQUESTING: u8 = 1;
 pub const PHASE_BOUND: u8 = 2;
 
 pub const MIN_TX_BUF_LEN: usize = 1514;
+
+/// Fair round-robin TX burst quantum for single-MSS frames (GSO records always use quantum `1`).
+pub const TX_RR_QUANTUM_MAX: u8 = 4;
+
+// `ConnMeta.flags` bit assignments.
+pub const CONN_FLAG_IS_V6: u8 = 1u8 << 0;
+pub const CONN_FLAG_RESP_READY: u8 = 1u8 << 1;
+pub const CONN_FLAG_FIN_SENT: u8 = 1u8 << 2;
+pub const CONN_FLAG_FIN_ACKED: u8 = 1u8 << 3;
+pub const CONN_FLAG_TX_LEN_NZ: u8 = 1u8 << 4;
+pub const CONN_FLAG_RX_LEN_NZ: u8 = 1u8 << 5;
+pub const CONN_FLAG_HTTP_REQ_NZ: u8 = 1u8 << 6;
+pub const CONN_FLAG_TX_PENDING: u8 = 1u8 << 7;
+
+/// Compact 32-byte L1-resident metadata summary mirroring one `TlsTcpConn` slot.
+/// All 128 entries occupy exactly `4,096 B` (1 page / 64 cache lines) inside `LIVE_NET.meta`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnMeta {
+    pub peer_ip6_prefix: [u8; 8], // 0..8
+    pub peer_ip4: [u8; 4],        // 8..12
+    pub peer_ip6_hash: u32,       // 12..16
+    pub peer_port: u16,           // 16..18
+    pub local_port: u16,          // 18..20
+    pub idle_ticks: u16,          // 20..22
+    pub cycle_age_ticks: u16,     // 22..24
+    pub state: u8,                // 24
+    pub tls_stage: u8,            // 25
+    pub flags: u8,                // 26
+    pub _pad: u8,                 // 27
+    pub peer_ip6_extra: u32,      // 28..32
+}
+
+impl ConnMeta {
+    #[inline]
+    pub const fn zeroed() -> (m: ConnMeta)
+        ensures
+            forall|k: int| 0 <= k < 8 ==> m.peer_ip6_prefix@[k] == 0u8,
+            forall|k: int| 0 <= k < 4 ==> m.peer_ip4@[k] == 0u8,
+            m.peer_ip6_hash == 0,
+            m.peer_port == 0,
+            m.local_port == 0,
+            m.idle_ticks == 0,
+            m.cycle_age_ticks == 0,
+            m.state == TCP_CLOSED,
+            m.tls_stage == TLS_STAGE_WAIT_CLIENT_HELLO,
+            m.flags == 0,
+    {
+        ConnMeta {
+            peer_ip6_prefix: [0u8; 8],
+            peer_ip4: [0u8; 4],
+            peer_ip6_hash: 0,
+            peer_port: 0,
+            local_port: 0,
+            idle_ticks: 0,
+            cycle_age_ticks: 0,
+            state: TCP_CLOSED,
+            tls_stage: TLS_STAGE_WAIT_CLIENT_HELLO,
+            flags: 0,
+            _pad: 0,
+            peer_ip6_extra: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_reclaimable(&self) -> bool {
+        self.state == TCP_CLOSED
+            || self.state == TCP_FIN_WAIT_2
+            || (self.flags & CONN_FLAG_FIN_ACKED) != 0
+    }
+
+    #[inline]
+    pub fn is_idle_keepalive(&self) -> bool {
+        self.state == TCP_ESTABLISHED
+            && self.tls_stage == TLS_STAGE_APP_DATA
+            && (self.flags
+                & (CONN_FLAG_RESP_READY
+                    | CONN_FLAG_TX_LEN_NZ
+                    | CONN_FLAG_RX_LEN_NZ
+                    | CONN_FLAG_HTTP_REQ_NZ))
+                == 0
+            && self.idle_ticks >= 1
+    }
+
+    #[inline]
+    pub fn is_stale_handshake(&self) -> bool {
+        (self.flags & CONN_FLAG_RESP_READY) == 0 && self.idle_ticks >= 3
+    }
+
+    #[inline]
+    pub fn is_stalled_conn(&self) -> bool {
+        self.idle_ticks >= 6 || self.cycle_age_ticks >= MAX_CYCLE_AGE_TICKS
+    }
+
+    #[inline]
+    pub fn is_incomplete_handshake(&self) -> bool {
+        !self.is_reclaimable()
+            && !(self.state == TCP_ESTABLISHED && self.tls_stage == TLS_STAGE_APP_DATA)
+    }
+
+    #[inline]
+    pub fn is_v6(&self) -> bool {
+        (self.flags & CONN_FLAG_IS_V6) != 0
+    }
+
+    #[inline]
+    pub fn prefix_v6_eq(&self, peer_ip6: &[u8; 16]) -> bool {
+        self.is_v6()
+            && self.peer_ip6_prefix[0] == peer_ip6[0]
+            && self.peer_ip6_prefix[1] == peer_ip6[1]
+            && self.peer_ip6_prefix[2] == peer_ip6[2]
+            && self.peer_ip6_prefix[3] == peer_ip6[3]
+            && self.peer_ip6_prefix[4] == peer_ip6[4]
+            && self.peer_ip6_prefix[5] == peer_ip6[5]
+            && self.peer_ip6_prefix[6] == peer_ip6[6]
+            && self.peer_ip6_prefix[7] == peer_ip6[7]
+    }
+
+    #[inline]
+    pub fn same_bucket(&self, other: &ConnMeta) -> bool {
+        let a_v6 = self.is_v6();
+        let b_v6 = other.is_v6();
+        if a_v6 != b_v6 {
+            return false;
+        }
+        if a_v6 {
+            self.peer_ip6_prefix[0] == other.peer_ip6_prefix[0]
+                && self.peer_ip6_prefix[1] == other.peer_ip6_prefix[1]
+                && self.peer_ip6_prefix[2] == other.peer_ip6_prefix[2]
+                && self.peer_ip6_prefix[3] == other.peer_ip6_prefix[3]
+                && self.peer_ip6_prefix[4] == other.peer_ip6_prefix[4]
+                && self.peer_ip6_prefix[5] == other.peer_ip6_prefix[5]
+                && self.peer_ip6_prefix[6] == other.peer_ip6_prefix[6]
+                && self.peer_ip6_prefix[7] == other.peer_ip6_prefix[7]
+        } else {
+            ipv4_eq(&self.peer_ip4, &other.peer_ip4)
+        }
+    }
+}
+
+pub open spec fn spec_bit_set(mask: u64, bit: int) -> bool {
+    ((mask >> (bit as u64)) & 1u64) != 0u64
+}
+
+pub open spec fn spec_bit_pair_set(lo: u64, hi: u64, idx: int) -> bool {
+    if idx < 64 {
+        spec_bit_set(lo, idx)
+    } else {
+        spec_bit_set(hi, idx - 64)
+    }
+}
+
+pub open spec fn spec_ip6_hash(peer_ip6: Seq<u8>, local_ip6: Seq<u8>) -> u32 {
+    spec_u32_be(peer_ip6, 8)
+        ^ spec_u32_be(peer_ip6, 12)
+        ^ spec_u32_be(local_ip6, 0)
+        ^ spec_u32_be(local_ip6, 4)
+        ^ spec_u32_be(local_ip6, 8)
+        ^ spec_u32_be(local_ip6, 12)
+}
+
+#[inline]
+fn compute_ip6_hash(peer_ip6: &[u8; 16], local_ip6: &[u8; 16]) -> (h: u32)
+    ensures
+        h == spec_ip6_hash(peer_ip6@, local_ip6@),
+{
+    let p2 = read_u32_be(peer_ip6, 8);
+    let p3 = read_u32_be(peer_ip6, 12);
+    let l0 = read_u32_be(local_ip6, 0);
+    let l1 = read_u32_be(local_ip6, 4);
+    let l2 = read_u32_be(local_ip6, 8);
+    let l3 = read_u32_be(local_ip6, 12);
+    p2 ^ p3 ^ l0 ^ l1 ^ l2 ^ l3
+}
+
+pub open spec fn spec_conn_active(c: &TlsTcpConn) -> bool {
+    c.state != TCP_CLOSED
+}
+
+pub open spec fn spec_conn_tx_pending(c: &TlsTcpConn) -> bool {
+    c.spec_can_emit_tx()
+}
+
+pub open spec fn spec_conn_flags(c: &TlsTcpConn) -> u8 {
+    (if c.peer_is_ipv6 { CONN_FLAG_IS_V6 } else { 0u8 })
+        | (if c.resp_ready { CONN_FLAG_RESP_READY } else { 0u8 })
+        | (if c.fin_sent { CONN_FLAG_FIN_SENT } else { 0u8 })
+        | (if c.fin_acked { CONN_FLAG_FIN_ACKED } else { 0u8 })
+        | (if c.tx_len != 0 { CONN_FLAG_TX_LEN_NZ } else { 0u8 })
+        | (if c.rx_len != 0 { CONN_FLAG_RX_LEN_NZ } else { 0u8 })
+        | (if c.http_req_len != 0 { CONN_FLAG_HTTP_REQ_NZ } else { 0u8 })
+        | (if spec_conn_tx_pending(c) { CONN_FLAG_TX_PENDING } else { 0u8 })
+}
+
+pub open spec fn spec_conn_meta_matches(m: &ConnMeta, c: &TlsTcpConn) -> bool {
+    &&& m.peer_ip6_prefix@ =~= c.peer_ip6@.subrange(0, 8)
+    &&& m.peer_ip4@ =~= c.peer_ip@
+    &&& m.peer_ip6_hash == spec_ip6_hash(c.peer_ip6@, c.local_ip6@)
+    &&& m.peer_port == c.peer_port
+    &&& m.local_port == c.local_port
+    &&& m.idle_ticks == c.idle_ticks
+    &&& m.cycle_age_ticks == c.cycle_age_ticks
+    &&& m.state == c.state
+    &&& m.tls_stage == c.tls_stage
+    &&& m.flags == spec_conn_flags(c)
+}
+
+proof fn lemma_spec_u32_be_zero(b: Seq<u8>, off: int)
+    requires
+        0 <= off,
+        off + 4 <= b.len(),
+        b[off] == 0u8,
+        b[off + 1] == 0u8,
+        b[off + 2] == 0u8,
+        b[off + 3] == 0u8,
+    ensures
+        spec_u32_be(b, off) == 0u32,
+{
+    assert((((0u8 as u32) << 24u32)
+        | ((0u8 as u32) << 16u32)
+        | ((0u8 as u32) << 8u32)
+        | (0u8 as u32)) == 0u32) by (bit_vector);
+}
+
+proof fn lemma_zero_bit_u64(b: u64)
+    requires
+        b < 64u64,
+    ensures
+        ((0u64 >> b) & 1u64) == 0u64,
+{
+    assert(((0u64 >> b) & 1u64) == 0u64) by (bit_vector)
+        requires
+            b < 64u64,
+    ;
+}
+
+#[inline]
+fn set_bit_u64(mask: u64, bit: usize, val: bool) -> (r: u64)
+    requires
+        bit < 64,
+    ensures
+        forall|b: int|
+            0 <= b < 64 ==> spec_bit_set(r, b) == (if b == bit as int {
+                val
+            } else {
+                spec_bit_set(mask, b)
+            }),
+{
+    let b_u64 = bit as u64;
+    let shifted = 1u64 << b_u64;
+    // Prevent LLVM from lowering `mask & !(1 << bit)` to `btr`, which is absent from `x86-ct`.
+    let r = if val {
+        mask | shifted
+    } else {
+        mask & ct_barrier_u64(!shifted)
+    };
+    proof {
+        assert forall|b: int| 0 <= b < 64 implies spec_bit_set(r, b) == (if b == bit as int {
+            val
+        } else {
+            spec_bit_set(mask, b)
+        }) by {
+            let b2 = b as u64;
+            if val {
+                assert((((mask | (1u64 << b_u64)) >> b2) & 1u64) != 0u64
+                    <==> (if b2 == b_u64 { true } else { ((mask >> b2) & 1u64) != 0u64 }))
+                    by (bit_vector)
+                    requires
+                        b_u64 < 64u64,
+                        b2 < 64u64,
+                ;
+            } else {
+                assert((((mask & !(1u64 << b_u64)) >> b2) & 1u64) != 0u64
+                    <==> (if b2 == b_u64 { false } else { ((mask >> b2) & 1u64) != 0u64 }))
+                    by (bit_vector)
+                    requires
+                        b_u64 < 64u64,
+                        b2 < 64u64,
+                ;
+            }
+        }
+    }
+    r
+}
+
+#[inline]
+fn test_bit_u64(mask: u64, bit: usize) -> (set: bool)
+    requires
+        bit < 64,
+    ensures
+        set == spec_bit_set(mask, bit as int),
+{
+    ((mask >> (bit as u64)) & 1u64) != 0u64
+}
+
+#[inline]
+fn build_conn_meta(c: &TlsTcpConn) -> (m: ConnMeta)
+    requires
+        c.wf(),
+    ensures
+        spec_conn_meta_matches(&m, c),
+{
+    let prefix = [
+        c.peer_ip6[0],
+        c.peer_ip6[1],
+        c.peer_ip6[2],
+        c.peer_ip6[3],
+        c.peer_ip6[4],
+        c.peer_ip6[5],
+        c.peer_ip6[6],
+        c.peer_ip6[7],
+    ];
+    let hash = compute_ip6_hash(&c.peer_ip6, &c.local_ip6);
+    let tx_pending = c.can_emit_tx();
+    let f0 = if c.peer_is_ipv6 { CONN_FLAG_IS_V6 } else { 0u8 };
+    let f1 = if c.resp_ready { CONN_FLAG_RESP_READY } else { 0u8 };
+    let f2 = if c.fin_sent { CONN_FLAG_FIN_SENT } else { 0u8 };
+    let f3 = if c.fin_acked { CONN_FLAG_FIN_ACKED } else { 0u8 };
+    let f4 = if c.tx_len != 0 { CONN_FLAG_TX_LEN_NZ } else { 0u8 };
+    let f5 = if c.rx_len != 0 { CONN_FLAG_RX_LEN_NZ } else { 0u8 };
+    let f6 = if c.http_req_len != 0 { CONN_FLAG_HTTP_REQ_NZ } else { 0u8 };
+    let f7 = if tx_pending { CONN_FLAG_TX_PENDING } else { 0u8 };
+    let flags = f0 | f1 | f2 | f3 | f4 | f5 | f6 | f7;
+    let m = ConnMeta {
+        peer_ip6_prefix: prefix,
+        peer_ip4: c.peer_ip,
+        peer_ip6_hash: hash,
+        peer_port: c.peer_port,
+        local_port: c.local_port,
+        idle_ticks: c.idle_ticks,
+        cycle_age_ticks: c.cycle_age_ticks,
+        state: c.state,
+        tls_stage: c.tls_stage,
+        flags,
+        _pad: 0,
+        peer_ip6_extra: 0,
+    };
+    proof {
+        assert(prefix@ =~= c.peer_ip6@.subrange(0, 8));
+    }
+    m
+}
 
 /// Maximum active incomplete-handshake (non-`app_established`) TLS slots a single `/32`
 /// source IP may occupy before new SYN-cookie completions recycle that IP's own oldest slot.
@@ -67,6 +410,17 @@ pub struct NetState {
     pub allow_plaintext_http: bool,
     pub dhcp_lease_gen: u8,
     pub ipv6: Ipv6NetState,
+    // Compact L1-resident connection metadata & bitmasks (appended inside `LIVE_NET.meta`
+    // so `isn_secret`, `LIVE_NET.tls`, and `LIVE_NET.tcp` offsets remain 100% unchanged).
+    pub conn_meta: [ConnMeta; TLS_POOL_SIZE],
+    pub active_lo: u64,
+    pub active_hi: u64,
+    pub tx_pending_lo: u64,
+    pub tx_pending_hi: u64,
+    pub tx_rr_quantum: u8,
+    pub tx_offload_flags: u8,
+    pub _meta_pad: [u8; 6],
+    pub last_tx_meta: TxMeta,
 }
 
 impl NetState {
@@ -76,6 +430,17 @@ impl NetState {
         &&& self.active_tx_slot < TLS_POOL_SIZE
         &&& self.ipv6.wf()
         &&& forall|i: int| 0 <= i < TLS_POOL_SIZE ==> (#[trigger] self.tls@[i]).wf()
+        &&& forall|i: int|
+            0 <= i < TLS_POOL_SIZE
+                ==> spec_conn_meta_matches(&#[trigger] self.conn_meta@[i], &self.tls@[i])
+        &&& forall|i: int|
+            0 <= i < TLS_POOL_SIZE
+                ==> spec_bit_pair_set(self.active_lo, self.active_hi, i)
+                    == spec_conn_active(&#[trigger] self.tls@[i])
+        &&& forall|i: int|
+            0 <= i < TLS_POOL_SIZE
+                ==> spec_bit_pair_set(self.tx_pending_lo, self.tx_pending_hi, i)
+                    == spec_conn_tx_pending(&#[trigger] self.tls@[i])
     }
 
     /// All-zero compile-time initializer suitable for static `.bss` placement (`0` stack bytes).
@@ -84,7 +449,7 @@ impl NetState {
             s.wf(),
             s.phase == PHASE_DISCOVERING,
     {
-        NetState {
+        let s = NetState {
             isn_secret: [0u8; 32],
             active_tx_slot: 0,
             tls_rr: 0,
@@ -117,7 +482,59 @@ impl NetState {
             allow_plaintext_http: false,
             dhcp_lease_gen: 0,
             ipv6: Ipv6NetState::zeroed(),
+            conn_meta: [ConnMeta::zeroed(); TLS_POOL_SIZE],
+            active_lo: 0,
+            active_hi: 0,
+            tx_pending_lo: 0,
+            tx_pending_hi: 0,
+            tx_rr_quantum: 0,
+            tx_offload_flags: 0,
+            _meta_pad: [0u8; 6],
+            last_tx_meta: TxMeta::plain(),
+        };
+        proof {
+            assert forall|i: int|
+                0 <= i < TLS_POOL_SIZE
+                implies spec_conn_meta_matches(&#[trigger] s.conn_meta@[i], &s.tls@[i]) by {
+                assert(s.conn_meta@[i].peer_ip6_prefix@ =~= s.tls@[i].peer_ip6@.subrange(0, 8));
+                assert(s.conn_meta@[i].peer_ip4@ =~= s.tls@[i].peer_ip@);
+                assert(spec_ip6_hash(s.tls@[i].peer_ip6@, s.tls@[i].local_ip6@) == 0u32) by {
+                    lemma_spec_u32_be_zero(s.tls@[i].peer_ip6@, 8);
+                    lemma_spec_u32_be_zero(s.tls@[i].peer_ip6@, 12);
+                    lemma_spec_u32_be_zero(s.tls@[i].local_ip6@, 0);
+                    lemma_spec_u32_be_zero(s.tls@[i].local_ip6@, 4);
+                    lemma_spec_u32_be_zero(s.tls@[i].local_ip6@, 8);
+                    lemma_spec_u32_be_zero(s.tls@[i].local_ip6@, 12);
+                    assert((((((0u32 ^ 0u32) ^ 0u32) ^ 0u32) ^ 0u32) ^ 0u32) == 0u32)
+                        by (bit_vector);
+                }
+                assert(spec_conn_flags(&s.tls@[i]) == 0u8) by {
+                    assert((((((((0u8 | 0u8) | 0u8) | 0u8) | 0u8) | 0u8) | 0u8) | 0u8) == 0u8)
+                        by (bit_vector);
+                }
+            }
+            assert forall|i: int|
+                0 <= i < TLS_POOL_SIZE
+                implies spec_bit_pair_set(s.active_lo, s.active_hi, i)
+                    == spec_conn_active(&#[trigger] s.tls@[i]) by {
+                if i < 64 {
+                    lemma_zero_bit_u64(i as u64);
+                } else {
+                    lemma_zero_bit_u64((i - 64) as u64);
+                }
+            }
+            assert forall|i: int|
+                0 <= i < TLS_POOL_SIZE
+                implies spec_bit_pair_set(s.tx_pending_lo, s.tx_pending_hi, i)
+                    == spec_conn_tx_pending(&#[trigger] s.tls@[i]) by {
+                if i < 64 {
+                    lemma_zero_bit_u64(i as u64);
+                } else {
+                    lemma_zero_bit_u64((i - 64) as u64);
+                }
+            }
         }
+        s
     }
 
     /// Re-initialize an existing `NetState` (e.g. `.bss` `LIVE_NET`) in place without
@@ -173,6 +590,12 @@ impl NetState {
         self.dhcp_lease_secs = 0;
         self.dhcp_lease_gen = 0;
         self.ipv6 = Ipv6NetState::new(&mac, xid);
+        self.active_lo = 0;
+        self.active_hi = 0;
+        self.tx_pending_lo = 0;
+        self.tx_pending_hi = 0;
+        self.tx_rr_quantum = 0;
+        self.last_tx_meta = TxMeta::plain();
 
         let mut i: usize = 0;
         while i < TLS_POOL_SIZE
@@ -185,20 +608,54 @@ impl NetState {
                 self.phase == PHASE_DISCOVERING,
                 self.mac@ =~= mac@,
                 self.xid == xid,
+                self.active_lo == 0,
+                self.active_hi == 0,
+                self.tx_pending_lo == 0,
+                self.tx_pending_hi == 0,
                 forall|j: int| 0 <= j < i ==> (#[trigger] self.tls@[j]).wf(),
+                forall|j: int|
+                    0 <= j < i
+                        ==> spec_conn_meta_matches(&#[trigger] self.conn_meta@[j], &self.tls@[j]),
+                forall|j: int| 0 <= j < i ==> !spec_conn_active(&#[trigger] self.tls@[j]),
+                forall|j: int| 0 <= j < i ==> !spec_conn_tx_pending(&#[trigger] self.tls@[j]),
             decreases TLS_POOL_SIZE - i,
         {
             let ghost prev_tls = self.tls@;
-            self.tls[i].close_and_zeroize();
+            let ghost prev_meta = self.conn_meta@;
+            self.tls[i].reset_and_zeroize();
             self.tls[i].local_port = HTTPS_PORT;
+            let m = build_conn_meta(&self.tls[i]);
+            self.conn_meta[i] = m;
             proof {
-                assert forall|j: int| 0 <= j < i + 1 implies (#[trigger] self.tls@[j]).wf() by {
+                assert forall|j: int| 0 <= j < i + 1 implies (
+                    (#[trigger] self.tls@[j]).wf()
+                    && spec_conn_meta_matches(&self.conn_meta@[j], &self.tls@[j])
+                    && !spec_conn_active(&self.tls@[j])
+                    && !spec_conn_tx_pending(&self.tls@[j])
+                ) by {
                     if j < i as int {
                         assert((prev_tls[j]).wf());
+                        assert(spec_conn_meta_matches(&prev_meta[j], &prev_tls[j]));
                     }
                 }
             }
             i += 1;
+        }
+        proof {
+            assert forall|i: int| 0 <= i < TLS_POOL_SIZE implies (
+                spec_bit_pair_set(self.active_lo, self.active_hi, i)
+                    == spec_conn_active(&#[trigger] self.tls@[i])
+                && spec_bit_pair_set(self.tx_pending_lo, self.tx_pending_hi, i)
+                    == spec_conn_tx_pending(&self.tls@[i])
+            ) by {
+                assert(!spec_bit_pair_set(0u64, 0u64, i)) by {
+                    if i < 64 {
+                        lemma_zero_bit_u64(i as u64);
+                    } else {
+                        lemma_zero_bit_u64((i - 64) as u64);
+                    }
+                }
+            }
         }
     }
 
@@ -222,7 +679,9 @@ impl NetState {
         seed_in[12] = 0x73;
         let default_secret = sha256(&seed_in);
         let ipv6 = Ipv6NetState::new(&mac, xid);
-        NetState {
+        let mut default_meta = ConnMeta::zeroed();
+        default_meta.local_port = HTTPS_PORT;
+        let s = NetState {
             isn_secret: default_secret,
             active_tx_slot: 0,
             tls_rr: 0,
@@ -255,7 +714,260 @@ impl NetState {
             allow_plaintext_http: true,
             dhcp_lease_gen: 0,
             ipv6,
+            conn_meta: [default_meta; TLS_POOL_SIZE],
+            active_lo: 0,
+            active_hi: 0,
+            tx_pending_lo: 0,
+            tx_pending_hi: 0,
+            tx_rr_quantum: 0,
+            tx_offload_flags: 0,
+            _meta_pad: [0u8; 6],
+            last_tx_meta: TxMeta::plain(),
+        };
+        proof {
+            assert forall|i: int|
+                0 <= i < TLS_POOL_SIZE
+                implies spec_conn_meta_matches(&#[trigger] s.conn_meta@[i], &s.tls@[i]) by {
+                assert(s.conn_meta@[i].peer_ip6_prefix@ =~= s.tls@[i].peer_ip6@.subrange(0, 8));
+                assert(s.conn_meta@[i].peer_ip4@ =~= s.tls@[i].peer_ip@);
+                assert(spec_ip6_hash(s.tls@[i].peer_ip6@, s.tls@[i].local_ip6@) == 0u32) by {
+                    lemma_spec_u32_be_zero(s.tls@[i].peer_ip6@, 8);
+                    lemma_spec_u32_be_zero(s.tls@[i].peer_ip6@, 12);
+                    lemma_spec_u32_be_zero(s.tls@[i].local_ip6@, 0);
+                    lemma_spec_u32_be_zero(s.tls@[i].local_ip6@, 4);
+                    lemma_spec_u32_be_zero(s.tls@[i].local_ip6@, 8);
+                    lemma_spec_u32_be_zero(s.tls@[i].local_ip6@, 12);
+                    assert((((((0u32 ^ 0u32) ^ 0u32) ^ 0u32) ^ 0u32) ^ 0u32) == 0u32)
+                        by (bit_vector);
+                }
+                assert(spec_conn_flags(&s.tls@[i]) == 0u8) by {
+                    assert((((((((0u8 | 0u8) | 0u8) | 0u8) | 0u8) | 0u8) | 0u8) | 0u8) == 0u8)
+                        by (bit_vector);
+                }
+            }
+            assert forall|i: int|
+                0 <= i < TLS_POOL_SIZE
+                implies spec_bit_pair_set(s.active_lo, s.active_hi, i)
+                    == spec_conn_active(&#[trigger] s.tls@[i]) by {
+                if i < 64 {
+                    lemma_zero_bit_u64(i as u64);
+                } else {
+                    lemma_zero_bit_u64((i - 64) as u64);
+                }
+            }
+            assert forall|i: int|
+                0 <= i < TLS_POOL_SIZE
+                implies spec_bit_pair_set(s.tx_pending_lo, s.tx_pending_hi, i)
+                    == spec_conn_tx_pending(&#[trigger] s.tls@[i]) by {
+                if i < 64 {
+                    lemma_zero_bit_u64(i as u64);
+                } else {
+                    lemma_zero_bit_u64((i - 64) as u64);
+                }
+            }
         }
+        s
+    }
+
+    /// Synchronize `conn_meta[idx]` and the `active`/`tx_pending` bitmasks from `tls[idx]`.
+    #[inline]
+    fn sync_conn_meta(&mut self, idx: usize)
+        requires
+            idx < TLS_POOL_SIZE,
+            old(self).tcp0.wf(),
+            old(self).tcp1.wf(),
+            old(self).active_tx_slot < TLS_POOL_SIZE,
+            old(self).ipv6.wf(),
+            forall|j: int| 0 <= j < TLS_POOL_SIZE ==> (#[trigger] old(self).tls@[j]).wf(),
+            forall|j: int|
+                0 <= j < TLS_POOL_SIZE && j != idx as int
+                    ==> spec_conn_meta_matches(&#[trigger] old(self).conn_meta@[j], &old(self).tls@[j]),
+            forall|j: int|
+                0 <= j < TLS_POOL_SIZE && j != idx as int
+                    ==> spec_bit_pair_set(old(self).active_lo, old(self).active_hi, j)
+                        == spec_conn_active(&#[trigger] old(self).tls@[j]),
+            forall|j: int|
+                0 <= j < TLS_POOL_SIZE && j != idx as int
+                    ==> spec_bit_pair_set(old(self).tx_pending_lo, old(self).tx_pending_hi, j)
+                        == spec_conn_tx_pending(&#[trigger] old(self).tls@[j]),
+        ensures
+            final(self).wf(),
+            final(self).tls@ == old(self).tls@,
+            final(self).last_tx_meta == old(self).last_tx_meta,
+            final(self).tx_offload_flags == old(self).tx_offload_flags,
+            final(self).tx_rr_quantum == old(self).tx_rr_quantum,
+            final(self).active_tx_slot == old(self).active_tx_slot,
+            final(self).tls_rr == old(self).tls_rr,
+            final(self).mac == old(self).mac,
+            final(self).ip == old(self).ip,
+            final(self).ip_id == old(self).ip_id,
+    {
+        let m = build_conn_meta(&self.tls[idx]);
+        let is_active = m.state != TCP_CLOSED;
+        let is_tx_pending = (m.flags & CONN_FLAG_TX_PENDING) != 0;
+        self.conn_meta[idx] = m;
+        if idx < 64 {
+            self.active_lo = set_bit_u64(self.active_lo, idx, is_active);
+            self.tx_pending_lo = set_bit_u64(self.tx_pending_lo, idx, is_tx_pending);
+        } else {
+            let hi_bit = idx - 64;
+            self.active_hi = set_bit_u64(self.active_hi, hi_bit, is_active);
+            self.tx_pending_hi = set_bit_u64(self.tx_pending_hi, hi_bit, is_tx_pending);
+        }
+        proof {
+            let c = &self.tls@[idx as int];
+            let f0 = c.peer_is_ipv6;
+            let f1 = c.resp_ready;
+            let f2 = c.fin_sent;
+            let f3 = c.fin_acked;
+            let f4 = c.tx_len != 0;
+            let f5 = c.rx_len != 0;
+            let f6 = c.http_req_len != 0;
+            let f7 = spec_conn_tx_pending(c);
+            let fl = m.flags;
+            assert(((fl & CONN_FLAG_TX_PENDING) != 0u8) <==> f7) by (bit_vector)
+                requires
+                    fl == ((if f0 { CONN_FLAG_IS_V6 } else { 0u8 })
+                        | (if f1 { CONN_FLAG_RESP_READY } else { 0u8 })
+                        | (if f2 { CONN_FLAG_FIN_SENT } else { 0u8 })
+                        | (if f3 { CONN_FLAG_FIN_ACKED } else { 0u8 })
+                        | (if f4 { CONN_FLAG_TX_LEN_NZ } else { 0u8 })
+                        | (if f5 { CONN_FLAG_RX_LEN_NZ } else { 0u8 })
+                        | (if f6 { CONN_FLAG_HTTP_REQ_NZ } else { 0u8 })
+                        | (if f7 { CONN_FLAG_TX_PENDING } else { 0u8 })),
+            ;
+            assert forall|j: int| 0 <= j < TLS_POOL_SIZE implies (
+                spec_conn_meta_matches(&#[trigger] self.conn_meta@[j], &self.tls@[j])
+                && spec_bit_pair_set(self.active_lo, self.active_hi, j)
+                    == spec_conn_active(&self.tls@[j])
+                && spec_bit_pair_set(self.tx_pending_lo, self.tx_pending_hi, j)
+                    == spec_conn_tx_pending(&self.tls@[j])
+            ) by {
+                if j != idx as int {
+                    assert(self.conn_meta@[j] == old(self).conn_meta@[j]);
+                    assert(self.tls@[j] == old(self).tls@[j]);
+                    assert(spec_conn_meta_matches(&old(self).conn_meta@[j], &old(self).tls@[j]));
+                    assert(spec_bit_pair_set(old(self).active_lo, old(self).active_hi, j)
+                        == spec_conn_active(&old(self).tls@[j]));
+                    assert(spec_bit_pair_set(old(self).tx_pending_lo, old(self).tx_pending_hi, j)
+                        == spec_conn_tx_pending(&old(self).tls@[j]));
+                } else {
+                    assert(self.conn_meta@[j] == m);
+                    assert(spec_conn_meta_matches(&m, &self.tls@[idx as int]));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_active_mask(&self, idx: usize) -> (set: bool)
+        requires
+            self.wf(),
+            idx < TLS_POOL_SIZE,
+        ensures
+            set == spec_conn_active(&self.tls@[idx as int]),
+    {
+        proof {
+            assert(spec_bit_pair_set(self.active_lo, self.active_hi, idx as int)
+                == spec_conn_active(&self.tls@[idx as int]));
+        }
+        if idx < 64 {
+            test_bit_u64(self.active_lo, idx)
+        } else {
+            test_bit_u64(self.active_hi, idx - 64)
+        }
+    }
+
+    #[inline]
+    fn is_tx_pending_mask(&self, idx: usize) -> (set: bool)
+        requires
+            self.wf(),
+            idx < TLS_POOL_SIZE,
+        ensures
+            set == spec_conn_tx_pending(&self.tls@[idx as int]),
+    {
+        proof {
+            assert(spec_bit_pair_set(self.tx_pending_lo, self.tx_pending_hi, idx as int)
+                == spec_conn_tx_pending(&self.tls@[idx as int]));
+        }
+        if idx < 64 {
+            test_bit_u64(self.tx_pending_lo, idx)
+        } else {
+            test_bit_u64(self.tx_pending_hi, idx - 64)
+        }
+    }
+
+    /// Configure negotiated Virtio-net TX offload flags (`TX_OFFLOAD_CSUM | TSO4 | TSO6`).
+    /// Clears `TSO4`/`TSO6` if `TX_OFFLOAD_CSUM` is absent.
+    #[inline]
+    pub fn set_tx_offload_flags(&mut self, flags: u8)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        if (flags & TX_OFFLOAD_CSUM) == 0 {
+            self.tx_offload_flags = 0;
+        } else {
+            self.tx_offload_flags = flags & (TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4 | TX_OFFLOAD_TSO6);
+        }
+    }
+
+    /// Clear `conn_meta`, `active_{lo,hi}`, `tx_pending_{lo,hi}`, `tx_rr_quantum`, and
+    /// `last_tx_meta` after bulk-scrubbing all `LIVE_NET.tls` slots before `serve_loop`.
+    /// Preserves `tx_offload_flags`.
+    pub fn reset_conn_meta(&mut self) {
+        self.active_lo = 0;
+        self.active_hi = 0;
+        self.tx_pending_lo = 0;
+        self.tx_pending_hi = 0;
+        self.tx_rr_quantum = 0;
+        self.last_tx_meta = TxMeta::plain();
+        let mut i: usize = 0;
+        while i < TLS_POOL_SIZE
+            invariant
+                0 <= i <= TLS_POOL_SIZE,
+            decreases TLS_POOL_SIZE - i,
+        {
+            self.conn_meta[i] = ConnMeta::zeroed();
+            i += 1;
+        }
+    }
+
+    /// Test helper: rebuild `conn_meta[0..128]` and `active`/`tx_pending` bitmasks after
+    /// direct unit-test mutations to `self.tls[i]`.
+    #[cfg(test)]
+    pub fn rebuild_conn_meta(&mut self) {
+        let mut alo: u64 = 0;
+        let mut ahi: u64 = 0;
+        let mut tlo: u64 = 0;
+        let mut thi: u64 = 0;
+        for i in 0..TLS_POOL_SIZE {
+            let m = build_conn_meta(&self.tls[i]);
+            let is_active = m.state != TCP_CLOSED;
+            let is_tx = (m.flags & CONN_FLAG_TX_PENDING) != 0;
+            self.conn_meta[i] = m;
+            if i < 64 {
+                if is_active {
+                    alo |= 1u64 << i;
+                }
+                if is_tx {
+                    tlo |= 1u64 << i;
+                }
+            } else {
+                let b = i - 64;
+                if is_active {
+                    ahi |= 1u64 << b;
+                }
+                if is_tx {
+                    thi |= 1u64 << b;
+                }
+            }
+        }
+        self.active_lo = alo;
+        self.active_hi = ahi;
+        self.tx_pending_lo = tlo;
+        self.tx_pending_hi = thi;
     }
 
     /// Configure the IPv6 address prefix length (clamped to `64..=128`).
@@ -433,17 +1145,48 @@ impl NetState {
         ensures
             res matches Some(idx) ==> idx < TLS_POOL_SIZE,
     {
-        let mut i: usize = 0;
-        while i < TLS_POOL_SIZE
+        if self.active_lo == 0 && self.active_hi == 0 {
+            return None;
+        }
+        let mut half: usize = 0;
+        while half < 2
             invariant
-                0 <= i <= TLS_POOL_SIZE,
+                0 <= half <= 2,
                 self.wf(),
-            decreases TLS_POOL_SIZE - i,
+            decreases 2 - half,
         {
-            if self.tls[i].matches_peer(peer_ip, peer_port, local_port) {
-                return Some(i);
+            let mask = if half == 0 {
+                self.active_lo
+            } else {
+                self.active_hi
+            };
+            if mask != 0 {
+                let base = half * 64;
+                let mut bit: usize = 0;
+                while bit < 64
+                    invariant
+                        0 <= bit <= 64,
+                        half < 2,
+                        base == half * 64,
+                        self.wf(),
+                    decreases 64 - bit,
+                {
+                    if test_bit_u64(mask, bit) {
+                        let i = base + bit;
+                        let m = &self.conn_meta[i];
+                        if m.state != TCP_CLOSED
+                            && !m.is_v6()
+                            && m.peer_port == peer_port
+                            && m.local_port == local_port
+                            && ipv4_eq(&m.peer_ip4, peer_ip)
+                        {
+                            return Some(i);
+                        }
+                    }
+                    bit += 1;
+                }
             }
-            i += 1;
+            half += 1;
         }
         None
     }
@@ -454,25 +1197,16 @@ impl NetState {
             self.wf(),
             idx < TLS_POOL_SIZE,
     {
+        let m = &self.conn_meta[idx];
         if pass == 0 {
-            self.tls[idx].is_reclaimable()
+            m.is_reclaimable()
         } else if pass == 1 {
-            self.tls[idx].is_idle_keepalive()
+            m.is_idle_keepalive()
         } else if pass == 2 {
-            self.tls[idx].is_stale_handshake()
+            m.is_stale_handshake()
         } else {
-            self.tls[idx].is_stalled_conn()
+            m.is_stalled_conn()
         }
-    }
-
-    #[inline]
-    fn tls_slot_is_incomplete_handshake(&self, idx: usize) -> (ok: bool)
-        requires
-            self.wf(),
-            idx < TLS_POOL_SIZE,
-    {
-        let c = &self.tls[idx];
-        !c.is_reclaimable() && !(c.state == TCP_ESTABLISHED && c.tls_stage == TLS_STAGE_APP_DATA)
     }
 
     pub(crate) fn find_matching_tls_slot_v6(
@@ -487,44 +1221,56 @@ impl NetState {
         ensures
             res matches Some(idx) ==> idx < TLS_POOL_SIZE,
     {
-        let mut i: usize = 0;
-        while i < TLS_POOL_SIZE
+        if self.active_lo == 0 && self.active_hi == 0 {
+            return None;
+        }
+        let target_hash = compute_ip6_hash(peer_ip, local_ip);
+        let mut half: usize = 0;
+        while half < 2
             invariant
-                0 <= i <= TLS_POOL_SIZE,
+                0 <= half <= 2,
                 self.wf(),
-            decreases TLS_POOL_SIZE - i,
+            decreases 2 - half,
         {
-            if self.tls[i].matches_peer_v6(peer_ip, local_ip, peer_port, local_port) {
-                return Some(i);
+            let mask = if half == 0 {
+                self.active_lo
+            } else {
+                self.active_hi
+            };
+            if mask != 0 {
+                let base = half * 64;
+                let mut bit: usize = 0;
+                while bit < 64
+                    invariant
+                        0 <= bit <= 64,
+                        half < 2,
+                        base == half * 64,
+                        self.wf(),
+                    decreases 64 - bit,
+                {
+                    if test_bit_u64(mask, bit) {
+                        let i = base + bit;
+                        let m = &self.conn_meta[i];
+                        if m.state != TCP_CLOSED
+                            && m.is_v6()
+                            && m.peer_port == peer_port
+                            && m.local_port == local_port
+                            && m.peer_ip6_hash == target_hash
+                            && m.prefix_v6_eq(peer_ip)
+                        {
+                            // Full 128-bit verification in `tls[i]` only on hash + prefix hit.
+                            if self.tls[i].matches_peer_v6(peer_ip, local_ip, peer_port, local_port)
+                            {
+                                return Some(i);
+                            }
+                        }
+                    }
+                    bit += 1;
+                }
             }
-            i += 1;
+            half += 1;
         }
         None
-    }
-
-    #[inline]
-    fn tls_slot_same_prefix_v6(slot: &TlsTcpConn, peer_ip6: &[u8; 16]) -> bool {
-        slot.peer_is_ipv6
-            && slot.peer_ip6[0] == peer_ip6[0]
-            && slot.peer_ip6[1] == peer_ip6[1]
-            && slot.peer_ip6[2] == peer_ip6[2]
-            && slot.peer_ip6[3] == peer_ip6[3]
-            && slot.peer_ip6[4] == peer_ip6[4]
-            && slot.peer_ip6[5] == peer_ip6[5]
-            && slot.peer_ip6[6] == peer_ip6[6]
-            && slot.peer_ip6[7] == peer_ip6[7]
-    }
-
-    #[inline]
-    fn tls_slot_same_bucket(a: &TlsTcpConn, b: &TlsTcpConn) -> bool {
-        if a.peer_is_ipv6 != b.peer_is_ipv6 {
-            return false;
-        }
-        if a.peer_is_ipv6 {
-            Self::tls_slot_same_prefix_v6(a, &b.peer_ip6)
-        } else {
-            ipv4_eq(&a.peer_ip, &b.peer_ip)
-        }
     }
 
     #[inline(never)]
@@ -552,14 +1298,15 @@ impl NetState {
                 self.wf(),
             decreases TLS_POOL_SIZE - i,
         {
+            let m = &self.conn_meta[i];
             let matches = if is_v6 {
-                Self::tls_slot_same_prefix_v6(&self.tls[i], peer_ip6)
+                m.prefix_v6_eq(peer_ip6)
             } else {
-                !self.tls[i].peer_is_ipv6 && ipv4_eq(&self.tls[i].peer_ip, peer_ip4)
+                !m.is_v6() && ipv4_eq(&m.peer_ip4, peer_ip4)
             };
-            if !self.tls[i].is_reclaimable() && matches {
-                let cyc = self.tls[i].cycle_age_ticks;
-                let idl = self.tls[i].idle_ticks;
+            if !m.is_reclaimable() && matches {
+                let cyc = m.cycle_age_ticks;
+                let idl = m.idle_ticks;
                 if peer_oldest_idx == TLS_POOL_SIZE
                     || cyc > peer_oldest_cycle
                     || (cyc == peer_oldest_cycle && idl > peer_oldest_idle)
@@ -588,7 +1335,8 @@ impl NetState {
                 self.wf(),
             decreases TLS_POOL_SIZE - outer,
         {
-            if !self.tls[outer].is_reclaimable() {
+            let mo = &self.conn_meta[outer];
+            if !mo.is_reclaimable() {
                 let mut ip_count: usize = 0;
                 let mut inner: usize = 0;
                 while inner < TLS_POOL_SIZE
@@ -599,16 +1347,15 @@ impl NetState {
                         self.wf(),
                     decreases TLS_POOL_SIZE - inner,
                 {
-                    if !self.tls[inner].is_reclaimable()
-                        && Self::tls_slot_same_bucket(&self.tls[inner], &self.tls[outer])
-                    {
+                    let mi = &self.conn_meta[inner];
+                    if !mi.is_reclaimable() && mi.same_bucket(mo) {
                         ip_count += 1;
                     }
                     inner += 1;
                 }
                 if ip_count > MAX_FAIR_SHARE_SLOTS_PER_IP {
-                    let cyc = self.tls[outer].cycle_age_ticks;
-                    let idl = self.tls[outer].idle_ticks;
+                    let cyc = mo.cycle_age_ticks;
+                    let idl = mo.idle_ticks;
                     if best_idx == TLS_POOL_SIZE
                         || ip_count > best_count
                         || (ip_count == best_count
@@ -650,12 +1397,10 @@ impl NetState {
                 self.wf(),
             decreases TLS_POOL_SIZE - i,
         {
-            if self.tls_slot_is_incomplete_handshake(i)
-                && !self.tls[i].peer_is_ipv6
-                && ipv4_eq(&self.tls[i].peer_ip, peer_ip)
-            {
-                let cyc = self.tls[i].cycle_age_ticks;
-                let ticks = self.tls[i].idle_ticks;
+            let m = &self.conn_meta[i];
+            if m.is_incomplete_handshake() && !m.is_v6() && ipv4_eq(&m.peer_ip4, peer_ip) {
+                let cyc = m.cycle_age_ticks;
+                let ticks = m.idle_ticks;
                 if oldest_idx == TLS_POOL_SIZE
                     || cyc > oldest_cycle
                     || (cyc == oldest_cycle && ticks > oldest_ticks)
@@ -701,11 +1446,10 @@ impl NetState {
                 self.wf(),
             decreases TLS_POOL_SIZE - i,
         {
-            if self.tls_slot_is_incomplete_handshake(i)
-                && Self::tls_slot_same_prefix_v6(&self.tls[i], peer_ip6)
-            {
-                let cyc = self.tls[i].cycle_age_ticks;
-                let ticks = self.tls[i].idle_ticks;
+            let m = &self.conn_meta[i];
+            if m.is_incomplete_handshake() && m.prefix_v6_eq(peer_ip6) {
+                let cyc = m.cycle_age_ticks;
+                let ticks = m.idle_ticks;
                 if oldest_idx == TLS_POOL_SIZE
                     || cyc > oldest_cycle
                     || (cyc == oldest_cycle && ticks > oldest_ticks)
@@ -760,7 +1504,8 @@ impl NetState {
         None
     }
 
-    fn tls_close_slot(&mut self, idx: usize)
+    #[inline(always)]
+    pub(crate) fn tls_close_slot(&mut self, idx: usize)
         requires
             old(self).wf(),
             idx < TLS_POOL_SIZE,
@@ -775,9 +1520,10 @@ impl NetState {
                 }
             }
         }
+        self.sync_conn_meta(idx);
     }
 
-    fn tls_accept_cookie_slot(
+    pub(crate) fn tls_accept_cookie_slot(
         &mut self,
         idx: usize,
         peer_mac: &[u8; 6],
@@ -810,6 +1556,7 @@ impl NetState {
                 }
             }
         }
+        self.sync_conn_meta(idx);
     }
 
     fn tls_accept_cookie_slot_v6(
@@ -847,6 +1594,7 @@ impl NetState {
                 }
             }
         }
+        self.sync_conn_meta(idx);
     }
 
     #[inline]
@@ -861,6 +1609,69 @@ impl NetState {
             Some(self.ipv6.router_mac)
         } else {
             None
+        }
+    }
+
+    #[inline(never)]
+    fn tls_post_handle_slot(
+        &mut self,
+        idx: usize,
+        status: u16,
+        planned: bool,
+        hs_started: bool,
+        hs_resumed: bool,
+        meta: TxMeta,
+    )
+        requires
+            idx < TLS_POOL_SIZE,
+            old(self).tcp0.wf(),
+            old(self).tcp1.wf(),
+            old(self).active_tx_slot < TLS_POOL_SIZE,
+            old(self).ipv6.wf(),
+            forall|j: int| 0 <= j < TLS_POOL_SIZE ==> (#[trigger] old(self).tls@[j]).wf(),
+            forall|j: int|
+                0 <= j < TLS_POOL_SIZE && j != idx as int
+                    ==> spec_conn_meta_matches(&#[trigger] old(self).conn_meta@[j], &old(self).tls@[j]),
+            forall|j: int|
+                0 <= j < TLS_POOL_SIZE && j != idx as int
+                    ==> spec_bit_pair_set(old(self).active_lo, old(self).active_hi, j)
+                        == spec_conn_active(&#[trigger] old(self).tls@[j]),
+            forall|j: int|
+                0 <= j < TLS_POOL_SIZE && j != idx as int
+                    ==> spec_bit_pair_set(old(self).tx_pending_lo, old(self).tx_pending_hi, j)
+                        == spec_conn_tx_pending(&#[trigger] old(self).tls@[j]),
+        ensures
+            final(self).wf(),
+    {
+        self.last_tx_meta = meta;
+        if hs_started {
+            if self.tls_handshakes_started < 0xffff_ffff_ffff_ffff {
+                self.tls_handshakes_started += 1;
+            } else {
+                self.tls_handshakes_started = 0;
+            }
+        }
+        if hs_resumed {
+            if self.tls_resumptions_served < 0xffff_ffff_ffff_ffff {
+                self.tls_resumptions_served += 1;
+            }
+        }
+        if planned {
+            self.last_https_status = status;
+            if self.https_requests_served < 0xffff_ffff_ffff_ffff {
+                self.https_requests_served += 1;
+            }
+        }
+        self.sync_conn_meta(idx);
+        // Only seed `active_tx_slot` when the current RR quantum is exhausted so an active
+        // low-index slot cannot starve high-index slots under sustained load.
+        if self.tx_rr_quantum == 0 && self.is_tx_pending_mask(idx) {
+            self.active_tx_slot = idx;
+            self.tx_rr_quantum = if meta.is_gso() {
+                0
+            } else {
+                TX_RR_QUANTUM_MAX - 1
+            };
         }
     }
 
@@ -890,7 +1701,9 @@ impl NetState {
         assert((self.tls@[idx as int]).wf());
         let ip_id = self.next_ip_id();
         let ticket_epoch_secs: u32 = (self.syn_cookie_epoch & 0x03ff_ffff) << 6;
-        let (r, planned, hs_started, hs_resumed) = self.tls[idx].handle_segment(
+        let hw_offloads = self.tx_offload_flags;
+        let mut meta = TxMeta::plain();
+        let (r, planned, hs_started, hs_resumed) = self.tls[idx].handle_segment_ex(
             content,
             tls_cfg,
             ticket_epoch_secs,
@@ -900,30 +1713,10 @@ impl NetState {
             ip_id,
             seg,
             tx,
+            hw_offloads,
+            &mut meta,
         );
         let status = self.tls[idx].resp_status;
-        let has_more_tx = !self.tls[idx].fin_sent && self.tls[idx].tx_sent < self.tls[idx].tx_len;
-        if hs_started {
-            if self.tls_handshakes_started < 0xffff_ffff_ffff_ffff {
-                self.tls_handshakes_started += 1;
-            } else {
-                self.tls_handshakes_started = 0;
-            }
-        }
-        if hs_resumed {
-            if self.tls_resumptions_served < 0xffff_ffff_ffff_ffff {
-                self.tls_resumptions_served += 1;
-            }
-        }
-        if planned {
-            self.last_https_status = status;
-            if self.https_requests_served < 0xffff_ffff_ffff_ffff {
-                self.https_requests_served += 1;
-            }
-        }
-        if has_more_tx {
-            self.active_tx_slot = idx;
-        }
         proof {
             assert forall|j: int| 0 <= j < TLS_POOL_SIZE implies (#[trigger] self.tls@[j]).wf() by {
                 if j != idx as int {
@@ -931,7 +1724,16 @@ impl NetState {
                 }
             }
         }
-        r
+        match r {
+            Some(n) => {
+                self.tls_post_handle_slot(idx, status, planned, hs_started, hs_resumed, meta);
+                Some(n)
+            }
+            None => {
+                self.tls_post_handle_slot(idx, status, planned, hs_started, hs_resumed, meta);
+                None
+            }
+        }
     }
 
     fn tls_poll_tx_slot<'a>(
@@ -951,11 +1753,16 @@ impl NetState {
             old(tx)@.len() >= MIN_TX_BUF_LEN,
         ensures
             final(self).wf(),
+            final(self).tx_rr_quantum == old(self).tx_rr_quantum,
             final(tx)@.len() == old(tx)@.len(),
             r matches Some(n) ==> n <= final(tx)@.len(),
     {
+        let idx = (ct_barrier_u64(idx as u64) as usize) % TLS_POOL_SIZE;
         assert((self.tls@[idx as int]).wf());
-        let r = self.tls[idx].poll_tx(content, my_mac, my_ip, ip_id, tx);
+        let hw_offloads = self.tx_offload_flags;
+        let mut meta = TxMeta::plain();
+        let r = self.tls[idx].poll_tx_ex(content, my_mac, my_ip, ip_id, tx, hw_offloads, &mut meta);
+        self.last_tx_meta = meta;
         proof {
             assert forall|j: int| 0 <= j < TLS_POOL_SIZE implies (#[trigger] self.tls@[j]).wf() by {
                 if j != idx as int {
@@ -963,6 +1770,7 @@ impl NetState {
                 }
             }
         }
+        self.sync_conn_meta(idx);
         r
     }
 
@@ -987,17 +1795,40 @@ impl NetState {
             final(tx)@.len() == old(tx)@.len(),
             r matches Some(n) ==> n <= final(tx)@.len(),
     {
+        let idx = (ct_barrier_u64(idx as u64) as usize) % TLS_POOL_SIZE;
         assert((self.tls@[idx as int]).wf());
-        let r = if let Some(n) =
-            self.tls[idx].emit_retransmit(content, my_mac, my_ip, ip_id, tx)
-        {
-            if !self.tls[idx].fin_sent && self.tls[idx].tx_sent < self.tls[idx].tx_len {
-                self.active_tx_slot = idx;
+        let hw_offloads = self.tx_offload_flags;
+        let mut meta = TxMeta::plain();
+        if let Some(n) = self.tls[idx].emit_retransmit_ex(
+            content,
+            my_mac,
+            my_ip,
+            ip_id,
+            tx,
+            hw_offloads,
+            &mut meta,
+        ) {
+            self.last_tx_meta = meta;
+            proof {
+                assert forall|j: int| 0 <= j < TLS_POOL_SIZE implies (#[trigger] self.tls@[j]).wf() by {
+                    if j != idx as int {
+                        assert((old(self).tls@[j]).wf());
+                    }
+                }
             }
-            Some(n)
-        } else {
-            self.tls[idx].emit_last_ack_fin(my_mac, my_ip, ip_id, tx)
-        };
+            self.sync_conn_meta(idx);
+            if self.tx_rr_quantum == 0 && self.is_tx_pending_mask(idx) {
+                self.active_tx_slot = idx;
+                self.tx_rr_quantum = if meta.is_gso() {
+                    0
+                } else {
+                    TX_RR_QUANTUM_MAX - 1
+                };
+            }
+            return Some(n);
+        }
+        self.last_tx_meta = TxMeta::plain();
+        let fin_r = self.tls[idx].emit_last_ack_fin(my_mac, my_ip, ip_id, tx);
         proof {
             assert forall|j: int| 0 <= j < TLS_POOL_SIZE implies (#[trigger] self.tls@[j]).wf() by {
                 if j != idx as int {
@@ -1005,9 +1836,11 @@ impl NetState {
                 }
             }
         }
-        r
+        self.sync_conn_meta(idx);
+        fin_r
     }
 
+    #[inline(never)]
     fn tls_tick_idle_slot(&mut self, idx: usize)
         requires
             old(self).wf(),
@@ -1015,6 +1848,9 @@ impl NetState {
         ensures
             final(self).wf(),
     {
+        if idx >= TLS_POOL_SIZE {
+            return;
+        }
         assert((self.tls@[idx as int]).wf());
         self.tls[idx].tick_idle();
         proof {
@@ -1024,6 +1860,7 @@ impl NetState {
                 }
             }
         }
+        self.sync_conn_meta(idx);
     }
 
     /// Close and zeroize all 128 TLS connection slots and the SYN-cookie secret in this `NetState`.
@@ -1106,6 +1943,7 @@ impl NetState {
             final(tx)@.len() == old(tx)@.len(),
             r matches Some(n) ==> n == DHCP_TX_FRAME_LEN && n <= final(tx)@.len(),
     {
+        self.last_tx_meta = TxMeta::plain();
         let zero_ip = [0u8, 0, 0, 0];
         if self.phase != PHASE_BOUND || ipv4_eq(&self.ip, &zero_ip) {
             return None;
@@ -1163,6 +2001,7 @@ impl NetState {
             final(tx)@.len() == old(tx)@.len(),
             r matches Some(n) ==> n <= final(tx)@.len(),
     {
+        self.last_tx_meta = TxMeta::plain();
         if !self.router_mac_known {
             return None;
         }
@@ -1583,6 +2422,7 @@ impl NetState {
             final(tx)@.len() == old(tx)@.len(),
             r matches Some(n) ==> n <= final(tx)@.len(),
     {
+        self.last_tx_meta = TxMeta::plain();
         let Some(eth) = EthFrame::parse(rx) else {
             return None;
         };
@@ -1923,6 +2763,7 @@ impl NetState {
             final(tx)@.len() == old(tx)@.len(),
             r matches Some(n) ==> n <= final(tx)@.len(),
     {
+        self.last_tx_meta = TxMeta::plain();
         let Some(eth) = EthFrame::parse(rx) else {
             return None;
         };
@@ -1971,7 +2812,7 @@ impl NetState {
     }
 
     #[inline(never)]
-    /// @ct_contract(id = ServerHandleDhcpv6, dae(self), globals(LIVE_NET), len(rx = 54..=2048), tx_modes(tx, sink_pub_secret), dae_len(tx = 1514), alt_untouched(tx), ret = opt_usize(0..=1514))
+    /// @ct_contract(id = ServerHandleDhcpv6, dae(self), globals(LIVE_NET), len(rx = 54..=2048, tx = 16352), tx_modes(tx, sink_pub_secret), alt_untouched(tx), ret = opt_usize(0..=16352))
     pub fn handle_dhcpv6_frame(
         &mut self,
         rx: &[u8],
@@ -1986,6 +2827,7 @@ impl NetState {
             final(tx)@.len() == old(tx)@.len(),
             r matches Some(n) ==> n <= final(tx)@.len(),
     {
+        self.last_tx_meta = TxMeta::plain();
         let Some(eth) = EthFrame::parse(rx) else {
             return None;
         };
@@ -2007,7 +2849,7 @@ impl NetState {
     }
 
     #[inline(never)]
-    /// @ct_contract(id = ServerHandleV6Control, dae(self), globals(LIVE_NET), len(rx = 54..=2048), tx_modes(tx, sink_pub_secret), dae_len(tx = 1514), alt_untouched(tx), ret = opt_usize(0..=1514))
+    /// @ct_contract(id = ServerHandleV6Control, dae(self), globals(LIVE_NET), len(rx = 54..=2048), tx_modes(tx, sink_pub_secret), dae_len(tx = 16352), alt_untouched(tx), ret = opt_usize(0..=16352))
     pub fn handle_ipv6_control_frame(
         &mut self,
         rx: &[u8],
@@ -2022,6 +2864,7 @@ impl NetState {
             final(tx)@.len() == old(tx)@.len(),
             r matches Some(n) ==> n <= final(tx)@.len(),
     {
+        self.last_tx_meta = TxMeta::plain();
         let Some(eth) = EthFrame::parse(rx) else {
             return None;
         };
@@ -2081,7 +2924,7 @@ impl NetState {
     }
 
     #[inline(never)]
-    /// @ct_contract(id = ServerHandleFrameV6, dae(self), content, globals(LIVE_NET, LIVE_TLS_CFG), static_arg(tls_cfg = tls_cfg), len(rx = 14..=2048), tx_modes(tx, sink_pub_secret), dae_len(tx = 1514), alt_untouched(tx), ret = opt_usize(0..=1514))
+    /// @ct_contract(id = ServerHandleFrameV6, dae(self), content, globals(LIVE_NET, LIVE_TLS_CFG), static_arg(tls_cfg = tls_cfg), len(rx = 14..=2048, tx = 16352), tx_modes(tx, sink_pub_secret), alt_untouched(tx), ret = opt_usize(0..=16352))
     pub fn handle_frame_v6_https<'a>(
         &mut self,
         content: &Content<'a>,
@@ -2101,6 +2944,7 @@ impl NetState {
             final(tx)@.len() == old(tx)@.len(),
             r matches Some(n) ==> n <= final(tx)@.len(),
     {
+        self.last_tx_meta = TxMeta::plain();
         if rx.len() < ETH_HDR_LEN + IPV6_HDR_LEN {
             return None;
         }
@@ -2123,7 +2967,7 @@ impl NetState {
     }
 
     #[inline(never)]
-    /// @ct_contract(id = ServerHandleFrameV4, dae(self), content, globals(LIVE_NET, LIVE_TLS_CFG), static_arg(tls_cfg = tls_cfg), len(rx = 54..=2048), tx_modes(tx, sink_pub_secret), dae_len(tx = 1514), alt_untouched(tx), ret = opt_usize(0..=1514))
+    /// @ct_contract(id = ServerHandleFrameV4, dae(self), content, globals(LIVE_NET, LIVE_TLS_CFG), static_arg(tls_cfg = tls_cfg), len(rx = 54..=2048, tx = 16352), tx_modes(tx, sink_pub_secret), alt_untouched(tx), ret = opt_usize(0..=16352))
     fn handle_https_v4_frame<'a>(
         &mut self,
         content: &Content<'a>,
@@ -2296,7 +3140,8 @@ impl NetState {
 
     /// Process one incoming Ethernet frame `rx` including TLS 1.3 + HTTPS on port 443
     /// (stateless SHA-256 SYN cookies + 128-slot HTTP/1.1 keep-alive pool) and port 80.
-    /// @ct_contract(id = ServerHandleFrame, dae(self), content, globals(LIVE_NET, LIVE_TLS_CFG), static_arg(tls_cfg = tls_cfg), len(rx = 0..=2048), tx_modes(tx, sink_pub_secret), dae_len(tx = 1514), alt_untouched(tx), ret = opt_usize(0..=1514))
+    #[inline(never)]
+    /// @ct_contract(id = ServerHandleFrame, dae(self), content, globals(LIVE_NET, LIVE_TLS_CFG), static_arg(tls_cfg = tls_cfg), len(rx = 0..=2048, tx = 16352), tx_modes(tx, sink_pub_secret), alt_untouched(tx), ret = opt_usize(0..=16352))
     pub fn handle_frame_https<'a>(
         &mut self,
         content: &Content<'a>,
@@ -2315,6 +3160,7 @@ impl NetState {
             final(tx)@.len() == old(tx)@.len(),
             r matches Some(n) ==> n <= final(tx)@.len(),
     {
+        self.last_tx_meta = TxMeta::plain();
         if rx.len() >= ETH_HDR_LEN && read_u16_be(rx, 12) == ETHERTYPE_IPV6 {
             return self.handle_frame_v6_https(content, tls_cfg, rx, tx);
         }
@@ -2343,9 +3189,11 @@ impl NetState {
         self.handle_frame_http(content, rx, tx)
     }
 
-    /// Emit the next in-flight TCP segment across the 128-slot TLS pool
-    /// (`active_tx_slot` O(1) fast path + round-robin fallback) and HTTP connections.
-    /// @ct_contract(id = ServerPollTx, dae(self), content, globals(LIVE_NET), tx_modes(tx, sink_pub_secret), dae_len(tx = 1514), alt_untouched(tx), ret = opt_usize(0..=1514))
+    /// Emit the next in-flight TCP segment across the 128-slot TLS pool using
+    /// `tx_pending_{lo,hi}` bitmasks with fair per-slot RR quantum (`TX_RR_QUANTUM_MAX = 4`
+    /// for single-MSS frames, `1` for GSO super-frames) and plaintext HTTP fallback.
+    #[inline(never)]
+    /// @ct_contract(id = ServerPollTx, dae(self), content, globals(LIVE_NET), tx_modes(tx, sink_pub_secret), len(tx = 16352), alt_untouched(tx), ret = opt_usize(0..=16352))
     pub fn poll_tcp_tx<'a>(&mut self, content: &Content<'a>, tx: &mut [u8]) -> (r: Option<usize>)
         requires
             old(self).wf(),
@@ -2357,42 +3205,102 @@ impl NetState {
             final(tx)@.len() == old(tx)@.len(),
             r matches Some(n) ==> n <= final(tx)@.len(),
     {
+        self.last_tx_meta = TxMeta::plain();
         let my_mac = self.mac;
         let my_ip = self.ip;
         let ip_id = self.next_ip_id();
 
-        let hint = self.active_tx_slot % TLS_POOL_SIZE;
-        if let Some(n) = self.tls_poll_tx_slot(hint, content, &my_mac, &my_ip, ip_id, tx) {
-            return Some(n);
-        }
-
-        let rr = self.tls_rr % TLS_POOL_SIZE;
-        self.tls_rr = (rr + 1) % TLS_POOL_SIZE;
-
-        let mut k: usize = 0;
-        while k < TLS_POOL_SIZE
-            invariant
-                0 <= k <= TLS_POOL_SIZE,
-                rr < TLS_POOL_SIZE,
-                hint < TLS_POOL_SIZE,
-                self.wf(),
-                content.wf(),
-                content.bytes().len() <= 0x0800_0000,
-                tx@.len() == old(tx)@.len(),
-                tx@.len() >= MIN_TX_BUF_LEN,
-            decreases TLS_POOL_SIZE - k,
-        {
-            let idx = (rr + k) % TLS_POOL_SIZE;
-            if idx != hint {
-                if let Some(n) = self.tls_poll_tx_slot(idx, content, &my_mac, &my_ip, ip_id, tx) {
-                    self.active_tx_slot = idx;
+        if self.tx_pending_lo != 0 || self.tx_pending_hi != 0 {
+            let hint = self.active_tx_slot % TLS_POOL_SIZE;
+            if self.tx_rr_quantum > 0 && self.is_tx_pending_mask(hint) {
+                if let Some(n) = self.tls_poll_tx_slot(hint, content, &my_mac, &my_ip, ip_id, tx) {
+                    if self.last_tx_meta.is_gso() || !self.is_tx_pending_mask(hint) {
+                        self.tx_rr_quantum = 0;
+                    } else {
+                        self.tx_rr_quantum = self.tx_rr_quantum - 1;
+                    }
                     return Some(n);
                 }
+                self.tx_rr_quantum = 0;
             }
-            k += 1;
+
+            let rr = self.tls_rr % TLS_POOL_SIZE;
+            let start_half = rr / 64;
+            let start_bit = rr % 64;
+            // Strictly circular 3-slice scan from `rr` without wrapping inside `start_half`
+            // before visiting the opposite 64-slot half:
+            //   slice 0: `(start_half, start_bit..64)`
+            //   slice 1: `(1 - start_half, 0..64)`
+            //   slice 2: `(start_half, 0..start_bit)`
+            let mut slice: usize = 0;
+            while slice < 3
+                invariant
+                    0 <= slice <= 3,
+                    start_half < 2,
+                    start_bit < 64,
+                    rr < TLS_POOL_SIZE,
+                    self.wf(),
+                    content.wf(),
+                    content.bytes().len() <= 0x0800_0000,
+                    tx@.len() == old(tx)@.len(),
+                    tx@.len() >= MIN_TX_BUF_LEN,
+                decreases 3 - slice,
+            {
+                let half = if slice == 1 {
+                    1 - start_half
+                } else {
+                    start_half
+                };
+                let mask = if half == 0 {
+                    self.tx_pending_lo
+                } else {
+                    self.tx_pending_hi
+                };
+                if mask != 0 {
+                    let base = half * 64;
+                    let lo_bit = if slice == 0 { start_bit } else { 0 };
+                    let hi_bit = if slice == 2 { start_bit } else { 64 };
+                    let mut bit = lo_bit;
+                    while bit < hi_bit
+                        invariant
+                            lo_bit <= bit <= hi_bit,
+                            hi_bit <= 64,
+                            half < 2,
+                            base == half * 64,
+                            self.wf(),
+                            content.wf(),
+                            content.bytes().len() <= 0x0800_0000,
+                            tx@.len() == old(tx)@.len(),
+                            tx@.len() >= MIN_TX_BUF_LEN,
+                        decreases hi_bit - bit,
+                    {
+                        if test_bit_u64(mask, bit) {
+                            let idx = base + bit;
+                            self.tls_rr = (idx + 1) % TLS_POOL_SIZE;
+                            if let Some(n) =
+                                self.tls_poll_tx_slot(idx, content, &my_mac, &my_ip, ip_id, tx)
+                            {
+                                self.active_tx_slot = idx;
+                                self.tx_rr_quantum =
+                                    if self.last_tx_meta.is_gso() || !self.is_tx_pending_mask(idx) {
+                                        0
+                                    } else {
+                                        TX_RR_QUANTUM_MAX - 1
+                                    };
+                                return Some(n);
+                            }
+                        }
+                        bit += 1;
+                    }
+                }
+                slice += 1;
+            }
+            self.tls_rr = (rr + 1) % TLS_POOL_SIZE;
         }
+        self.tx_rr_quantum = 0;
 
         if self.allow_plaintext_http {
+            self.last_tx_meta = TxMeta::plain();
             if let Some(n) = self.tcp0.poll_tx(content, &my_mac, &my_ip, ip_id, tx) {
                 return Some(n);
             }
@@ -2402,7 +3310,8 @@ impl NetState {
     }
 
     /// Periodic TCP retransmission & idle-timeout check (call every ~500 ms).
-    /// @ct_contract(id = ServerPollRetransmit, dae(self), content, globals(LIVE_NET), tx_modes(tx, sink_secret), dae_len(tx = 1514), alt_untouched(tx), ret = opt_usize(0..=1514))
+    #[inline(never)]
+    /// @ct_contract(id = ServerPollRetransmit, dae(self), content, globals(LIVE_NET), tx_modes(tx, sink_secret), len(tx = 16352), alt_untouched(tx), ret = opt_usize(0..=16352))
     pub fn poll_tcp_retransmit<'a>(
         &mut self,
         content: &Content<'a>,
@@ -2418,47 +3327,80 @@ impl NetState {
             final(tx)@.len() == old(tx)@.len(),
             r matches Some(n) ==> n <= final(tx)@.len(),
     {
+        self.last_tx_meta = TxMeta::plain();
         let my_mac = self.mac;
         let my_ip = self.ip;
         let ip_id = self.next_ip_id();
 
-        let mut t: usize = 0;
-        while t < TLS_POOL_SIZE
-            invariant
-                0 <= t <= TLS_POOL_SIZE,
-                self.wf(),
-            decreases TLS_POOL_SIZE - t,
-        {
-            self.tls_tick_idle_slot(t);
-            t += 1;
+        let snap_lo = self.active_lo;
+        let snap_hi = self.active_hi;
+        if snap_lo != 0 || snap_hi != 0 {
+            let mut half: usize = 0;
+            while half < 2
+                invariant
+                    0 <= half <= 2,
+                    self.wf(),
+                decreases 2 - half,
+            {
+                let mask = if half == 0 { snap_lo } else { snap_hi };
+                if mask != 0 {
+                    let base = half * 64;
+                    let mut bit: usize = 0;
+                    while bit < 64
+                        invariant
+                            0 <= bit <= 64,
+                            half < 2,
+                            base == half * 64,
+                            self.wf(),
+                        decreases 64 - bit,
+                    {
+                        if test_bit_u64(mask, bit) {
+                            self.tls_tick_idle_slot(base + bit);
+                        }
+                        bit += 1;
+                    }
+                }
+                half += 1;
+            }
         }
 
         let rr = self.tls_rr % TLS_POOL_SIZE;
         self.tls_rr = (rr + 1) % TLS_POOL_SIZE;
 
-        let mut k: usize = 0;
-        while k < TLS_POOL_SIZE
-            invariant
-                0 <= k <= TLS_POOL_SIZE,
-                rr < TLS_POOL_SIZE,
-                self.wf(),
-                content.wf(),
-                content.bytes().len() <= 0x0800_0000,
-                tx@.len() == old(tx)@.len(),
-                tx@.len() >= MIN_TX_BUF_LEN,
-            decreases TLS_POOL_SIZE - k,
-        {
-            let idx = (rr + k) % TLS_POOL_SIZE;
-            if let Some(n) =
-                self.tls_emit_retransmit_slot(idx, content, &my_mac, &my_ip, ip_id, tx)
+        if self.active_lo != 0 || self.active_hi != 0 {
+            let mut k: usize = 0;
+            while k < TLS_POOL_SIZE
+                invariant
+                    0 <= k <= TLS_POOL_SIZE,
+                    rr < TLS_POOL_SIZE,
+                    self.wf(),
+                    content.wf(),
+                    content.bytes().len() <= 0x0800_0000,
+                    tx@.len() == old(tx)@.len(),
+                    tx@.len() >= MIN_TX_BUF_LEN,
+                decreases TLS_POOL_SIZE - k,
             {
-                self.tls_rr = (idx + 1) % TLS_POOL_SIZE;
-                return Some(n);
+                let idx = (rr + k) % TLS_POOL_SIZE;
+                if self.is_active_mask(idx) {
+                    if let Some(n) =
+                        self.tls_emit_retransmit_slot(idx, content, &my_mac, &my_ip, ip_id, tx)
+                    {
+                        let n_ok = ct_barrier_u64(n as u64) as usize;
+                        let n_clamped = if n_ok <= MAX_TX_FRAME_LEN {
+                            n_ok
+                        } else {
+                            MAX_TX_FRAME_LEN
+                        };
+                        self.tls_rr = (idx + 1) % TLS_POOL_SIZE;
+                        return Some(n_clamped);
+                    }
+                }
+                k += 1;
             }
-            k += 1;
         }
 
         if self.allow_plaintext_http {
+            self.last_tx_meta = TxMeta::plain();
             if let Some(n) = self.tcp0.poll_retransmit(content, &my_mac, &my_ip, ip_id, tx) {
                 return Some(n);
             }
@@ -2470,7 +3412,8 @@ impl NetState {
     /// Emit a single pending TCP retransmit without advancing idle-timeout ticks.
     /// Scans at most `*remaining` slots starting from `self.tls_rr`, updating
     /// `*remaining` to `*remaining - k - 1` on hit (returning `Some(n)`) or `0` on `None`.
-    /// @ct_contract(id = ServerPollRetransmitOnly, dae(self), content, globals(LIVE_NET), tx_modes(tx, sink_secret), dae_len(tx = 1514), entry_pub(remaining), exit_pub(remaining), alt_exit_pub(remaining), alt_untouched(tx), ret = opt_usize(0..=1514))
+    #[inline(never)]
+    /// @ct_contract(id = ServerPollRetransmitOnly, dae(self), content, globals(LIVE_NET), tx_modes(tx, sink_secret), dae_len(tx = 16352), entry_pub(remaining), exit_pub(remaining), alt_exit_pub(remaining), alt_untouched(tx), ret = opt_usize(0..=16352))
     pub fn poll_tcp_retransmit_only<'a>(
         &mut self,
         remaining: &mut usize,
@@ -2489,6 +3432,7 @@ impl NetState {
             r matches Some(n) ==> n <= final(tx)@.len(),
             *final(remaining) <= *old(remaining),
     {
+        self.last_tx_meta = TxMeta::plain();
         let rem_init = if *remaining <= TLS_POOL_SIZE {
             *remaining
         } else {
@@ -2497,6 +3441,11 @@ impl NetState {
         let my_mac = self.mac;
         let my_ip = self.ip;
         let ip_id = self.next_ip_id();
+
+        if self.active_lo == 0 && self.active_hi == 0 {
+            *remaining = 0;
+            return None;
+        }
 
         let rr = self.tls_rr % TLS_POOL_SIZE;
         self.tls_rr = (rr + 1) % TLS_POOL_SIZE;
@@ -2516,12 +3465,20 @@ impl NetState {
             decreases rem_init - k,
         {
             let idx = (rr + k) % TLS_POOL_SIZE;
-            if let Some(n) =
-                self.tls_emit_retransmit_slot(idx, content, &my_mac, &my_ip, ip_id, tx)
-            {
-                self.tls_rr = (idx + 1) % TLS_POOL_SIZE;
-                *remaining = rem_init - k - 1;
-                return Some(n);
+            if self.is_active_mask(idx) {
+                if let Some(n) =
+                    self.tls_emit_retransmit_slot(idx, content, &my_mac, &my_ip, ip_id, tx)
+                {
+                    let n_ok = ct_barrier_u64(n as u64) as usize;
+                    let n_clamped = if n_ok <= MAX_TX_FRAME_LEN {
+                        n_ok
+                    } else {
+                        MAX_TX_FRAME_LEN
+                    };
+                    self.tls_rr = (idx + 1) % TLS_POOL_SIZE;
+                    *remaining = rem_init - k - 1;
+                    return Some(n_clamped);
+                }
             }
             k += 1;
         }

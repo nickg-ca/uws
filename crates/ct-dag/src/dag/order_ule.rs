@@ -71,13 +71,6 @@ impl ProofCtx {
             c.set(v + 1);
             v
         });
-        if d > 64 {
-            ULE_DEPTH.with(|c| c.set(0));
-            panic!(
-                "prove_ule_depth recursion depth > 64:\n{}",
-                std::backtrace::Backtrace::force_capture()
-            );
-        }
         struct ResetUle;
         impl Drop for ResetUle {
             fn drop(&mut self) {
@@ -85,6 +78,9 @@ impl ProofCtx {
             }
         }
         let _guard = ResetUle;
+        if d > 64 {
+            return None;
+        }
 
         let target = Constraint::Ule { a, b };
         if let Some(s) = self.find_step(&target) {

@@ -316,6 +316,19 @@ impl RootEntryBuilder {
         });
     }
 
+    fn set_region_pub_u32(&mut self, region_idx: u8, byte_off: u32, val_node: u16) {
+        for k in 0u8..4u8 {
+            self.overrides.push(TrackedMemByte {
+                region_idx,
+                off: byte_off + (k as u32),
+                val: AbsByte::PubExpr {
+                    node: val_node,
+                    byte_idx: k,
+                },
+            });
+        }
+    }
+
     fn set_region_pub_u64(&mut self, region_idx: u8, byte_off: u32, val_node: u16) {
         for k in 0u8..8u8 {
             self.overrides.push(TrackedMemByte {

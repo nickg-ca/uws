@@ -59,6 +59,7 @@ pub const UDP_HDR_LEN: usize = 8;
 
 pub const TCP_MIN_HDR_LEN: usize = 20;
 pub const TCP_MSS: usize = 1220;
+pub const TCP_MSS_V4: usize = 1420;
 pub const HTTP_PORT: u16 = 80;
 pub const HTTPS_PORT: u16 = 443;
 
@@ -285,8 +286,17 @@ pub fn write_ipv6_addr(buf: &mut [u8], off: usize, ip: &[u8; 16])
 // RFC 1071 Internet Checksum
 // ---------------------------------------------------------------------------
 
-/// Fold a 32-bit one's-complement accumulator into 16 bits and complement.
-pub fn fold_checksum(sum: u32) -> (r: u16) {
+/// Specification of folding a 32-bit one's-complement accumulator into 16 bits (un-inverted).
+pub open spec fn spec_fold_checksum_uninverted(sum: u32) -> u16 {
+    let s1: u32 = ((sum & 0xffffu32) + (sum >> 16u32)) as u32;
+    (((s1 & 0xffffu32) + (s1 >> 16u32)) as u16)
+}
+
+/// Fold a 32-bit one's-complement accumulator into 16 bits without inverting.
+pub fn fold_checksum_uninverted(sum: u32) -> (r: u16)
+    ensures
+        r == spec_fold_checksum_uninverted(sum),
+{
     let lo1 = sum & 0xffffu32;
     let hi1 = sum >> 16u32;
     assert(lo1 <= 0xffffu32 && hi1 <= 0xffffu32) by (bit_vector)
@@ -304,7 +314,15 @@ pub fn fold_checksum(sum: u32) -> (r: u16) {
             hi2 == (s1 >> 16u32),
     ;
     let s2 = lo2 + hi2;
-    !(s2 as u16)
+    s2 as u16
+}
+
+/// Fold a 32-bit one's-complement accumulator into 16 bits and complement.
+pub fn fold_checksum(sum: u32) -> (r: u16)
+    ensures
+        r == !spec_fold_checksum_uninverted(sum),
+{
+    !fold_checksum_uninverted(sum)
 }
 
 /// Recursive specification of summing the first `k` 16-bit big-endian words of `b`.

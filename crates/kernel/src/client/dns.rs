@@ -7,7 +7,6 @@ use uws_net::{
     write_dns_a_query_frame,
 };
 
-use crate::arch;
 use crate::virtio_net::VirtioNet;
 
 use super::http::drain_server_tx;
@@ -22,7 +21,7 @@ use super::next_outbound_random;
 /// - Returns `Some([u8; 4])` public IPv4 address on matching DNS response, or `None` on timeout.
 #[inline(never)]
 ///
-/// @ct_contract(id = DnsResolve, globals(LIVE_NET, LIVE_TLS_CFG, OUTBOUND_RNG_SEQ), dae(hostname), ret = opt_ipv4)
+/// @ct_contract(id = DnsResolve, globals(LIVE_NET, LIVE_TLS_CFG, LIVE_DRBG, EPHEMERAL_RNG_COUNTER), dae(hostname), ret = opt_ipv4)
 pub fn resolve_dns_a(
     nic: &mut VirtioNet,
     net: &mut NetState,
@@ -42,7 +41,7 @@ pub fn resolve_dns_a(
 }
 
 #[inline(never)]
-/// @ct_contract(id = DnsResolveOnce, globals(LIVE_NET, LIVE_TLS_CFG, OUTBOUND_RNG_SEQ), dae(hostname), ret = opt_ipv4)
+/// @ct_contract(id = DnsResolveOnce, globals(LIVE_NET, LIVE_TLS_CFG, LIVE_DRBG, EPHEMERAL_RNG_COUNTER), dae(hostname), ret = opt_ipv4)
 fn resolve_dns_a_once(
     nic: &mut VirtioNet,
     net: &mut NetState,
@@ -69,43 +68,59 @@ fn resolve_dns_a_once(
     }
 
     let mut resolved: Option<[u8; 4]> = None;
+    let mut rx_buf = [0u8; uws_net::VIRTIO_BUF_CAPACITY];
     for _tick in 0..2000 {
         for _ in 0..64usize {
-            let mut bg_reply = None;
-            let had = nic.poll_rx(|rx| {
-                if let Some(eth) = EthFrame::parse(rx)
-                    && mac_eq(&eth.dst_mac, &net.mac)
-                    && eth.ethertype == ETHERTYPE_IPV4
-                    && let Some(ip) = Ipv4Packet::parse(eth.payload)
-                    && ip.proto == IPV4_PROTO_UDP
-                    && ipv4_eq(&ip.src, &net.dns)
-                    && ipv4_eq(&ip.dst, &net.ip)
-                    && udp_ipv4_checksum_valid(&ip.src, &ip.dst, ip.payload)
-                    && let Some(udp) = UdpPacket::parse(ip.payload)
-                    && udp.src_port == 53
-                    && udp.dst_port == src_port
-                    && let Some(addr) = parse_dns_a_response(udp.payload, tx_id, hostname)
-                {
-                    resolved = Some(addr);
-                    return;
-                }
-                bg_reply = net.handle_frame_https(content, tls_cfg, rx, &mut tx);
-            });
-            if !had {
+            let (had, frame_len) = nic.pop_rx_frame(&mut rx_buf);
+            if had == 0 {
                 break;
             }
-            crate::rotate_tls_ephemeral_if_needed(&nic.mac, net, tls_cfg);
-            if let Some(n) = bg_reply {
-                if n <= tx.len() {
-                    nic.send(&tx[..n]);
+            let frame_len = core::hint::black_box(frame_len);
+            if frame_len > 0 && frame_len <= uws_net::VIRTIO_BUF_CAPACITY {
+                let is_dns_reply = {
+                    let rx = &rx_buf[..frame_len];
+                    if let Some(eth) = EthFrame::parse(rx)
+                        && mac_eq(&eth.dst_mac, &net.mac)
+                        && eth.ethertype == ETHERTYPE_IPV4
+                        && let Some(ip) = Ipv4Packet::parse(eth.payload)
+                        && ip.proto == IPV4_PROTO_UDP
+                        && ipv4_eq(&ip.src, &net.dns)
+                        && ipv4_eq(&ip.dst, &net.ip)
+                        && udp_ipv4_checksum_valid(&ip.src, &ip.dst, ip.payload)
+                        && let Some(udp) = UdpPacket::parse(ip.payload)
+                        && udp.src_port == 53
+                        && udp.dst_port == src_port
+                        && let Some(addr) = parse_dns_a_response(udp.payload, tx_id, hostname)
+                    {
+                        resolved = Some(addr);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !is_dns_reply && let Some(slot) = nic.acquire_tx_slot() {
+                    // SAFETY: `slot` is free from `acquire_tx_slot()`; `handle_frame_https` writes
+                    // only public headers or post-`RP-1` TLS ciphertext into the `BUFFERS.tx` sink.
+                    let tx_slice = unsafe { nic.tx_slot_payload_mut(slot) };
+                    let bg_reply =
+                        net.handle_frame_https(content, tls_cfg, &rx_buf[..frame_len], tx_slice);
+                    if let Some(n) = bg_reply
+                        && n <= tx_slice.len()
+                    {
+                        let meta = net.last_tx_meta;
+                        nic.commit_tx_slot(slot, n, meta);
+                        crate::rotate_tls_ephemeral_if_needed(&net.mac, net, tls_cfg);
+                        drain_server_tx(nic, net, content, &mut tx);
+                    }
                 }
-                drain_server_tx(nic, net, content, &mut tx);
+                crate::arch::zeroize_bytes(&mut rx_buf[..frame_len]);
             }
+            crate::rotate_tls_ephemeral_if_needed(&net.mac, net, tls_cfg);
             if resolved.is_some() {
                 return resolved;
             }
         }
-        arch::idle_wait();
+        nic.idle_wait();
     }
     None
 }

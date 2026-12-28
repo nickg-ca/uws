@@ -61,9 +61,9 @@ fn m3_policy_positive_real_kernel() {
     enforce_secrecy_policy_gate(&pe, &symbols, &layout, &rps).expect("M3-B gate should pass");
     print_secrecy_policy_tables(&pe, &symbols, &layout, &rps).expect("print_secrecy_policy_tables");
 
-    assert_eq!(M3_SECRET_FIELDS.len(), 16);
+    assert_eq!(M3_SECRET_FIELDS.len(), 17);
     assert_eq!(M3_SINK_REGIONS.len(), 3);
-    assert_eq!(rps.len(), 29);
+    assert_eq!(rps.len(), 27);
     assert!(
         rps.iter().any(|r| {
             r.symbol == "p384_ecdsa_sign_raw"
@@ -975,9 +975,9 @@ fn m2_and_m3_real_layout_witnesses() {
         "expected >= 12 regions, got {}",
         m2_report.num_regions
     );
-    assert_eq!(m2_report.num_region_invs, 19);
-    assert_eq!(m2_report.num_ptr_invs, 3);
-    assert_eq!(m2_report.num_word_range_invs, 16);
+    assert_eq!(m2_report.num_region_invs, 21);
+    assert_eq!(m2_report.num_ptr_invs, 4);
+    assert_eq!(m2_report.num_word_range_invs, 17);
     assert_eq!(m2_report.overlapping_word_range_pairs, 6);
     assert!(m2_report.isr_gap_bytes >= 128);
     assert!(m2_report.stack_ret_addr_ro_in_rel_rw_in_s);
@@ -992,9 +992,9 @@ fn m2_and_m3_real_layout_witnesses() {
         "expected >= 12 M3 regions, got {}",
         m3_report.num_regions
     );
-    assert_eq!(m3_report.num_region_invs, 19);
-    assert_eq!(m3_report.num_ptr_invs, 3);
-    assert_eq!(m3_report.num_word_range_invs, 16);
+    assert_eq!(m3_report.num_region_invs, 21);
+    assert_eq!(m3_report.num_ptr_invs, 4);
+    assert_eq!(m3_report.num_word_range_invs, 17);
     assert_eq!(m3_report.overlapping_word_range_pairs, 6);
     assert!(m3_report.isr_gap_bytes >= 128);
     assert!(m3_report.stack_ret_addr_ro_in_rel_rw_in_s);
@@ -1024,8 +1024,8 @@ fn m1_all_88_entries_non_vacuous_and_reach_sentinel() {
         .expect("collect_all_leaf_ct_specs");
     assert_eq!(
         specs.len(),
-        88,
-        "expected exactly 88 inductive M1 certificates"
+        90,
+        "expected exactly 90 inductive M1 certificates"
     );
 
     let mut with_secret_inputs = 0usize;

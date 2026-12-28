@@ -15,11 +15,14 @@
 //!   `phys < spec_phys_limit(max_phys_bits)` (no reserved PTE bits).
 //! * **Null & stack guard pages unmapped**: `build_kernel_page_tables` ensures
 //!   `0x0..0x1000`, `k_guard`, `k_top_guard`, and `df_guard` all translate to `None`.
-//! * **Exact section, stack, and notify-page permissions**: PE headers and `.rdata`
+//! * **Exact section, stack, notify-page, and ISR-page permissions**: PE headers and `.rdata`
 //!   map identity `R--`, `.text` maps identity `R-X`, `.data`/`.bss`/usable stacks
-//!   map identity `RW- | NX`, and `map_notify_page_fixed_checked` maps
-//!   `MMIO_NOTIFY_BASE` (`0x1_6000_0000..+4096`) to the requested physical page
-//!   without disturbing `W^X`, guard pages, or any other virtual page.
+//!   map identity `RW- | NX`, `map_notify_page_fixed_checked` maps
+//!   `MMIO_NOTIFY_BASE` (`0x1_6000_0000..+4096`) to the requested physical page, and
+//!   `map_isr_page_fixed_checked` maps `MMIO_ISR_BASE` (`0x1_6000_1000..+4096`) as
+//!   read-only, non-executable, supervisor-only (uncacheable when requested, with no
+//!   `PTE_WRITABLE` or `PTE_DIRTY`) without disturbing `W^X`, guard pages, or any other
+//!   virtual page.
 //! * **Arena memory safety & non-aliasing**: every allocated table index stays in
 //!   `0..pool_used <= PT_POOL_PAGES`, with unique parent ownership across strictly
 //!   decreasing levels (`PML4 -> PDPT -> PD -> PT`).
@@ -60,10 +63,10 @@ pub use builder::{
 };
 #[cfg(verus_only)]
 pub use builder::{
-    lemma_build_preserves_global_wx, lemma_notify_preserves_global_wx,
-    lemma_split_2mb_preserves_translation, lemma_wf_implies_global_wx,
-    lemma_wf_implies_supervisor_only, spec_flags_for_section, spec_notify_flags,
-    spec_page_in_range, spec_translate_4level_arena,
+    lemma_build_preserves_global_wx, lemma_isr_preserves_global_wx,
+    lemma_notify_preserves_global_wx, lemma_split_2mb_preserves_translation,
+    lemma_wf_implies_global_wx, lemma_wf_implies_supervisor_only, spec_flags_for_section,
+    spec_isr_flags, spec_notify_flags, spec_page_in_range, spec_translate_4level_arena,
 };
 pub use pe::{
     IMAGE_DOS_MAGIC, IMAGE_NT_SIGNATURE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE,
@@ -73,10 +76,11 @@ pub use pe::{
 pub use pe::{spec_is_pe32_plus_header_page, spec_read_u16_le, spec_read_u32_le};
 pub use walk::{
     CANONICAL_LOWER_LIMIT, CANONICAL_UPPER_START, INTER_BASE_FLAGS, INTER_FLAGS, MAX_PHYS_BITS,
-    MIN_PHYS_BITS, MMIO_NOTIFY_BASE, MmuError, PAGE_MASK, PAGE_SIZE, PD_HUGE_MASK, PD_HUGE_PAT_BIT,
-    PD_HUGE_RSVD_MASK, PD_HUGE_RSVD_OR_PAT_MASK, PDPT_HUGE_MASK, PDPT_HUGE_RSVD_MASK, PT_ENTRIES,
-    PT_POOL_PAGES, PTE_ACCESSED, PTE_DIRTY, PTE_GLOBAL, PTE_NX, PTE_PAT_4K, PTE_PCD, PTE_PRESENT,
-    PTE_PS, PTE_PWT, PTE_USER, PTE_WRITABLE, PageTable, Translation,
+    MIN_PHYS_BITS, MMIO_ISR_BASE, MMIO_NOTIFY_BASE, MmuError, PAGE_MASK, PAGE_SIZE, PD_HUGE_MASK,
+    PD_HUGE_PAT_BIT, PD_HUGE_RSVD_MASK, PD_HUGE_RSVD_OR_PAT_MASK, PDPT_HUGE_MASK,
+    PDPT_HUGE_RSVD_MASK, PT_ENTRIES, PT_POOL_PAGES, PTE_ACCESSED, PTE_DIRTY, PTE_GLOBAL, PTE_NX,
+    PTE_PAT_4K, PTE_PCD, PTE_PRESENT, PTE_PS, PTE_PWT, PTE_USER, PTE_WRITABLE, PageTable,
+    Translation,
 };
 #[cfg(verus_only)]
 pub use walk::{

@@ -326,12 +326,34 @@ pub(crate) fn self_test_http_tcp(content: &Content<'static>) {
             .payload,
     )
     .unwrap();
+    let mut rec_buf = [0u8; 16_640];
+    let mut rec_pos = 0usize;
     let mut resp1_wire_len = https_seg.payload.len();
+    let copy0 = https_seg.payload.len().min(rec_buf.len());
+    rec_buf[..copy0].copy_from_slice(&https_seg.payload[..copy0]);
+    rec_pos += copy0;
     let resp1_num_recs = net.tls[0].num_http_recs as u64;
-    let rec0_len = check_record_complete(https_seg.payload).expect("complete TLS record");
-    let mut dec_http = [0u8; 2048];
+    let rec0_len = loop {
+        if let Some(rl) = check_record_complete(&rec_buf[..rec_pos]) {
+            break rl;
+        }
+        let rn = net
+            .poll_tcp_tx(content, &mut tx)
+            .expect("HTTPS self-test: incomplete TLS record");
+        let seg = TcpSegment::parse(
+            Ipv4Packet::parse(EthFrame::parse(&tx[..rn]).unwrap().payload)
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        resp1_wire_len += seg.payload.len();
+        let copy_n = seg.payload.len().min(rec_buf.len() - rec_pos);
+        rec_buf[rec_pos..rec_pos + copy_n].copy_from_slice(&seg.payload[..copy_n]);
+        rec_pos += copy_n;
+    };
+    let mut dec_http = [0u8; 16_640];
     let (ctype, dlen) = keys
-        .open_server_app_for_selftest(0, &https_seg.payload[..rec0_len], &mut dec_http)
+        .open_server_app_for_selftest(0, &rec_buf[..rec0_len], &mut dec_http)
         .expect("decrypt server HTTPS response");
     assert!(ctype == TLS_CONTENT_APPLICATION_DATA);
     assert!(dec_http[..dlen].starts_with(b"HTTP/1.1 200 OK\r\n"));
@@ -406,13 +428,27 @@ pub(crate) fn self_test_http_tcp(content: &Content<'static>) {
             .payload,
     )
     .unwrap();
-    let ka_rec0_len = check_record_complete(ka_seg.payload).expect("complete keep-alive record");
-    let (ka_ctype, ka_dlen) = keys
-        .open_server_app_for_selftest(
-            resp1_num_recs,
-            &ka_seg.payload[..ka_rec0_len],
-            &mut dec_http,
+    let mut ka_rec_pos = ka_seg.payload.len().min(rec_buf.len());
+    rec_buf[..ka_rec_pos].copy_from_slice(&ka_seg.payload[..ka_rec_pos]);
+    let ka_rec0_len = loop {
+        if let Some(rl) = check_record_complete(&rec_buf[..ka_rec_pos]) {
+            break rl;
+        }
+        let rn = net
+            .poll_tcp_tx(content, &mut tx)
+            .expect("HTTPS self-test: incomplete keep-alive record");
+        let seg = TcpSegment::parse(
+            Ipv4Packet::parse(EthFrame::parse(&tx[..rn]).unwrap().payload)
+                .unwrap()
+                .payload,
         )
+        .unwrap();
+        let copy_n = seg.payload.len().min(rec_buf.len() - ka_rec_pos);
+        rec_buf[ka_rec_pos..ka_rec_pos + copy_n].copy_from_slice(&seg.payload[..copy_n]);
+        ka_rec_pos += copy_n;
+    };
+    let (ka_ctype, ka_dlen) = keys
+        .open_server_app_for_selftest(resp1_num_recs, &rec_buf[..ka_rec0_len], &mut dec_http)
         .expect("decrypt keep-alive HTTPS response #2");
     assert!(ka_ctype == TLS_CONTENT_APPLICATION_DATA);
     assert!(dec_http[..ka_dlen].starts_with(b"HTTP/1.1 200 OK\r\n"));
@@ -507,9 +543,27 @@ pub(crate) fn self_test_http_tcp(content: &Content<'static>) {
             .payload,
     )
     .unwrap();
-    let rec_403_len = check_record_complete(seg_403.payload).expect("complete 403 TLS record");
+    let mut pos_403 = seg_403.payload.len().min(rec_buf.len());
+    rec_buf[..pos_403].copy_from_slice(&seg_403.payload[..pos_403]);
+    let rec_403_len = loop {
+        if let Some(rl) = check_record_complete(&rec_buf[..pos_403]) {
+            break rl;
+        }
+        let rn = net
+            .poll_tcp_tx(content, &mut tx)
+            .expect("origin-verify self-test: incomplete 403 record");
+        let seg = TcpSegment::parse(
+            Ipv4Packet::parse(EthFrame::parse(&tx[..rn]).unwrap().payload)
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        let copy_n = seg.payload.len().min(rec_buf.len() - pos_403);
+        rec_buf[pos_403..pos_403 + copy_n].copy_from_slice(&seg.payload[..copy_n]);
+        pos_403 += copy_n;
+    };
     let (_, dlen_403) = keys2
-        .open_server_app_for_selftest(0, &seg_403.payload[..rec_403_len], &mut dec_http)
+        .open_server_app_for_selftest(0, &rec_buf[..rec_403_len], &mut dec_http)
         .expect("decrypt 403 HTTPS response");
     assert!(dec_http[..dlen_403].starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
     assert!(net.last_https_status == 403);
@@ -1101,7 +1155,8 @@ pub(crate) fn self_test_ipv6(content: &Content<'static>) {
 
     let app_req = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
     let mut c_flight = [0u8; 256];
-    let mut dec_http = [0u8; 2048];
+    let mut rec_buf = [0u8; 16_640];
+    let mut dec_http = [0u8; 16_640];
     let targets: [(&[u8; 16], &[u8; 16], u16, u32); 2] = [
         (&peer_ll, &my_ll, 51443, 40_000),
         (&peer_gua, &my_gua_secondary, 51444, 50_000),
@@ -1194,9 +1249,27 @@ pub(crate) fn self_test_ipv6(content: &Content<'static>) {
                 .payload,
         )
         .unwrap();
-        let rec0 = check_record_complete(seg_https.payload).expect("complete IPv6 TLS record");
+        let mut rec_pos = seg_https.payload.len().min(rec_buf.len());
+        rec_buf[..rec_pos].copy_from_slice(&seg_https.payload[..rec_pos]);
+        let rec0 = loop {
+            if let Some(rl) = check_record_complete(&rec_buf[..rec_pos]) {
+                break rl;
+            }
+            let rn = net
+                .poll_tcp_tx(content, &mut tx)
+                .expect("IPv6 HTTPS self-test: incomplete TLS record");
+            let seg = TcpSegment::parse(
+                Ipv6Packet::parse(EthFrame::parse(&tx[..rn]).unwrap().payload)
+                    .unwrap()
+                    .payload,
+            )
+            .unwrap();
+            let copy_n = seg.payload.len().min(rec_buf.len() - rec_pos);
+            rec_buf[rec_pos..rec_pos + copy_n].copy_from_slice(&seg.payload[..copy_n]);
+            rec_pos += copy_n;
+        };
         let (ctype, dlen) = keys
-            .open_server_app_for_selftest(0, &seg_https.payload[..rec0], &mut dec_http)
+            .open_server_app_for_selftest(0, &rec_buf[..rec0], &mut dec_http)
             .expect("decrypt IPv6 HTTPS response");
         assert!(ctype == TLS_CONTENT_APPLICATION_DATA);
         assert!(dec_http[..dlen].starts_with(b"HTTP/1.1 200 OK\r\n"));
@@ -1208,4 +1281,22 @@ pub(crate) fn self_test_ipv6(content: &Content<'static>) {
     println!(
         "uws: IPv6 dual-stack self-test OK (RA + DHCPv6 + NDP DAD/Mcast/NUD + Echo + TLS 1.3 on fe80:: and /96)"
     );
+}
+
+#[inline(never)]
+pub(crate) fn self_test_drbg() {
+    let mut drbg = core::hint::black_box(uws_tls::drbg::FastKeyErasureDrbg::zeroed());
+    let seed = core::hint::black_box([0x5au8; 32]);
+    let tag = core::hint::black_box(*b"selfdrbg");
+    let mut out1 = core::hint::black_box([0u8; 32]);
+    let mut out2 = core::hint::black_box([0u8; 32]);
+    drbg.reseed(&seed);
+    assert!(drbg.is_seeded());
+    let need1 = drbg.draw_32(&tag, &mut out1);
+    let need2 = drbg.draw_32(&tag, &mut out2);
+    assert!(!need1 && !need2);
+    assert!(out1 != out2);
+    drbg.zeroize();
+    assert!(!drbg.is_seeded());
+    println!("uws: DRBG self-test OK (FastKeyErasureDrbg reseed + forward-secure draw + zeroize)");
 }

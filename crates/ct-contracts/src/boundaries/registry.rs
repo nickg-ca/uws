@@ -7,8 +7,8 @@ use uws_x86_ct::symbolic::domain::{RegionDefault, RegionKind, RegionValInv, Regi
 
 use super::super::secrecy_policy::{secrecy_global_region_specs, secrecy_rdata_region_specs};
 use super::super::steady_state::{
-    CONTENT_REF_LEN, MMIO_NOTIFY_LEN, NIC_STRUCT_LEN, QUEUE_MEM_BYTES, StaticGlobalRegion,
-    SteadyStatePlacement, find_content_blob_slice,
+    CONTENT_REF_LEN, MMIO_ISR_LEN, MMIO_NOTIFY_LEN, NIC_STRUCT_LEN, QUEUE_MEM_BYTES,
+    StaticGlobalRegion, SteadyStatePlacement, find_content_blob_slice,
 };
 use uws_ct_dag::pe::PeSections;
 use uws_ct_explorer::contracts::layout::ContractSpecBuilder;
@@ -103,6 +103,7 @@ impl<'a> KernelContractEnv<'a> {
             if matches!(
                 gname,
                 "LIVE_TLS_CFG"
+                    | "LIVE_DRBG"
                     | "LIVE_NET"
                     | "LIVE_NET.tls"
                     | "LIVE_NET.head"
@@ -115,9 +116,10 @@ impl<'a> KernelContractEnv<'a> {
         }
         if let Some(trans) = self.func_static_refs.get(&entry_rip) {
             for g in self.globals {
-                if g.name == "LIVE_TLS_CFG" && trans.contains(&g.base) {
+                if (g.name == "LIVE_TLS_CFG" || g.name == "LIVE_DRBG") && trans.contains(&g.base) {
                     return Err(format!(
-                        "add_public_only_regions: function @ 0x{entry_rip:x} references `LIVE_TLS_CFG`"
+                        "add_public_only_regions: function @ 0x{entry_rip:x} references `{}`",
+                        g.name
                     ));
                 }
             }
@@ -226,7 +228,10 @@ impl<'a> KernelContractEnv<'a> {
 
         for g in self.globals {
             if exclude_secrets
-                && matches!(g.name, "LIVE_TLS_CFG" | "LIVE_NET.tls" | "LIVE_NET.head")
+                && matches!(
+                    g.name,
+                    "LIVE_TLS_CFG" | "LIVE_DRBG" | "LIVE_NET.tls" | "LIVE_NET.head"
+                )
             {
                 continue;
             }
@@ -283,21 +288,29 @@ impl<'a> KernelContractEnv<'a> {
                 self.m3_mode,
                 false,
             );
-            // Partition `VirtioNet` (`[placement.nic_base, +0x78)`) into immutable `StackArgRo`
+            let mmio_isr_ridx = b.add_static_region(
+                RegionKind::StackArgRo,
+                self.placement.mmio_isr_base,
+                MMIO_ISR_LEN,
+                RegionDefault::PubUnknown,
+                false,
+                false,
+            );
+            // Partition `VirtioNet` (`[placement.nic_base, +0x90)`) into immutable `StackArgRo`
             // descriptor/pointer regions and mutable `BufferRw` ring-index regions so every
             // `PtrInRegion` invariant lives on a read-only region and composes across all calls
             // under frozen `crates/x86-ct::cert::check_call_region_invs_exec`!
             let nic_ro_hdr = b.add_static_region(
                 RegionKind::StackArgRo,
                 self.placement.nic_base,
-                0x40,
+                0x48,
                 RegionDefault::PubUnknown,
                 false,
                 false,
             );
             let _nic_rw_rxq = b.add_static_region(
                 RegionKind::BufferRw,
-                self.placement.nic_base + 0x40,
+                self.placement.nic_base + 0x48,
                 0x08,
                 RegionDefault::PubUnknown,
                 false,
@@ -305,7 +318,7 @@ impl<'a> KernelContractEnv<'a> {
             );
             let nic_ro_txq = b.add_static_region(
                 RegionKind::StackArgRo,
-                self.placement.nic_base + 0x48,
+                self.placement.nic_base + 0x50,
                 0x20,
                 RegionDefault::PubUnknown,
                 false,
@@ -313,13 +326,14 @@ impl<'a> KernelContractEnv<'a> {
             );
             let _nic_rw_txq = b.add_static_region(
                 RegionKind::BufferRw,
-                self.placement.nic_base + 0x68,
-                NIC_STRUCT_LEN - 0x68,
+                self.placement.nic_base + 0x70,
+                NIC_STRUCT_LEN - 0x70,
                 RegionDefault::PubUnknown,
                 false,
                 false,
             );
             let mmio_rem_c = b.dag.const_u64(MMIO_NOTIFY_LEN);
+            let mmio_isr_rem_c = b.dag.const_u64(MMIO_ISR_LEN);
             let q_rem_c = b.dag.const_u64(QUEUE_MEM_BYTES);
             let mk_wr = |ridx: u8, off: u32, w: Width, lo: u64, hi: u64| RegionValInv {
                 region_idx: ridx,
@@ -345,6 +359,7 @@ impl<'a> KernelContractEnv<'a> {
                 }
             };
             b.add_region_inv(mk_wr(nic_ro_hdr, 0x08, Width::W32, 0, 16));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x0e, Width::W16, 0, 4095));
             b.add_region_inv(mk_ptr(
                 nic_ro_hdr,
                 0x10,
@@ -352,16 +367,23 @@ impl<'a> KernelContractEnv<'a> {
                 MMIO_NOTIFY_LEN,
                 mmio_rem_c,
             ));
-            b.add_region_inv(mk_wr(nic_ro_hdr, 0x18, Width::W64, 10, 12));
+            b.add_region_inv(mk_ptr(
+                nic_ro_hdr,
+                0x18,
+                mmio_isr_ridx,
+                MMIO_ISR_LEN,
+                mmio_isr_rem_c,
+            ));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x20, Width::W64, 10, 12));
             if let Some(rxq) = rxq_ridx {
-                b.add_region_inv(mk_ptr(nic_ro_hdr, 0x20, rxq, QUEUE_MEM_BYTES, q_rem_c));
+                b.add_region_inv(mk_ptr(nic_ro_hdr, 0x28, rxq, QUEUE_MEM_BYTES, q_rem_c));
             }
-            b.add_region_inv(mk_wr(nic_ro_hdr, 0x28, Width::W64, 1, 4096));
-            b.add_region_inv(mk_wr(nic_ro_hdr, 0x28, Width::W32, 1, 4096));
-            b.add_region_inv(mk_wr(nic_ro_hdr, 0x30, Width::W64, 0, 65536));
-            b.add_region_inv(mk_wr(nic_ro_hdr, 0x30, Width::W32, 0, 65536));
-            b.add_region_inv(mk_wr(nic_ro_hdr, 0x38, Width::W64, 0, 81920));
-            b.add_region_inv(mk_wr(nic_ro_hdr, 0x38, Width::W32, 0, 81920));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x30, Width::W64, 1, 4096));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x30, Width::W32, 1, 4096));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x38, Width::W64, 0, 65536));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x38, Width::W32, 0, 65536));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x40, Width::W64, 0, 81920));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x40, Width::W32, 0, 81920));
             if let Some(txq) = txq_ridx {
                 b.add_region_inv(mk_ptr(nic_ro_txq, 0x00, txq, QUEUE_MEM_BYTES, q_rem_c));
             }

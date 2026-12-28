@@ -72,11 +72,13 @@ pub const STEADY_STATE_STACK_BYTES: u64 = 512 * 1024;
 /// `0x140000000..` and `MMIO_NOTIFY_BASE`).
 pub const STEADY_STATE_STACK_TOP: u64 = 0x0000_0000_8000_0000;
 pub const NIC_STRUCT_BASE: u64 = 0x0000_0000_7000_0000;
-pub const NIC_STRUCT_LEN: u64 = 120; // `size_of::<VirtioNet>()` = 0x78
+pub const NIC_STRUCT_LEN: u64 = 200; // `size_of::<VirtioNet>()` = 0xc8
 pub const CONTENT_REF_BASE: u64 = 0x0000_0000_7000_1000;
 pub const CONTENT_REF_LEN: u64 = 24; // `size_of::<Content<'static>>()` = 0x18 (`blob: &[u8]` + `count: usize`)
 pub const MMIO_NOTIFY_BASE: u64 = 0x1_6000_0000;
 pub const MMIO_NOTIFY_LEN: u64 = 4096; // 4 KiB Modern Virtio 1.0 MMIO notify window
+pub const MMIO_ISR_BASE: u64 = 0x1_6000_1000;
+pub const MMIO_ISR_LEN: u64 = 4096; // 4 KiB Modern Virtio 1.0 MMIO read-to-clear ISR status window
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SteadyStatePlacement {
@@ -84,6 +86,7 @@ pub struct SteadyStatePlacement {
     pub nic_base: u64,
     pub content_base: u64,
     pub mmio_notify_base: u64,
+    pub mmio_isr_base: u64,
 }
 
 impl SteadyStatePlacement {
@@ -93,6 +96,7 @@ impl SteadyStatePlacement {
             nic_base: NIC_STRUCT_BASE,
             content_base: CONTENT_REF_BASE,
             mmio_notify_base: MMIO_NOTIFY_BASE,
+            mmio_isr_base: MMIO_ISR_BASE,
         }
     }
 }
@@ -578,6 +582,7 @@ impl SteadyStatePlacement {
             nic_base,
             content_base,
             mmio_notify_base: MMIO_NOTIFY_BASE,
+            mmio_isr_base: MMIO_ISR_BASE,
         };
         placement.validate_basic()?;
         Ok(placement)
@@ -594,7 +599,11 @@ impl SteadyStatePlacement {
                 self.stack_top
             ));
         }
-        if self.nic_base < 4096 || self.content_base < 4096 || self.mmio_notify_base < 4096 {
+        if self.nic_base < 4096
+            || self.content_base < 4096
+            || self.mmio_notify_base < 4096
+            || self.mmio_isr_base < 4096
+        {
             return Err("SteadyStatePlacement base address < 4096".to_string());
         }
         for (label, addr) in [
@@ -602,6 +611,7 @@ impl SteadyStatePlacement {
             ("nic_base", self.nic_base),
             ("content_base", self.content_base),
             ("mmio_notify_base", self.mmio_notify_base),
+            ("mmio_isr_base", self.mmio_isr_base),
         ] {
             if !addr.is_multiple_of(16) {
                 return Err(format!(
@@ -622,11 +632,16 @@ impl SteadyStatePlacement {
             .mmio_notify_base
             .checked_add(MMIO_NOTIFY_LEN)
             .ok_or_else(|| "MMIO_NOTIFY end overflow".to_string())?;
+        let isr_end = self
+            .mmio_isr_base
+            .checked_add(MMIO_ISR_LEN)
+            .ok_or_else(|| "MMIO_ISR end overflow".to_string())?;
         let spans = [
             ("KERNEL_STACK", stack_start, self.stack_top + 32),
             ("LIVE_NIC", self.nic_base, nic_end),
             ("LIVE_CONTENT", self.content_base, content_end),
             ("MMIO_NOTIFY", self.mmio_notify_base, mmio_end),
+            ("MMIO_ISR", self.mmio_isr_base, isr_end),
         ];
         for i in 0..spans.len() {
             for j in (i + 1)..spans.len() {
@@ -664,6 +679,11 @@ impl SteadyStatePlacement {
                 "MMIO_NOTIFY",
                 self.mmio_notify_base,
                 self.mmio_notify_base + MMIO_NOTIFY_LEN,
+            ),
+            (
+                "MMIO_ISR",
+                self.mmio_isr_base,
+                self.mmio_isr_base + MMIO_ISR_LEN,
             ),
         ];
         for (p_name, ps, pe_end) in placement_spans {

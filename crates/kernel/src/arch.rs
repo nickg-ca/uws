@@ -812,6 +812,9 @@ global_asm!(
     ".global uws_irq_eoi_isr",
     "uws_irq_eoi_isr:",
     "push rax",
+    "mov al, 0xff",
+    "out 0x21, al",
+    "out 0xa1, al",
     "mov al, 0x20",
     "out 0xa0, al",
     "out 0x20, al",
@@ -1036,13 +1039,41 @@ pub fn init_timer_interrupt() {
 }
 
 /// Sleep until the next interrupt (~1 ms PIT tick), then re-disable interrupts.
+/// Unmasks IRQ 0 (PIT) and masks all other PIC IRQs first so callers running
+/// after `idle_wait_irq()` (whose `uws_irq_eoi_isr` leaves both PICs masked at
+/// `0xff`) never deadlock in `hlt`.
 /// @ct_contract(id = ArchIdleWait, public_only)
 #[inline(never)]
 pub fn idle_wait() {
+    outb(0x21, 0xfe); // Unmask IRQ 0 (PIT) only
+    outb(0xa1, 0xff); // Mask all slave IRQs
     // SAFETY: `sti; hlt` atomically enables interrupts at the boundary of `hlt`,
-    // wakes on the 1000 Hz PIT IRQ, and `cli` disables interrupts again.
+    // wakes on the 1000 Hz PIT IRQ (`uws_irq_eoi_isr` re-masks both PICs before
+    // EOI + `iretq`), and `cli` disables interrupts again.
     // Subtracting 8 from RSP keeps RSP strictly inside the callee's M2 stack
     // frame (and 16-byte aligned) when the hardware pushes the 40-byte IRQ frame.
+    unsafe { asm!("sub rsp, 8", "sti", "hlt", "cli", "add rsp, 8",) }
+}
+
+/// Sleep until either the next 1000 Hz PIT tick (IRQ 0) or the given PCI INTx line
+/// (`irq_line` in `1..=15`) fires. `uws_irq_eoi_isr` masks both 8259 PICs (`0xff`)
+/// before `iretq`, preventing level-triggered INTx re-fire before `cli`.
+/// Falls back to PIT-only (IRQ 0) when `irq_line` is `0` or `> 15`.
+#[inline(never)]
+pub fn idle_wait_irq(irq_line: u8) {
+    let mut master_mask: u8 = 0xfe; // IRQ 0 (PIT) unmasked
+    let mut slave_mask: u8 = 0xff;
+    if (1..=7).contains(&irq_line) {
+        master_mask &= !(1u8 << irq_line);
+    } else if (8..=15).contains(&irq_line) {
+        master_mask &= !(1u8 << 2); // cascade IRQ 2
+        slave_mask &= !(1u8 << (irq_line - 8));
+    }
+    outb(0x21, master_mask);
+    outb(0xa1, slave_mask);
+    // SAFETY: `sti; hlt` atomically enables interrupts at `hlt`; `uws_irq_eoi_isr`
+    // masks both PICs before EOI + `iretq`, and `cli` re-disables IF immediately.
+    // Subtracting 8 keeps RSP aligned and inside the callee's M2 stack frame.
     unsafe { asm!("sub rsp, 8", "sti", "hlt", "cli", "add rsp, 8",) }
 }
 

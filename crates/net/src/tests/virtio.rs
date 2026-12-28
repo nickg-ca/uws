@@ -4,9 +4,9 @@ use crate::*;
 fn virtio_rx_desc_plan_modern_and_legacy_chained() {
     let pool = 0x1_4020_0000u64;
 
-    // Non-chained RX (modern or legacy with ANY_LAYOUT) across all 32 slots.
+    // Non-chained RX (modern or legacy with ANY_LAYOUT) across all 256 slots.
     for buf_idx in 0..VIRTIO_NUM_RX_BUFFERS {
-        let plan = build_rx_desc_plan(pool, 64, VIRTIO_MAX_HDR_LEN, false, buf_idx).unwrap();
+        let plan = build_rx_desc_plan(pool, 512, VIRTIO_MAX_HDR_LEN, false, buf_idx).unwrap();
         assert_eq!(plan.count, 1);
         assert_eq!(plan.d0_idx, buf_idx);
         assert_eq!(plan.head as usize, buf_idx);
@@ -20,7 +20,7 @@ fn virtio_rx_desc_plan_modern_and_legacy_chained() {
     // Chained RX (legacy without ANY_LAYOUT) partitions each 2048 B slot into [hdr_len, 2048 - hdr_len].
     for hdr_len in VIRTIO_MIN_HDR_LEN..=VIRTIO_MAX_HDR_LEN {
         for buf_idx in 0..VIRTIO_NUM_RX_BUFFERS {
-            let plan = build_rx_desc_plan(pool, 64, hdr_len, true, buf_idx).unwrap();
+            let plan = build_rx_desc_plan(pool, 512, hdr_len, true, buf_idx).unwrap();
             let slot_start = pool + (buf_idx * VIRTIO_BUF_CAPACITY) as u64;
             let slot_end = slot_start + VIRTIO_BUF_CAPACITY as u64;
             assert_eq!(plan.count, 2);
@@ -41,7 +41,12 @@ fn virtio_rx_desc_plan_modern_and_legacy_chained() {
     }
 
     // Boundary rejections.
-    assert_eq!(build_rx_desc_plan(pool, 64, 12, false, 32), None);
+    assert_eq!(VIRTIO_NUM_RX_BUFFERS, 256);
+    assert_eq!(VIRTIO_RX_POOL_BYTES, 524_288);
+    assert_eq!(build_rx_desc_plan(pool, 512, 12, false, 256), None);
+    assert!(build_rx_desc_plan(pool, 256, 12, false, 255).is_some());
+    assert!(build_rx_desc_plan(pool, 256, 12, true, 127).is_some());
+    assert_eq!(build_rx_desc_plan(pool, 256, 12, true, 128), None);
     assert_eq!(build_rx_desc_plan(pool, 1, 12, false, 0), None);
     assert_eq!(
         build_rx_desc_plan(pool, VIRTIO_MAX_QUEUE_SIZE + 1, 12, false, 0),
@@ -52,7 +57,7 @@ fn virtio_rx_desc_plan_modern_and_legacy_chained() {
     assert_eq!(
         build_rx_desc_plan(
             u64::MAX - (VIRTIO_RX_POOL_BYTES as u64) + 1,
-            64,
+            512,
             12,
             false,
             0
@@ -60,7 +65,14 @@ fn virtio_rx_desc_plan_modern_and_legacy_chained() {
         None
     );
     assert!(
-        build_rx_desc_plan(u64::MAX - (VIRTIO_RX_POOL_BYTES as u64), 64, 12, false, 31).is_some()
+        build_rx_desc_plan(
+            u64::MAX - (VIRTIO_RX_POOL_BYTES as u64),
+            512,
+            12,
+            false,
+            VIRTIO_NUM_RX_BUFFERS - 1
+        )
+        .is_some()
     );
     assert_eq!(build_rx_desc_plan(pool, 6, 10, true, 3), None); // 2*3+1 == 7 >= 6
     assert_eq!(build_rx_desc_plan(pool, 6, 10, false, 6), None);
@@ -203,6 +215,28 @@ fn virtio_queue_offsets_and_pci_mmio_cap_validation() {
         None
     );
 
+    // isr_cfg (type 3): requires cap_len >= 1 and clamps map_len to [4096, 65536].
+    assert_eq!(
+        validate_virtio_pci_mmio_cap(3, 16, 0xfe00_0000, 0x1000, 1, 0),
+        Some((0xfe00_1000, 4096))
+    );
+    assert_eq!(
+        validate_virtio_pci_mmio_cap(3, 16, 0xfe00_0000, 0x1000, 0x2_0000, 0),
+        Some((0xfe00_1000, 65_536))
+    );
+    assert_eq!(
+        validate_virtio_pci_mmio_cap(3, 16, 0xfe00_0000, 0x1000, 0, 0),
+        None
+    );
+    assert_eq!(
+        validate_virtio_pci_mmio_cap(3, 15, 0xfe00_0000, 0x1000, 1, 0),
+        None
+    );
+    assert_eq!(
+        validate_virtio_pci_mmio_cap(3, 16, u64::MAX - 0x100, 0x200, 1, 0),
+        None
+    );
+
     // device_cfg (type 4): requires cap_len >= 6 and clamps map_len to [4096, 65536].
     assert_eq!(
         validate_virtio_pci_mmio_cap(4, 16, 0xfe00_0000, 0x8000, 6, 0),
@@ -223,11 +257,411 @@ fn virtio_queue_offsets_and_pci_mmio_cap_validation() {
 
     // Unknown cfg_type rejected.
     assert_eq!(
-        validate_virtio_pci_mmio_cap(3, 16, 0xfe00_0000, 0x1000, 0x100, 0),
-        None
-    );
-    assert_eq!(
         validate_virtio_pci_mmio_cap(5, 16, 0xfe00_0000, 0x1000, 0x100, 0),
         None
     );
+    assert_eq!(
+        validate_virtio_pci_mmio_cap(6, 16, 0xfe00_0000, 0x1000, 0x100, 0),
+        None
+    );
+}
+
+#[test]
+fn virtio_tx_desc_plan_slot_multi_buffer_and_bounds() {
+    let tx_pool = 0x1_4028_0000u64;
+    assert_eq!(VIRTIO_NUM_TX_BUFFERS, 64);
+    assert_eq!(VIRTIO_TX_BUF_CAPACITY, 16_384);
+    assert_eq!(VIRTIO_TX_POOL_BYTES, 1_048_576);
+
+    // Non-chained TX across all 64 slots (including GSO super-frames up to 16,352 B).
+    for buf_idx in 0..VIRTIO_NUM_TX_BUFFERS {
+        let plan = build_tx_desc_plan_slot(
+            tx_pool,
+            64,
+            VIRTIO_MAX_HDR_LEN,
+            false,
+            buf_idx,
+            MAX_TX_FRAME_LEN,
+        )
+        .unwrap();
+        let slot_start = tx_pool + (buf_idx * VIRTIO_TX_BUF_CAPACITY) as u64;
+        assert_eq!(plan.count, 1);
+        assert_eq!(plan.d0_idx, buf_idx);
+        assert_eq!(plan.head as usize, buf_idx);
+        assert_eq!(plan.d0.flags, 0);
+        assert_eq!(plan.d0.flags & VRING_DESC_F_WRITE, 0);
+        assert_eq!(plan.d0.flags & VRING_DESC_F_NEXT, 0);
+        assert_eq!(plan.d0.addr, slot_start);
+        assert_eq!(plan.d0.len, (VIRTIO_MAX_HDR_LEN + MAX_TX_FRAME_LEN) as u32);
+        assert_eq!(plan.d0.next, 0);
+    }
+
+    // Chained TX across all 64 slots with every valid hdr_len.
+    for hdr_len in VIRTIO_MIN_HDR_LEN..=VIRTIO_MAX_HDR_LEN {
+        let frame_len = VIRTIO_TX_BUF_CAPACITY - hdr_len;
+        for buf_idx in 0..VIRTIO_NUM_TX_BUFFERS {
+            let plan =
+                build_tx_desc_plan_slot(tx_pool, 128, hdr_len, true, buf_idx, frame_len).unwrap();
+            let slot_start = tx_pool + (buf_idx * VIRTIO_TX_BUF_CAPACITY) as u64;
+            let init_end = slot_start + (hdr_len + frame_len) as u64;
+            assert_eq!(plan.count, 2);
+            assert_eq!(plan.d0_idx, 2 * buf_idx);
+            assert_eq!(plan.d1_idx, 2 * buf_idx + 1);
+            assert_eq!(plan.head as usize, plan.d0_idx);
+            assert_eq!(plan.d0.flags, VRING_DESC_F_NEXT);
+            assert_eq!(plan.d0.flags & VRING_DESC_F_WRITE, 0);
+            assert_eq!(plan.d0.next as usize, plan.d1_idx);
+            assert_eq!(plan.d0.addr, slot_start);
+            assert_eq!(plan.d0.len, hdr_len as u32);
+            assert_eq!(plan.d1.flags, 0);
+            assert_eq!(plan.d1.flags & VRING_DESC_F_WRITE, 0);
+            assert_eq!(plan.d1.next, 0);
+            assert_eq!(plan.d1.addr, slot_start + hdr_len as u64);
+            assert_eq!(plan.d1.len, frame_len as u32);
+            assert_eq!(plan.d0.addr + plan.d0.len as u64, plan.d1.addr);
+            assert_eq!(plan.d1.addr + plan.d1.len as u64, init_end);
+        }
+    }
+
+    // Boundary rejections: OOB buf_idx, qsize bounds, hdr_len, frame_len, address overflow.
+    assert_eq!(
+        build_tx_desc_plan_slot(tx_pool, 256, 12, false, VIRTIO_NUM_TX_BUFFERS, 60),
+        None
+    );
+    assert_eq!(build_tx_desc_plan_slot(tx_pool, 64, 10, true, 32, 60), None);
+    assert!(build_tx_desc_plan_slot(tx_pool, 64, 10, true, 31, 60).is_some());
+    assert_eq!(
+        build_tx_desc_plan_slot(tx_pool, 16, 10, false, 16, 60),
+        None
+    );
+    assert!(build_tx_desc_plan_slot(tx_pool, 16, 10, false, 15, 60).is_some());
+    assert_eq!(build_tx_desc_plan_slot(tx_pool, 1, 10, false, 0, 60), None);
+    assert_eq!(
+        build_tx_desc_plan_slot(tx_pool, VIRTIO_MAX_QUEUE_SIZE + 1, 10, false, 0, 60),
+        None
+    );
+    assert_eq!(build_tx_desc_plan_slot(tx_pool, 64, 9, false, 0, 60), None);
+    assert_eq!(build_tx_desc_plan_slot(tx_pool, 64, 13, false, 0, 60), None);
+    assert_eq!(build_tx_desc_plan_slot(tx_pool, 64, 10, false, 0, 0), None);
+    assert_eq!(
+        build_tx_desc_plan_slot(tx_pool, 64, 10, false, 0, VIRTIO_TX_BUF_CAPACITY - 9),
+        None
+    );
+    assert_eq!(
+        build_tx_desc_plan_slot(tx_pool, 64, 12, true, 0, VIRTIO_TX_BUF_CAPACITY - 11),
+        None
+    );
+    assert_eq!(
+        build_tx_desc_plan_slot(
+            u64::MAX - (VIRTIO_TX_POOL_BYTES as u64) + 1,
+            128,
+            12,
+            false,
+            0,
+            60
+        ),
+        None
+    );
+    assert!(
+        build_tx_desc_plan_slot(
+            u64::MAX - (VIRTIO_TX_POOL_BYTES as u64),
+            128,
+            12,
+            false,
+            VIRTIO_NUM_TX_BUFFERS - 1,
+            60
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn virtio_offload_negotiation_and_hdr_encoding() {
+    // TSO4/TSO6 require CSUM; deprecated bit 6 (GSO) is ignored.
+    assert_eq!(negotiate_tx_offloads(0), 0);
+    assert_eq!(negotiate_tx_offloads(1 << 6), 0);
+    assert_eq!(
+        negotiate_tx_offloads(VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_HOST_TSO6 | (1 << 6)),
+        0
+    );
+    assert_eq!(negotiate_tx_offloads(VIRTIO_NET_F_CSUM), TX_OFFLOAD_CSUM);
+    assert_eq!(
+        negotiate_tx_offloads(VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO4),
+        TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4
+    );
+    assert_eq!(
+        negotiate_tx_offloads(VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO6),
+        TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO6
+    );
+    assert_eq!(
+        negotiate_tx_offloads(
+            VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_HOST_TSO6 | (1 << 6)
+        ),
+        TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4 | TX_OFFLOAD_TSO6
+    );
+
+    // 10-byte and 12-byte VirtioNetHdr for plain, CSUM-only, TSO4, TSO6, and SW fallback.
+    let mut hdr12 = [0xffu8; 12];
+    write_virtio_tx_hdr(
+        &mut hdr12,
+        12,
+        TxMeta::plain(),
+        TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4,
+    );
+    assert_eq!(hdr12, [0u8; 12]);
+
+    // CSUM-only IPv4 (GSO_NONE).
+    let meta_csum4 = TxMeta::tcp_offload(0, 34, false, true);
+    let mut hdr10 = [0xffu8; 10];
+    write_virtio_tx_hdr(&mut hdr10, 10, meta_csum4, TX_OFFLOAD_CSUM);
+    assert_eq!(hdr10[0], VIRTIO_NET_HDR_F_NEEDS_CSUM);
+    assert_eq!(hdr10[1], VIRTIO_NET_HDR_GSO_NONE);
+    assert_eq!(u16::from_le_bytes([hdr10[2], hdr10[3]]), 54);
+    assert_eq!(u16::from_le_bytes([hdr10[4], hdr10[5]]), 0);
+    assert_eq!(u16::from_le_bytes([hdr10[6], hdr10[7]]), 34);
+    assert_eq!(u16::from_le_bytes([hdr10[8], hdr10[9]]), 16);
+
+    // TSO4 with 12-byte header (num_buffers MUST be 0).
+    let meta_tso4 = TxMeta::tcp_offload(1420, 34, false, true);
+    hdr12 = [0xffu8; 12];
+    write_virtio_tx_hdr(&mut hdr12, 12, meta_tso4, TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4);
+    assert_eq!(hdr12[0], VIRTIO_NET_HDR_F_NEEDS_CSUM);
+    assert_eq!(hdr12[1], VIRTIO_NET_HDR_GSO_TCPV4);
+    assert_eq!(u16::from_le_bytes([hdr12[2], hdr12[3]]), 54);
+    assert_eq!(u16::from_le_bytes([hdr12[4], hdr12[5]]), 1420);
+    assert_eq!(u16::from_le_bytes([hdr12[6], hdr12[7]]), 34);
+    assert_eq!(u16::from_le_bytes([hdr12[8], hdr12[9]]), 16);
+    assert_eq!(hdr12[10..12], [0, 0]);
+
+    // TSO6 with 12-byte header.
+    let meta_tso6 = TxMeta::tcp_offload(1220, 54, true, true);
+    hdr12 = [0xffu8; 12];
+    write_virtio_tx_hdr(&mut hdr12, 12, meta_tso6, TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO6);
+    assert_eq!(hdr12[0], VIRTIO_NET_HDR_F_NEEDS_CSUM);
+    assert_eq!(hdr12[1], VIRTIO_NET_HDR_GSO_TCPV6);
+    assert_eq!(u16::from_le_bytes([hdr12[2], hdr12[3]]), 74);
+    assert_eq!(u16::from_le_bytes([hdr12[4], hdr12[5]]), 1220);
+    assert_eq!(u16::from_le_bytes([hdr12[6], hdr12[7]]), 54);
+    assert_eq!(u16::from_le_bytes([hdr12[8], hdr12[9]]), 16);
+    assert_eq!(hdr12[10..12], [0, 0]);
+
+    // When HW offloads are absent, header stays all-zero for SW fallback.
+    hdr12 = [0xffu8; 12];
+    write_virtio_tx_hdr(&mut hdr12, 12, meta_tso4, 0);
+    assert_eq!(hdr12, [0u8; 12]);
+}
+
+#[test]
+fn fold_checksum_uninverted_and_tcp_offload_sw_gso() {
+    for &sum in &[
+        0u32,
+        1,
+        0xffff,
+        0x1_0000,
+        0x1_ffff,
+        0x1234_5678,
+        0xffff_ffff,
+    ] {
+        assert_eq!(fold_checksum(sum), !fold_checksum_uninverted(sum));
+    }
+
+    let my_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+    let peer_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+    let my_ip4 = [10, 0, 2, 15];
+    let peer_ip4 = [10, 0, 2, 100];
+    let my_ip6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1];
+    let peer_ip6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2];
+
+    // Parse MSS option tests (EOL/NOP/unknown/clamp/omitted).
+    assert_eq!(TcpSegment::parse_mss(&[], false), TCP_MSS as u16);
+    let bare = [0u8; 20];
+    assert_eq!(TcpSegment::parse_mss(&bare, false), TCP_MSS as u16);
+    let mut syn_opts = [0u8; 28];
+    syn_opts[12] = 0x70; // 28 bytes
+    syn_opts[20] = 1; // NOP
+    syn_opts[21] = 2; // MSS kind
+    syn_opts[22] = 4; // MSS len
+    syn_opts[23] = (1460u16 >> 8) as u8;
+    syn_opts[24] = (1460u16 & 0xff) as u8;
+    syn_opts[25] = 0; // EOL
+    assert_eq!(TcpSegment::parse_mss(&syn_opts, false), TCP_MSS_V4 as u16);
+    assert_eq!(TcpSegment::parse_mss(&syn_opts, true), TCP_MSS as u16);
+    syn_opts[23] = (200u16 >> 8) as u8;
+    syn_opts[24] = (200u16 & 0xff) as u8;
+    assert_eq!(TcpSegment::parse_mss(&syn_opts, false), 536);
+
+    // IPv4 HW CSUM-only writes pseudo-sum including tcp_total_len.
+    let mut frame = [0u8; MAX_TX_FRAME_LEN];
+    let mut meta = TxMeta::plain();
+    let payload_small = [0x42u8; 500];
+    let n4c = write_tcp_ipv4_frame_ex(
+        &mut frame,
+        &peer_mac,
+        &my_mac,
+        &my_ip4,
+        &peer_ip4,
+        7,
+        443,
+        50000,
+        1000,
+        2000,
+        TCP_PSH | TCP_ACK,
+        65535,
+        false,
+        &payload_small,
+        0,
+        TX_OFFLOAD_CSUM,
+        &mut meta,
+    );
+    assert_eq!(n4c, 54 + 500);
+    assert_eq!(meta, TxMeta::tcp_offload(0, 34, false, true));
+    assert_eq!(
+        read_u16_be(&frame[..n4c], 34 + 16),
+        tcp_ipv4_pseudo_sum(&my_ip4, &peer_ip4, 520)
+    );
+
+    // IPv4 HW TSO writes pseudo-sum with tcp_len = 0 and valid IPv4 header checksum.
+    let payload_big = [0x5au8; 3200];
+    let n4t = write_tcp_ipv4_frame_ex(
+        &mut frame,
+        &peer_mac,
+        &my_mac,
+        &my_ip4,
+        &peer_ip4,
+        100,
+        443,
+        50000,
+        10000,
+        2000,
+        TCP_FIN | TCP_PSH | TCP_ACK,
+        65535,
+        false,
+        &payload_big,
+        TCP_MSS_V4 as u16,
+        TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4,
+        &mut meta,
+    );
+    assert_eq!(n4t, 54 + 3200);
+    assert_eq!(
+        meta,
+        TxMeta::tcp_offload(TCP_MSS_V4 as u16, 34, false, true)
+    );
+    assert_eq!(internet_checksum(&frame[14..34]), 0);
+    assert_eq!(
+        read_u16_be(&frame[..n4t], 34 + 16),
+        tcp_ipv4_pseudo_sum(&my_ip4, &peer_ip4, 0)
+    );
+
+    // SW GSO over IPv4 super-frame (3 segments: 1420, 1420, 360).
+    let n4sw = write_tcp_ipv4_frame_ex(
+        &mut frame,
+        &peer_mac,
+        &my_mac,
+        &my_ip4,
+        &peer_ip4,
+        100,
+        443,
+        50000,
+        10000,
+        2000,
+        TCP_FIN | TCP_PSH | TCP_ACK,
+        65535,
+        false,
+        &payload_big,
+        TCP_MSS_V4 as u16,
+        0,
+        &mut meta,
+    );
+    assert_eq!(read_u16_be(&frame[..n4sw], 34 + 16), 0);
+    let mut seg_buf = [0u8; 2048];
+    let mut off = 0usize;
+    let mut idx = 0usize;
+    while off < payload_big.len() {
+        let chunk = (payload_big.len() - off).min(TCP_MSS_V4);
+        let is_last = off + chunk == payload_big.len();
+        let sn = build_gso_segment_from_superframe(
+            &frame[..n4sw],
+            34,
+            false,
+            idx,
+            off,
+            chunk,
+            is_last,
+            &mut seg_buf,
+        )
+        .unwrap();
+        assert_eq!(sn, 54 + chunk);
+        assert_eq!(internet_checksum(&seg_buf[14..34]), 0);
+        assert_eq!(read_u16_be(&seg_buf[..sn], 14 + 4), 100 + idx as u16);
+        let ip = Ipv4Packet::parse(EthFrame::parse(&seg_buf[..sn]).unwrap().payload).unwrap();
+        assert!(tcp_ipv4_checksum_valid(&ip.src, &ip.dst, ip.payload));
+        let seg = TcpSegment::parse(ip.payload).unwrap();
+        assert_eq!(seg.seq, 10000 + off as u32);
+        assert_eq!(seg.payload.len(), chunk);
+        if is_last {
+            assert_eq!(seg.flags, TCP_FIN | TCP_PSH | TCP_ACK);
+        } else {
+            assert_eq!(seg.flags, TCP_ACK);
+        }
+        off += chunk;
+        idx += 1;
+    }
+    assert_eq!(idx, 3);
+
+    // SW GSO over IPv6 super-frame (3 segments: 1220, 1220, 760).
+    let n6t = write_tcp_ipv6_frame_ex(
+        &mut frame,
+        &peer_mac,
+        &my_mac,
+        &my_ip6,
+        &peer_ip6,
+        443,
+        50001,
+        20000,
+        3000,
+        TCP_FIN | TCP_PSH | TCP_ACK,
+        65535,
+        false,
+        &payload_big,
+        TCP_MSS as u16,
+        TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO6,
+        &mut meta,
+    );
+    assert_eq!(n6t, 74 + 3200);
+    assert_eq!(meta, TxMeta::tcp_offload(TCP_MSS as u16, 54, true, true));
+    assert_eq!(
+        read_u16_be(&frame[..n6t], 54 + 16),
+        tcp_ipv6_pseudo_sum(&my_ip6, &peer_ip6, 0)
+    );
+    let mut off6 = 0usize;
+    let mut idx6 = 0usize;
+    while off6 < payload_big.len() {
+        let chunk = (payload_big.len() - off6).min(TCP_MSS);
+        let is_last = off6 + chunk == payload_big.len();
+        let sn = build_gso_segment_from_superframe(
+            &frame[..n6t],
+            54,
+            true,
+            idx6,
+            off6,
+            chunk,
+            is_last,
+            &mut seg_buf,
+        )
+        .unwrap();
+        assert_eq!(sn, 74 + chunk);
+        let ip = Ipv6Packet::parse(EthFrame::parse(&seg_buf[..sn]).unwrap().payload).unwrap();
+        assert!(tcp_ipv6_checksum_valid(&ip.src, &ip.dst, ip.payload));
+        let seg = TcpSegment::parse(ip.payload).unwrap();
+        assert_eq!(seg.seq, 20000 + off6 as u32);
+        assert_eq!(seg.payload.len(), chunk);
+        if is_last {
+            assert_eq!(seg.flags, TCP_FIN | TCP_PSH | TCP_ACK);
+        } else {
+            assert_eq!(seg.flags, TCP_ACK);
+        }
+        off6 += chunk;
+        idx6 += 1;
+    }
+    assert_eq!(idx6, 3);
 }
