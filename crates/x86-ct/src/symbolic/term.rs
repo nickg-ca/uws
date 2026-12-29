@@ -181,6 +181,7 @@ pub(crate) fn check_term_iretq(
     ic: &IretqCert<'_>,
 ) -> (ok: bool)
     requires
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         (rdata_base as int) + (rdata@.len() as int) <= (u64::MAX as int) + 1,
         num_vars >= func.num_func_vars,
@@ -686,6 +687,7 @@ proof fn lemma_deliver_hlt_interrupt_props(
             let frame_rsp = sub(old_rsp & !0xfu64, 40u64);
             let rf = spec_pack_rflags(s.flags, true);
             s_m.regs.len() == 128
+                && s_m.ymm == s.ymm
                 && s_m.rip == s.irq_handler_rip
                 && !s_m.if_flag
                 && s_m.flags == s.flags
@@ -2782,7 +2784,11 @@ pub(crate) proof fn lemma_proxy_func_wf(
         proxy_func.entry_overrides == func.entry_overrides,
         proxy_func.exit_core == func.exit_core,
         proxy_func.exit_overrides == func.exit_overrides,
+        !func.uses_simd,
         proxy_func.alt_exit == func.alt_exit,
+        proxy_func.uses_simd == func.uses_simd,
+        proxy_func.block_entry_ymms == func.block_entry_ymms,
+        proxy_func.exit_ymm == func.exit_ymm,
         proxy_func.blocks@.len() == 3,
         proxy_func.blocks@[0] == func.blocks@[0],
         proxy_func.blocks@[1] == func.blocks@[b1],
@@ -3050,6 +3056,7 @@ pub(crate) fn check_m3_term_jmp(
     edge_ranges: &[M3EdgeRangeMap],
 ) -> (ok: bool)
     requires
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         spec_m3_func_opt_wf(*func, spec_m3_func_opt_of_ref(m3_func)),
         spec_untouched_mask_wf(cur_untouched, func.regions@),
@@ -3128,6 +3135,7 @@ pub(crate) fn check_m3_term_jmp(
                     })
                 ==> exists|next_b: int, next_env: PubEnv|
                     0 <= next_b < func.blocks@.len()
+                    && next_b == (edge.target_block as int)
                     && spec_m3_func_opt_block_lt(spec_m3_func_opt_of_ref(m3_func), next_b)
                     && next_env.vars.len() >= (func.blocks@[next_b].num_entry_vars as nat)
                     && spec_env_agrees_func_prefix(func.num_func_vars as nat, next_env, env)
@@ -3238,6 +3246,7 @@ pub(crate) fn check_m3_term_jmp(
                 })
             implies exists|next_b: int, next_env: PubEnv|
                 0 <= next_b < func.blocks@.len()
+                && next_b == (edge.target_block as int)
                 && spec_m3_func_opt_block_lt(spec_m3_func_opt_of_ref(m3_func), next_b)
                 && next_env.vars.len() >= (func.blocks@[next_b].num_entry_vars as nat)
                 && spec_env_agrees_func_prefix(func.num_func_vars as nat, next_env, env)
@@ -3390,6 +3399,7 @@ proof fn lemma_m3_jcc_arm_step_sound(
     ensures
         exists|next_b: int, next_env: PubEnv|
             0 <= next_b < func.blocks@.len()
+            && next_b == (arm_edge.target_block as int)
             && spec_m3_func_opt_block_lt(m3_func, next_b)
             && next_env.vars.len() >= (func.blocks@[next_b].num_entry_vars as nat)
             && spec_env_agrees_func_prefix(func.num_func_vars as nat, next_env, env)
@@ -3485,6 +3495,7 @@ fn check_m3_term_jcc_const_exec(
     edge_ranges: &[M3EdgeRangeMap],
 ) -> (ok: bool)
     requires
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         spec_m3_func_opt_wf(*func, spec_m3_func_opt_of_ref(m3_func)),
         spec_untouched_mask_wf(cur_untouched, func.regions@),
@@ -3567,6 +3578,7 @@ fn check_m3_term_jcc_const_exec(
                     })
                 ==> exists|next_b: int, next_env: PubEnv|
                     0 <= next_b < func.blocks@.len()
+                    && next_b == (edge.target_block as int)
                     && spec_m3_func_opt_block_lt(spec_m3_func_opt_of_ref(m3_func), next_b)
                     && next_env.vars.len() >= (func.blocks@[next_b].num_entry_vars as nat)
                     && spec_env_agrees_func_prefix(func.num_func_vars as nat, next_env, env)
@@ -3677,6 +3689,7 @@ fn check_m3_term_jcc_const_exec(
                 })
             implies exists|next_b: int, next_env: PubEnv|
                 0 <= next_b < func.blocks@.len()
+                && next_b == (edge.target_block as int)
                 && spec_m3_func_opt_block_lt(spec_m3_func_opt_of_ref(m3_func), next_b)
                 && next_env.vars.len() >= (func.blocks@[next_b].num_entry_vars as nat)
                 && spec_env_agrees_func_prefix(func.num_func_vars as nat, next_env, env)
@@ -3753,6 +3766,7 @@ fn check_m3_term_jcc_sym_exec(
     not_taken_ranges: &[M3EdgeRangeMap],
 ) -> (ok: bool)
     requires
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         spec_m3_func_opt_wf(*func, spec_m3_func_opt_of_ref(m3_func)),
         spec_untouched_mask_wf(cur_untouched, func.regions@),
@@ -3837,6 +3851,7 @@ fn check_m3_term_jcc_sym_exec(
                     })
                 ==> exists|next_b: int, next_env: PubEnv|
                     0 <= next_b < func.blocks@.len()
+                    && (next_b == (te.target_block as int) || next_b == (fe.target_block as int))
                     && spec_m3_func_opt_block_lt(spec_m3_func_opt_of_ref(m3_func), next_b)
                     && next_env.vars.len() >= (func.blocks@[next_b].num_entry_vars as nat)
                     && spec_env_agrees_func_prefix(func.num_func_vars as nat, next_env, env)
@@ -3962,6 +3977,7 @@ fn check_m3_term_jcc_sym_exec(
                 })
             implies exists|next_b: int, next_env: PubEnv|
                 0 <= next_b < func.blocks@.len()
+                && (next_b == (te.target_block as int) || next_b == (fe.target_block as int))
                 && spec_m3_func_opt_block_lt(spec_m3_func_opt_of_ref(m3_func), next_b)
                 && next_env.vars.len() >= (func.blocks@[next_b].num_entry_vars as nat)
                 && spec_env_agrees_func_prefix(func.num_func_vars as nat, next_env, env)
@@ -4059,6 +4075,7 @@ pub(crate) fn check_m3_term_jcc(
     single_trace: bool,
 ) -> (ok: bool)
     requires
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         spec_m3_func_opt_wf(*func, spec_m3_func_opt_of_ref(m3_func)),
         spec_untouched_mask_wf(cur_untouched, func.regions@),
@@ -4140,6 +4157,14 @@ pub(crate) fn check_m3_term_jcc(
                     })
                 ==> exists|next_b: int, next_env: PubEnv|
                     0 <= next_b < func.blocks@.len()
+                    && (match *taken_edge {
+                            Some(te) => next_b == (te.target_block as int),
+                            None => false,
+                        }
+                        || match *not_taken_edge {
+                            Some(nte) => next_b == (nte.target_block as int),
+                            None => false,
+                        })
                     && spec_m3_func_opt_block_lt(spec_m3_func_opt_of_ref(m3_func), next_b)
                     && next_env.vars.len() >= (func.blocks@[next_b].num_entry_vars as nat)
                     && spec_env_agrees_func_prefix(func.num_func_vars as nat, next_env, env)
@@ -4256,6 +4281,7 @@ pub(crate) fn check_m3_term_fallthrough(
     edge_ranges: &[M3EdgeRangeMap],
 ) -> (ok: bool)
     requires
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         spec_m3_func_opt_wf(*func, spec_m3_func_opt_of_ref(m3_func)),
         spec_untouched_mask_wf(cur_untouched, func.regions@),
@@ -4558,6 +4584,7 @@ fn check_m3_term_ret_fast_exec(
 ) -> (ok: bool)
     requires
         matches!(inst, X86Inst::Ret),
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         spec_m3_func_opt_wf(*func, spec_m3_func_opt_of_ref(m3_func)),
         func.num_exit_vars == func.num_func_vars,
@@ -4866,6 +4893,7 @@ fn check_m3_term_ret_general_exec(
 ) -> (ok: bool)
     requires
         matches!(inst, X86Inst::Ret),
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         spec_m3_func_opt_wf(*func, spec_m3_func_opt_of_ref(m3_func)),
         (rdata_base as int) + (rdata@.len() as int) <= (u64::MAX as int) + 1,
@@ -5308,6 +5336,7 @@ fn check_m3_term_ret_primary(
     exit_ranges: &[M3EdgeRangeMap],
 ) -> (ok: bool)
     requires
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         spec_m3_func_opt_wf(*func, spec_m3_func_opt_of_ref(m3_func)),
         (rdata_base as int) + (rdata@.len() as int) <= (u64::MAX as int) + 1,
@@ -5581,6 +5610,7 @@ pub(crate) fn check_m3_term_ret(
     exit_ranges: &[M3EdgeRangeMap],
 ) -> (ok: bool)
     requires
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         spec_m3_func_opt_wf(*func, spec_m3_func_opt_of_ref(m3_func)),
         spec_untouched_mask_wf(cur_untouched, func.regions@),
@@ -5733,6 +5763,7 @@ pub(crate) fn check_m3_term_iretq(
     exit_ranges: &[M3EdgeRangeMap],
 ) -> (ok: bool)
     requires
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         spec_m3_func_opt_wf(*func, spec_m3_func_opt_of_ref(m3_func)),
         (rdata_base as int) + (rdata@.len() as int) <= (u64::MAX as int) + 1,
@@ -6144,6 +6175,7 @@ fn check_m3_term_hlt_no_irq_exec(
         ),
 {
     let func = &funcs[fn_idx];
+    if func.uses_simd { return false; }
     let m3_func = m3_func_opt_at(m3_funcs, fn_idx);
     let nodes = block.nodes;
     let num_vars = block.num_vars;
@@ -6499,6 +6531,7 @@ fn check_m3_term_hlt_irq_exec(
         ),
 {
     let func = &funcs[fn_idx];
+    if func.uses_simd { return false; }
     let m3_func = m3_func_opt_at(m3_funcs, fn_idx);
     let stay_tb = hc.stay_edge.target_block as usize;
     let nodes = block.nodes;
@@ -6512,7 +6545,7 @@ fn check_m3_term_hlt_irq_exec(
     let Some(ref irq) = hc.irq else { return false; };
     let isr_idx = irq.isr_idx as usize;
     let resume_tb = irq.resume_edge.target_block as usize;
-    if isr_idx <= fn_idx || isr_idx >= funcs.len() || false
+    if isr_idx <= fn_idx || isr_idx >= funcs.len() || funcs[isr_idx].uses_simd || false
         || stay_tb >= func.blocks.len() || resume_tb >= func.blocks.len() || match m3_func { Some(mf) => resume_tb >= mf.blocks.len(), None => false }
     {
         return false;
@@ -6735,6 +6768,7 @@ fn check_m3_term_hlt_irq_exec(
                 assert(pisr == 1);
                 assert(proxy_funcs@[pisr] == isr);
                 let ghost m3_isr_opt_spec = spec_m3_opt_at(spec_m3_funcs_opt_of_ref(m3_funcs), isr_idx as int);
+                assert(!isr.uses_simd);
                 assert(spec_eff_m3_entry_prs(m3_isr_opt_spec, 0).len() == 0);
                 lemma_with_pub_ranges_empty(isr.blocks@[0].nodes@, isr.regions@, env_isr, spec_block_entry_rel(isr, isr.blocks@[0], env_isr));
                 assert(spec_eff_m3_block_entry_rel(isr, isr.blocks@[0], m3_isr_opt_spec, 0, env_isr)

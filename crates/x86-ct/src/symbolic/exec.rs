@@ -730,7 +730,7 @@ proof fn lemma_eval_hlt_iret_mem_perms(
 }
 
 #[verifier::spinoff_prover]
-#[verifier::rlimit(40)]
+#[verifier::rlimit(120)]
 proof fn lemma_eval_mov_alu_mem_perms(
     inst: X86Inst,
     inst_len: u64,
@@ -965,7 +965,187 @@ proof fn lemma_eval_ext_rmw_mem_perms(
 /// records `obs.rip == s.rip` and `obs.next_rip == s_next.rip`, and checks every observed
 /// `mem_read`/`mem_write` byte against `s.mem_readable`/`s.mem_writable`.
 #[verifier::spinoff_prover]
-#[verifier::rlimit(40)]
+#[verifier::rlimit(160)]
+proof fn lemma_eval_simd_mem_perms_alu(
+    si: crate::isa::simd::SimdInst,
+    inst_len: u64,
+    ext: ExtStepInput,
+    s: SpecConcreteState,
+)
+    requires
+        eval_inst_ext_spec(X86Inst::Simd(si), inst_len, ext, s).is_some(),
+        matches!(si,
+            crate::isa::simd::SimdInst::SimdBin { .. }
+            | crate::isa::simd::SimdInst::SimdShiftImm { .. }
+            | crate::isa::simd::SimdInst::SimdShuffleImm { .. }
+            | crate::isa::simd::SimdInst::SimdBinImm { .. }
+        ),
+    ensures
+        ({
+            let (s_next, obs) = eval_inst_ext_spec(X86Inst::Simd(si), inst_len, ext, s).unwrap();
+            s_next.mem_readable == s.mem_readable
+                && s_next.mem_writable == s.mem_writable
+                && s_next.mem_sink == s.mem_sink
+                && s_next.mem_dma == s.mem_dma
+                && s_next.irq_handler_rip == s.irq_handler_rip
+                && (s.regs.len() == 128 ==> s_next.regs.len() == 128)
+                && obs.rip == s.rip
+                && obs.next_rip == s_next.rip
+                && (match obs.mem_read {
+                    None => true,
+                    Some((addr, len)) =>
+                        (addr as int) + (len as int) <= (u64::MAX as int) + 1
+                        && (forall|k: int| 0 <= k < (len as int) ==> #[trigger] s.mem_readable[(addr + k) as u64]),
+                })
+                && (match obs.mem_write {
+                    None => true,
+                    Some((addr, len)) =>
+                        (addr as int) + (len as int) <= (u64::MAX as int) + 1
+                        && (forall|k: int| 0 <= k < (len as int) ==> #[trigger] s.mem_writable[(addr + k) as u64]),
+                })
+        }),
+{
+    reveal(eval_inst_ext_spec);
+    reveal(eval_inst_raw_spec);
+    reveal(crate::isa::simd::eval_simd_inst_spec);
+    let fallthrough = s.rip.wrapping_add(inst_len);
+    use crate::isa::simd::SimdInst;
+    match si {
+        SimdInst::SimdBin { is_256, src2_is_mem: true, src2_mem, .. } => {
+            let ea = spec_eval_addr_concrete(s, src2_mem, fallthrough).unwrap();
+            let n: nat = if is_256 { 32 } else { 16 };
+            assert(crate::isa::simd::spec_mem_bytes_readable(s.mem_readable, ea, n));
+        }
+        SimdInst::SimdShuffleImm { is_256, src_is_mem: true, src_mem, .. } => {
+            let ea = spec_eval_addr_concrete(s, src_mem, fallthrough).unwrap();
+            let n: nat = if is_256 { 32 } else { 16 };
+            assert(crate::isa::simd::spec_mem_bytes_readable(s.mem_readable, ea, n));
+        }
+        SimdInst::SimdBinImm { op, is_256, src2_is_mem: true, src2_mem, .. } => {
+            let ea = spec_eval_addr_concrete(s, src2_mem, fallthrough).unwrap();
+            let n: nat = if matches!(op, crate::isa::simd::SimdBinImmOp::Vinserti128) || !is_256 { 16 } else { 32 };
+            assert(crate::isa::simd::spec_mem_bytes_readable(s.mem_readable, ea, n));
+        }
+        _ => {}
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(160)]
+proof fn lemma_eval_simd_mem_perms(
+    si: crate::isa::simd::SimdInst,
+    inst_len: u64,
+    ext: ExtStepInput,
+    s: SpecConcreteState,
+)
+    requires
+        eval_inst_ext_spec(X86Inst::Simd(si), inst_len, ext, s).is_some(),
+    ensures
+        ({
+            let (s_next, obs) = eval_inst_ext_spec(X86Inst::Simd(si), inst_len, ext, s).unwrap();
+            s_next.mem_readable == s.mem_readable
+                && s_next.mem_writable == s.mem_writable
+                && s_next.mem_sink == s.mem_sink
+                && s_next.mem_dma == s.mem_dma
+                && s_next.irq_handler_rip == s.irq_handler_rip
+                && (s.regs.len() == 128 ==> s_next.regs.len() == 128)
+                && obs.rip == s.rip
+                && obs.next_rip == s_next.rip
+                && (match obs.mem_read {
+                    None => true,
+                    Some((addr, len)) =>
+                        (addr as int) + (len as int) <= (u64::MAX as int) + 1
+                        && (forall|k: int| 0 <= k < (len as int) ==> #[trigger] s.mem_readable[(addr + k) as u64]),
+                })
+                && (match obs.mem_write {
+                    None => true,
+                    Some((addr, len)) =>
+                        (addr as int) + (len as int) <= (u64::MAX as int) + 1
+                        && (forall|k: int| 0 <= k < (len as int) ==> #[trigger] s.mem_writable[(addr + k) as u64]),
+                })
+        }),
+{
+    use crate::isa::simd::SimdInst;
+    if matches!(si, SimdInst::SimdBin { .. } | SimdInst::SimdShiftImm { .. } | SimdInst::SimdShuffleImm { .. } | SimdInst::SimdBinImm { .. }) {
+        lemma_eval_simd_mem_perms_alu(si, inst_len, ext, s);
+        return;
+    }
+    reveal(eval_inst_ext_spec);
+    reveal(eval_inst_raw_spec);
+    reveal(spec_write_reg_concrete);
+    reveal(crate::isa::simd::eval_simd_inst_spec);
+    let fallthrough = s.rip.wrapping_add(inst_len);
+    match si {
+        SimdInst::VmovdquLoad { is_256, src, .. } | SimdInst::VmovdqaLoad { is_256, src, .. } => {
+            let ea = spec_eval_addr_concrete(s, src, fallthrough).unwrap();
+            let n: nat = if is_256 { 32 } else { 16 };
+            assert(crate::isa::simd::spec_mem_bytes_readable(s.mem_readable, ea, n));
+            assert(forall|k: int| 0 <= k < n as int ==> #[trigger] s.mem_readable[(ea + k) as u64]);
+        }
+        SimdInst::VmovdquStore { is_256, dst, .. } | SimdInst::VmovdqaStore { is_256, dst, .. } => {
+            let ea = spec_eval_addr_concrete(s, dst, fallthrough).unwrap();
+            let n: nat = if is_256 { 32 } else { 16 };
+            assert(crate::isa::simd::spec_mem_bytes_writable(s.mem_writable, ea, n));
+            assert(forall|k: int| 0 <= k < n as int ==> #[trigger] s.mem_writable[(ea + k) as u64]);
+        }
+        SimdInst::Vextracti128 { dst_is_mem: true, dst_mem, .. } => {
+            let ea = spec_eval_addr_concrete(s, dst_mem, fallthrough).unwrap();
+            assert(crate::isa::simd::spec_mem_bytes_writable(s.mem_writable, ea, 16));
+            assert(forall|k: int| 0 <= k < 16int ==> #[trigger] s.mem_writable[(ea + k) as u64]);
+        }
+        SimdInst::Vbroadcasti128 { src, .. } => {
+            let ea = spec_eval_addr_concrete(s, src, fallthrough).unwrap();
+            assert(crate::isa::simd::spec_mem_bytes_readable(s.mem_readable, ea, 16));
+            assert(forall|k: int| 0 <= k < 16int ==> #[trigger] s.mem_readable[(ea + k) as u64]);
+        }
+        SimdInst::Vpbroadcast { elem, src_is_mem: true, src_mem, .. } => {
+            reveal(spec_read_mem_concrete);
+            let ea = spec_eval_addr_concrete(s, src_mem, fallthrough).unwrap();
+            let w = crate::isa::simd::spec_elem_width(elem);
+            assert(crate::isa::simd::spec_mem_bytes_readable(s.mem_readable, ea, w.spec_bytes() as nat));
+            assert(forall|k: int| 0 <= k < w.spec_bytes() as int ==> #[trigger] s.mem_readable[(ea + k) as u64]);
+        }
+        SimdInst::VmovdToXmm { src: RegOrMem::Mem(addr), .. } => {
+            reveal(spec_read_mem_concrete);
+            let ea = spec_eval_addr_concrete(s, addr, fallthrough).unwrap();
+            assert(forall|k: int| 0 <= k < 4int ==> #[trigger] s.mem_readable[(ea + k) as u64]);
+        }
+        SimdInst::VmovqToXmm { src: RegOrMem::Mem(addr), .. } => {
+            reveal(spec_read_mem_concrete);
+            let ea = spec_eval_addr_concrete(s, addr, fallthrough).unwrap();
+            assert(forall|k: int| 0 <= k < 8int ==> #[trigger] s.mem_readable[(ea + k) as u64]);
+        }
+        SimdInst::VmovdFromXmm { dst: RegOrMem::Mem(addr), .. } => {
+            reveal(spec_write_mem_concrete);
+            let ea = spec_eval_addr_concrete(s, addr, fallthrough).unwrap();
+            assert(forall|k: int| 0 <= k < 4int ==> #[trigger] s.mem_writable[(ea + k) as u64]);
+        }
+        SimdInst::VmovqFromXmm { dst: RegOrMem::Mem(addr), .. } => {
+            reveal(spec_write_mem_concrete);
+            let ea = spec_eval_addr_concrete(s, addr, fallthrough).unwrap();
+            assert(forall|k: int| 0 <= k < 8int ==> #[trigger] s.mem_writable[(ea + k) as u64]);
+        }
+        SimdInst::SimdBin { is_256, src2_is_mem: true, src2_mem, .. } => {
+            let ea = spec_eval_addr_concrete(s, src2_mem, fallthrough).unwrap();
+            let n: nat = if is_256 { 32 } else { 16 };
+            assert(crate::isa::simd::spec_mem_bytes_readable(s.mem_readable, ea, n));
+        }
+        SimdInst::SimdShuffleImm { is_256, src_is_mem: true, src_mem, .. } => {
+            let ea = spec_eval_addr_concrete(s, src_mem, fallthrough).unwrap();
+            let n: nat = if is_256 { 32 } else { 16 };
+            assert(crate::isa::simd::spec_mem_bytes_readable(s.mem_readable, ea, n));
+        }
+        SimdInst::SimdBinImm { op, is_256, src2_is_mem: true, src2_mem, .. } => {
+            let ea = spec_eval_addr_concrete(s, src2_mem, fallthrough).unwrap();
+            let n: nat = if matches!(op, crate::isa::simd::SimdBinImmOp::Vinserti128) || !is_256 { 16 } else { 32 };
+            assert(crate::isa::simd::spec_mem_bytes_readable(s.mem_readable, ea, n));
+        }
+        _ => {}
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(80)]
 pub proof fn lemma_eval_inst_ext_mem_perms(
     inst: X86Inst,
     inst_len: u64,
@@ -1012,6 +1192,26 @@ pub proof fn lemma_eval_inst_ext_mem_perms(
         X86Inst::Mul { .. } | X86Inst::Div { .. }
         | X86Inst::Bswap { .. } | X86Inst::Setcc { .. } | X86Inst::Cmovcc { .. } => {
             lemma_eval_mul_misc_mem_perms(inst, inst_len, ext, s);
+        }
+        X86Inst::Mulx { width, src, .. }
+        | X86Inst::Adcx { width, src, .. }
+        | X86Inst::Adox { width, src, .. } => {
+            reveal(eval_inst_ext_spec);
+            reveal(eval_inst_raw_spec);
+            reveal(eval_bmi2_adx_spec);
+            reveal(spec_resolve_rm_concrete);
+            reveal(spec_read_loc_concrete);
+            reveal(spec_read_mem_concrete);
+            reveal(spec_write_reg_concrete);
+            let fallthrough = s.rip.wrapping_add(inst_len);
+            if let RegOrMem::Mem(addr) = src {
+                let ea = spec_eval_addr_concrete(s, addr, fallthrough).unwrap();
+                assert(spec_mem_range_ok(s.mem_readable, ea, width));
+                assert(forall|k: int| 0 <= k < width.spec_bytes() as int ==> #[trigger] s.mem_readable[(ea + k) as u64]);
+            }
+        }
+        X86Inst::Simd(si) => {
+            lemma_eval_simd_mem_perms(si, inst_len, ext, s);
         }
         X86Inst::PortIn { .. } | X86Inst::PortOut { .. }
         | X86Inst::Rdrand { .. } | X86Inst::Rdseed { .. }

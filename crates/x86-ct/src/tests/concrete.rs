@@ -20,6 +20,8 @@ where
     let cfg = MemLayout {
         rdata: &rdata,
         rdata_base: RDATA_BASE,
+        extra_pub: &[],
+        extra_pub_base: 0,
         stack_perm: &stack_perm,
         stack_base: STACK_BASE,
         arena_perm: &arena_perm,
@@ -30,6 +32,7 @@ where
     let entry_rsp = STACK_BASE + 4000;
     let mut cpu = RelCpu {
         regs: [SecByte::Secret; 128],
+        ymm: crate::concrete::verifier::init_ms_x64_ymm(),
         flags: RelFlags {
             cf: SecBit::Secret,
             pf: SecBit::Secret,
@@ -206,6 +209,8 @@ fn accepts_sandbox_verified_callee_contract_and_rejects_out_of_bounds_callee() {
     let cfg = MemLayout {
         rdata: &rdata,
         rdata_base: RDATA_BASE,
+        extra_pub: &[],
+        extra_pub_base: 0,
         stack_perm: &stack_perm,
         stack_base: STACK_BASE,
         arena_perm: &arena_perm,
@@ -214,6 +219,7 @@ fn accepts_sandbox_verified_callee_contract_and_rejects_out_of_bounds_callee() {
     let entry_rsp = STACK_BASE + 4000;
     let mut cpu = RelCpu {
         regs: [SecByte::Secret; 128],
+        ymm: crate::concrete::verifier::init_ms_x64_ymm(),
         flags: RelFlags {
             cf: SecBit::Secret,
             pf: SecBit::Secret,
@@ -507,4 +513,63 @@ fn rejects_ms_x64_nonvolatile_register_clobber() {
     let _ = SecWord {
         bytes: [SecByte::Secret; 8],
     };
+}
+
+#[test]
+fn rejects_simd_exit_without_ymm0_zero_vzeroupper_or_xmm6_preservation() {
+    // 1. Positive: `vzeroall; ret` zeroes YMM0..15, wait — `vzeroall` clobbers XMM6..15!
+    //    So `vzeroall; ret` MUST be rejected for clobbering MS x64 non-volatile XMM6..15[127:0]!
+    let vzeroall_ret: &[u8] = &[0xc5, 0xfc, 0x77, 0xc3];
+    assert_eq!(
+        run_snippet(vzeroall_ret, |_| {}),
+        Err(CtViolation {
+            rip: CODE_BASE + 3,
+            kind: CtViolationKind::AbiViolation,
+        })
+    );
+
+    // 2. Negative: `vpxor xmm0, xmm0, xmm0; ret` zeroes YMM0, leaves YMM6..15[255:128] Secret
+    //    (missing `vzeroupper` / upper-half cleanup) -> must fail closed!
+    let no_vzeroupper: &[u8] = &[0xc5, 0xf9, 0xef, 0xc0, 0xc3];
+    assert_eq!(
+        run_snippet(no_vzeroupper, |_| {}),
+        Err(CtViolation {
+            rip: CODE_BASE + 4,
+            kind: CtViolationKind::AbiViolation,
+        })
+    );
+
+    // 3. Negative: `vzeroupper; ret` cleans YMM6..15[255:128] and YMM0..5[255:128],
+    //    but leaves YMM0..5[127:0] unzeroed -> must fail closed!
+    let no_ymm0_zero: &[u8] = &[0xc5, 0xf8, 0x77, 0xc3];
+    assert_eq!(
+        run_snippet(no_ymm0_zero, |_| {}),
+        Err(CtViolation {
+            rip: CODE_BASE + 3,
+            kind: CtViolationKind::AbiViolation,
+        })
+    );
+
+    // 4. Negative: `vpxor xmm6, xmm6, xmm6; vzeroupper; ret` clobbers XMM6[127:0] -> must fail!
+    let clobber_xmm6: &[u8] = &[0xc5, 0xc9, 0xef, 0xf6, 0xc5, 0xf8, 0x77, 0xc3];
+    assert_eq!(
+        run_snippet(clobber_xmm6, |_| {}),
+        Err(CtViolation {
+            rip: CODE_BASE + 7,
+            kind: CtViolationKind::AbiViolation,
+        })
+    );
+
+    // 5. Positive: zeroing YMM0..YMM5 (`vpxor ymm{r}, ymm{r}, ymm{r}`) + `vzeroupper; ret` passes!
+    let clean_exit: &[u8] = &[
+        0xc5, 0xfd, 0xef, 0xc0, // vpxor ymm0, ymm0, ymm0
+        0xc5, 0xf5, 0xef, 0xc9, // vpxor ymm1, ymm1, ymm1
+        0xc5, 0xed, 0xef, 0xd2, // vpxor ymm2, ymm2, ymm2
+        0xc5, 0xe5, 0xef, 0xdb, // vpxor ymm3, ymm3, ymm3
+        0xc5, 0xdd, 0xef, 0xe4, // vpxor ymm4, ymm4, ymm4
+        0xc5, 0xd5, 0xef, 0xed, // vpxor ymm5, ymm5, ymm5
+        0xc5, 0xf8, 0x77, // vzeroupper
+        0xc3, // ret
+    ];
+    assert_eq!(run_snippet(clean_exit, |_| {}), Ok(()));
 }

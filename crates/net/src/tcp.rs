@@ -24,9 +24,18 @@ pub const MAX_TLS_CONNS: usize = TLS_POOL_SIZE;
 pub const MAX_TX_FRAME_LEN: usize = 16_352;
 pub const TCP_RCV_WND: u32 = 65535;
 pub const TCP_ADV_WND: u16 = 65535;
-/// Maximum in-flight TCP send window: exact multiple of `TLS_APP_RECORD_MAX_ENC` (`4 * 16_260`),
-/// fitting inside an unscaled 16-bit TCP receive window (`<= 65_535`).
-pub const TCP_SEND_WND: usize = 65_040;
+/// Minimum clamped peer TCP MSS (RFC 879 / RFC 9293).
+pub const TCP_MIN_MSS: usize = 536;
+/// Maximum RFC 7323 TCP Window Scale shift count (`0..=14`).
+pub const TCP_MAX_WSCALE: u8 = 14;
+/// Sentinel `wscale4` nibble stored in a stateless SYN cookie when the client omitted WScale.
+pub const SYN_COOKIE_WSCALE_NONE: u8 = 15;
+/// Initial RFC 5681 congestion window for TLS connections (`1 * TLS_APP_RECORD_MAX_ENC`),
+/// allowing the first full 16 KiB TLS 1.3 record to emit without partial-record splitting.
+pub const TCP_INIT_CWND: u32 = 16_260;
+/// Maximum in-flight TCP send window: exact multiple of `TLS_APP_RECORD_MAX_ENC` (`16 * 16_260`),
+/// enabled via RFC 7323 Window Scaling (`peer_wscale` in `0..=14`).
+pub const TCP_SEND_WND: usize = 260_160;
 
 pub open spec fn spec_seq_add(a: u32, b: nat) -> u32 {
     (((a as nat) + b) % 0x1_0000_0000) as u32
@@ -80,8 +89,86 @@ pub fn is_valid_unicast_ipv4(ip: &[u8; 4]) -> bool {
     !ipv4_eq(ip, &zero_ip) && !ipv4_eq(ip, &bcast_ip) && ip[0] < 224
 }
 
-/// Compute a 32-bit SHA-256 PRF TCP Initial Sequence Number / stateless SYN cookie
-/// over a 256-bit secret, 4-tuple, client ISN, and 64-second epoch counter.
+/// Encode `(mss, peer_wscale_opt)` into the 6-bit stateless SYN cookie payload
+/// `data6 = (wscale4 << 2) | mss2`:
+/// - `wscale4` is `0..=14` (clamped per RFC 7323 §2.3) when WScale was offered, or `15` when absent.
+/// - `mss2` is the floor-matched index into `[536, 1220, 1360, 1420]`.
+#[inline]
+pub fn encode_syn_cookie_data6(mss: u16, peer_wscale_opt: Option<u8>, is_ipv6: bool) -> (data6: u8)
+    ensures
+        data6 < 64u8,
+{
+    let eff_mss = clamp_peer_mss(mss, is_ipv6);
+    let mss2: u8 = if eff_mss >= 1420 {
+        3u8
+    } else if eff_mss >= 1360 {
+        2u8
+    } else if eff_mss >= 1220 {
+        1u8
+    } else {
+        0u8
+    };
+    let wscale4: u8 = match peer_wscale_opt {
+        Some(ws) => {
+            if ws > TCP_MAX_WSCALE {
+                TCP_MAX_WSCALE
+            } else {
+                ws
+            }
+        },
+        None => SYN_COOKIE_WSCALE_NONE,
+    };
+    let d: u8 = (wscale4 << 2u8) | mss2;
+    proof {
+        assert(((wscale4 << 2u8) | mss2) < 64u8) by (bit_vector)
+            requires
+                wscale4 <= 15u8,
+                mss2 <= 3u8,
+        ;
+    }
+    d
+}
+
+/// Decode the 6-bit stateless SYN cookie payload into `(peer_wscale, wscale_enabled, peer_mss)`.
+/// When `wscale4 == 15`, returns `(0, false, peer_mss)` per RFC 7323 §2.2.
+#[inline(always)]
+pub fn decode_syn_cookie_data6(data6: u8, is_ipv6: bool) -> (res: (u8, bool, u16))
+    ensures
+        res.0 <= TCP_MAX_WSCALE,
+        !res.1 ==> res.0 == 0,
+        536u16 <= res.2,
+        res.2 <= (if is_ipv6 { TCP_MSS as u16 } else { TCP_MSS_V4 as u16 }),
+{
+    let d = data6 & 0x3fu8;
+    let wscale4: u8 = d >> 2u8;
+    let mss2: u8 = d & 0x03u8;
+    proof {
+        assert((d >> 2u8) <= 15u8) by (bit_vector)
+            requires
+                d == (data6 & 0x3fu8),
+        ;
+    }
+    let (peer_wscale, wscale_enabled) = if wscale4 == SYN_COOKIE_WSCALE_NONE {
+        (0u8, false)
+    } else {
+        (wscale4, true)
+    };
+    let raw_mss: u16 = if mss2 == 3u8 {
+        1420u16
+    } else if mss2 == 2u8 {
+        1360u16
+    } else if mss2 == 1u8 {
+        1220u16
+    } else {
+        536u16
+    };
+    let peer_mss = clamp_peer_mss(raw_mss, is_ipv6);
+    (peer_wscale, wscale_enabled, peer_mss)
+}
+
+/// Compute a 32-bit authenticated `26+6`-bit SHA-256 stateless TCP SYN cookie over a
+/// 53-byte preimage:
+/// `secret (32) || src_ip (4) || src_port (2) || dst_ip (4) || dst_port (2) || client_isn (4) || epoch (4) || data6 (1)`.
 #[inline(never)]
 pub fn compute_syn_cookie(
     secret: &[u8; 32],
@@ -91,8 +178,13 @@ pub fn compute_syn_cookie(
     dst_port: u16,
     client_isn: u32,
     epoch: u32,
-) -> (cookie: u32) {
-    let mut preimage = [0u8; 52];
+    data6: u8,
+) -> (cookie: u32)
+    ensures
+        (cookie & 0x3fu32) == ((data6 & 0x3fu8) as u32),
+{
+    let d6 = data6 & 0x3fu8;
+    let mut preimage = [0u8; 53];
     let mut i: usize = 0;
     while i < 32
         invariant
@@ -114,13 +206,24 @@ pub fn compute_syn_cookie(
     write_u16_be(&mut preimage, 42, dst_port);
     write_u32_be(&mut preimage, 44, client_isn);
     write_u32_be(&mut preimage, 48, epoch);
+    preimage[52] = d6;
     let digest = sha256(&preimage);
     zeroize_slice(&mut preimage);
-    read_u32_be(&digest, 0)
+    let raw = read_u32_be(&digest, 0);
+    let tag26 = raw >> 6u32;
+    let d6_u32 = d6 as u32;
+    let cookie = (tag26 << 6u32) | d6_u32;
+    proof {
+        assert((((raw >> 6u32) << 6u32) | (d6 as u32)) & 0x3fu32 == (d6 as u32)) by (bit_vector)
+            requires
+                d6 == (data6 & 0x3fu8),
+        ;
+    }
+    cookie
 }
 
-/// Verify a stateless SHA-256 SYN cookie across the current and immediately preceding
-/// 64-second epoch window (`[epoch - 1, epoch]`).
+/// Verify an authenticated `26+6`-bit stateless SHA-256 SYN cookie across the current and
+/// immediately preceding 64-second epoch window (`[epoch - 1, epoch]`).
 pub fn verify_syn_cookie(
     secret: &[u8; 32],
     src_ip: &[u8; 4],
@@ -131,19 +234,22 @@ pub fn verify_syn_cookie(
     cookie: u32,
     epoch: u32,
 ) -> bool {
-    let c_now = compute_syn_cookie(secret, src_ip, src_port, dst_ip, dst_port, client_isn, epoch);
+    let data6 = (cookie & 0x3fu32) as u8;
+    let c_now =
+        compute_syn_cookie(secret, src_ip, src_port, dst_ip, dst_port, client_isn, epoch, data6);
     if cookie == c_now {
         return true;
     }
     let prev_epoch = seq_sub(epoch, 1);
-    let c_prev =
-        compute_syn_cookie(secret, src_ip, src_port, dst_ip, dst_port, client_isn, prev_epoch);
+    let c_prev = compute_syn_cookie(
+        secret, src_ip, src_port, dst_ip, dst_port, client_isn, prev_epoch, data6,
+    );
     cookie == c_prev
 }
 
-/// Compute a 32-bit SHA-256 PRF TCPv6 Initial Sequence Number / stateless SYN cookie
-/// over a 76-byte preimage:
-/// `secret (32) || src_ip (16) || src_port (2) || dst_ip (16) || dst_port (2) || client_isn (4) || epoch (4)`.
+/// Compute a 32-bit authenticated `26+6`-bit SHA-256 stateless TCPv6 SYN cookie over a
+/// 77-byte preimage:
+/// `secret (32) || src_ip (16) || src_port (2) || dst_ip (16) || dst_port (2) || client_isn (4) || epoch (4) || data6 (1)`.
 #[inline(never)]
 pub fn compute_syn_cookie_v6(
     secret: &[u8; 32],
@@ -153,8 +259,13 @@ pub fn compute_syn_cookie_v6(
     dst_port: u16,
     client_isn: u32,
     epoch: u32,
-) -> (cookie: u32) {
-    let mut preimage = [0u8; 76];
+    data6: u8,
+) -> (cookie: u32)
+    ensures
+        (cookie & 0x3fu32) == ((data6 & 0x3fu8) as u32),
+{
+    let d6 = data6 & 0x3fu8;
+    let mut preimage = [0u8; 77];
     let mut i: usize = 0;
     while i < 32
         invariant
@@ -170,12 +281,23 @@ pub fn compute_syn_cookie_v6(
     write_u16_be(&mut preimage, 66, dst_port);
     write_u32_be(&mut preimage, 68, client_isn);
     write_u32_be(&mut preimage, 72, epoch);
+    preimage[76] = d6;
     let digest = sha256(&preimage);
     zeroize_slice(&mut preimage);
-    read_u32_be(&digest, 0)
+    let raw = read_u32_be(&digest, 0);
+    let tag26 = raw >> 6u32;
+    let d6_u32 = d6 as u32;
+    let cookie = (tag26 << 6u32) | d6_u32;
+    proof {
+        assert((((raw >> 6u32) << 6u32) | (d6 as u32)) & 0x3fu32 == (d6 as u32)) by (bit_vector)
+            requires
+                d6 == (data6 & 0x3fu8),
+        ;
+    }
+    cookie
 }
 
-/// Verify a stateless SHA-256 IPv6 SYN cookie across `[epoch - 1, epoch]`.
+/// Verify an authenticated `26+6`-bit stateless SHA-256 IPv6 SYN cookie across `[epoch - 1, epoch]`.
 pub fn verify_syn_cookie_v6(
     secret: &[u8; 32],
     src_ip: &[u8; 16],
@@ -186,14 +308,16 @@ pub fn verify_syn_cookie_v6(
     cookie: u32,
     epoch: u32,
 ) -> bool {
-    let c_now =
-        compute_syn_cookie_v6(secret, src_ip, src_port, dst_ip, dst_port, client_isn, epoch);
+    let data6 = (cookie & 0x3fu32) as u8;
+    let c_now = compute_syn_cookie_v6(
+        secret, src_ip, src_port, dst_ip, dst_port, client_isn, epoch, data6,
+    );
     if cookie == c_now {
         return true;
     }
     let prev_epoch = seq_sub(epoch, 1);
     let c_prev = compute_syn_cookie_v6(
-        secret, src_ip, src_port, dst_ip, dst_port, client_isn, prev_epoch,
+        secret, src_ip, src_port, dst_ip, dst_port, client_isn, prev_epoch, data6,
     );
     cookie == c_prev
 }
@@ -312,16 +436,22 @@ impl<'a> TcpSegment<'a> {
         })
     }
 
-    /// Parse the TCP Maximum Segment Size option (kind 2, len 4) from a raw TCP segment `b`.
-    /// Clamps any parsed MSS to `536..=1420` (IPv4) or `536..=1220` (IPv6); returns `1220`
-    /// when the peer omits the option or provides a malformed option list.
-    pub fn parse_mss(b: &[u8], is_ipv6: bool) -> (mss: u16)
+    /// Parse TCP `SYN` options for MSS (kind 2, len 4) and Window Scale (kind 3, len 3).
+    ///
+    /// - `mss` is clamped to `536..=1420` (IPv4) or `536..=1220` (IPv6); returns `1220` when
+    ///   absent or malformed.
+    /// - `peer_wscale_opt` is `Some(shift.min(14))` per RFC 7323 §2.3 when a valid Window Scale
+    ///   option is present, or `None` when omitted.
+    pub fn parse_syn_options(b: &[u8], is_ipv6: bool) -> (res: (u16, Option<u8>))
         ensures
-            536u16 <= mss,
-            mss <= (if is_ipv6 { TCP_MSS as u16 } else { TCP_MSS_V4 as u16 }),
+            536u16 <= res.0,
+            res.0 <= (if is_ipv6 { TCP_MSS as u16 } else { TCP_MSS_V4 as u16 }),
+            res.1 matches Some(ws) ==> ws <= TCP_MAX_WSCALE,
     {
-        if b.len() < TCP_MIN_HDR_LEN {
-            return TCP_MSS as u16;
+        let mut mss: u16 = TCP_MSS as u16;
+        let mut wscale_opt: Option<u8> = None;
+        if b.len() < TCP_MIN_HDR_LEN + 4 {
+            return (mss, None);
         }
         let dof_byte: u8 = b[12];
         let dof_words = (dof_byte >> 4u8) as usize;
@@ -331,15 +461,24 @@ impl<'a> TcpSegment<'a> {
         ;
         let hdr_len = dof_words * 4;
         if hdr_len <= TCP_MIN_HDR_LEN || hdr_len > b.len() {
-            return TCP_MSS as u16;
+            return (mss, None);
         }
+        let blen = b.len();
         let mut off: usize = TCP_MIN_HDR_LEN;
-        while off < hdr_len
+        let mut saw_mss = false;
+        while off < hdr_len && off < blen
             invariant
                 TCP_MIN_HDR_LEN <= off <= hdr_len,
                 hdr_len <= b@.len(),
+                blen == b@.len(),
+                536u16 <= mss,
+                mss <= (if is_ipv6 { TCP_MSS as u16 } else { TCP_MSS_V4 as u16 }),
+                wscale_opt matches Some(ws) ==> ws <= TCP_MAX_WSCALE,
             decreases hdr_len - off,
         {
+            if off >= b.len() {
+                break;
+            }
             let kind = b[off];
             if kind == 0 {
                 break;
@@ -347,21 +486,41 @@ impl<'a> TcpSegment<'a> {
             if kind == 1 {
                 off = off + 1;
             } else {
-                if off + 1 >= hdr_len {
+                if off + 1 >= hdr_len || off + 1 >= blen {
                     break;
                 }
                 let opt_len = b[off + 1] as usize;
-                if opt_len < 2 || opt_len > hdr_len - off {
+                if opt_len < 2 || opt_len > hdr_len - off || opt_len > blen - off {
                     break;
                 }
-                if kind == 2 && opt_len == 4 {
+                if kind == 2 && opt_len == 4 && !saw_mss && off + 3 < blen {
                     let raw = read_u16_be(b, off + 2);
-                    return clamp_peer_mss(raw, is_ipv6);
+                    mss = clamp_peer_mss(raw, is_ipv6);
+                    saw_mss = true;
+                } else if kind == 3 && opt_len == 3 && wscale_opt.is_none() && off + 2 < blen {
+                    let raw_ws = b[off + 2];
+                    let clamped_ws = if raw_ws > TCP_MAX_WSCALE {
+                        TCP_MAX_WSCALE
+                    } else {
+                        raw_ws
+                    };
+                    wscale_opt = Some(clamped_ws);
                 }
                 off = off + opt_len;
             }
         }
-        TCP_MSS as u16
+        (mss, wscale_opt)
+    }
+
+    /// Parse the TCP Maximum Segment Size option (kind 2, len 4) from a raw TCP segment `b`.
+    /// Clamps any parsed MSS to `536..=1420` (IPv4) or `536..=1220` (IPv6); returns `1220`
+    /// when the peer omits the option or provides a malformed option list.
+    pub fn parse_mss(b: &[u8], is_ipv6: bool) -> (mss: u16)
+        ensures
+            536u16 <= mss,
+            mss <= (if is_ipv6 { TCP_MSS as u16 } else { TCP_MSS_V4 as u16 }),
+    {
+        Self::parse_syn_options(b, is_ipv6).0
     }
 }
 
@@ -791,9 +950,11 @@ pub fn build_gso_segment_from_superframe(
     Some(out_len)
 }
 
-/// Write a complete Ethernet + IPv4 + TCP frame into `buf`.
-/// When `with_mss_opt` is true, appends the 4-byte MSS option (`1420` bytes) to the TCP header.
-pub fn write_tcp_ipv4_frame(
+/// Write a complete Ethernet + IPv4 + TCP frame into `buf` with explicit SYN option framing:
+/// - `opts_mode == 0`: no options (`20 B` TCP header)
+/// - `opts_mode == 1`: 4-byte MSS option (`[2, 4, mss_hi, mss_lo]`)
+/// - `opts_mode == 2`: 8-byte MSS + NOP + WScale(0) options (`[2, 4, mss_hi, mss_lo, 1, 3, 3, 0]`)
+pub fn write_tcp_ipv4_frame_syn_opts(
     buf: &mut [u8],
     dst_mac: &[u8; 6],
     src_mac: &[u8; 6],
@@ -806,7 +967,7 @@ pub fn write_tcp_ipv4_frame(
     ack: u32,
     flags: u8,
     window: u16,
-    with_mss_opt: bool,
+    opts_mode: u8,
     payload: &[u8],
 ) -> (n: usize)
     requires
@@ -817,10 +978,16 @@ pub fn write_tcp_ipv4_frame(
         n <= final(buf)@.len(),
         n <= MIN_TX_BUF_LEN,
 {
-    let opts_len: usize = if with_mss_opt { 4 } else { 0 };
+    let opts_len: usize = if opts_mode == 2 {
+        8
+    } else if opts_mode == 1 {
+        4
+    } else {
+        0
+    };
     let tcp_hdr_len: usize = TCP_MIN_HDR_LEN + opts_len;
     let data_off: usize = ETH_HDR_LEN + IPV4_HDR_LEN + tcp_hdr_len;
-    let max_payload: usize = MIN_TX_BUF_LEN - (ETH_HDR_LEN + IPV4_HDR_LEN + TCP_MIN_HDR_LEN + 4);
+    let max_payload: usize = MIN_TX_BUF_LEN - (ETH_HDR_LEN + IPV4_HDR_LEN + TCP_MIN_HDR_LEN + 8);
     if buf.len() < MIN_TX_BUF_LEN || payload.len() > max_payload {
         return 0;
     }
@@ -851,16 +1018,28 @@ pub fn write_tcp_ipv4_frame(
     write_u16_be(buf, tcp_off + 2, dst_port);
     write_u32_be(buf, tcp_off + 4, seq);
     write_u32_be(buf, tcp_off + 8, ack);
-    buf[tcp_off + 12] = if with_mss_opt { 0x60 } else { 0x50 };
+    buf[tcp_off + 12] = if opts_mode == 2 {
+        0x70
+    } else if opts_mode == 1 {
+        0x60
+    } else {
+        0x50
+    };
     buf[tcp_off + 13] = flags;
     write_u16_be(buf, tcp_off + 14, window);
     write_u16_be(buf, tcp_off + 16, 0); // checksum placeholder
     write_u16_be(buf, tcp_off + 18, 0); // urgent pointer
 
-    if with_mss_opt {
+    if opts_mode == 1 || opts_mode == 2 {
         buf[tcp_off + 20] = 2;
         buf[tcp_off + 21] = 4;
         write_u16_be(buf, tcp_off + 22, TCP_MSS_V4 as u16);
+    }
+    if opts_mode == 2 {
+        buf[tcp_off + 24] = 1; // NOP
+        buf[tcp_off + 25] = 3; // Window Scale kind
+        buf[tcp_off + 26] = 3; // Window Scale length
+        buf[tcp_off + 27] = 0; // rcv_wscale = 0
     }
 
     let plen = payload.len();
@@ -886,6 +1065,50 @@ pub fn write_tcp_ipv4_frame(
     let tcp_csum = tcp_ipv4_checksum(src_ip, dst_ip, &buf[tcp_off..frame_total_len]);
     write_u16_be(buf, tcp_off + 16, tcp_csum);
     frame_total_len
+}
+
+/// Write a complete Ethernet + IPv4 + TCP frame into `buf`.
+/// When `with_mss_opt` is true, appends the 4-byte MSS option (`1420` bytes) to the TCP header.
+pub fn write_tcp_ipv4_frame(
+    buf: &mut [u8],
+    dst_mac: &[u8; 6],
+    src_mac: &[u8; 6],
+    src_ip: &[u8; 4],
+    dst_ip: &[u8; 4],
+    ip_id: u16,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    with_mss_opt: bool,
+    payload: &[u8],
+) -> (n: usize)
+    requires
+        old(buf)@.len() >= MIN_TX_BUF_LEN,
+        payload@.len() <= TCP_MSS,
+    ensures
+        final(buf)@.len() == old(buf)@.len(),
+        n <= final(buf)@.len(),
+        n <= MIN_TX_BUF_LEN,
+{
+    write_tcp_ipv4_frame_syn_opts(
+        buf,
+        dst_mac,
+        src_mac,
+        src_ip,
+        dst_ip,
+        ip_id,
+        src_port,
+        dst_port,
+        seq,
+        ack,
+        flags,
+        window,
+        if with_mss_opt { 1 } else { 0 },
+        payload,
+    )
 }
 
 /// Emit an RFC 9293 §3.5.2 TCP `RST` reply for an incoming segment targeting a closed
@@ -959,9 +1182,11 @@ pub fn write_closed_rst_reply(
     Some(n)
 }
 
-/// Write a complete Ethernet + IPv6 + TCP frame into `buf`.
-/// When `with_mss_opt` is true, appends the 4-byte MSS option (`1220` bytes) to the TCP header.
-pub fn write_tcp_ipv6_frame(
+/// Write a complete Ethernet + IPv6 + TCP frame into `buf` with explicit SYN option framing:
+/// - `opts_mode == 0`: no options (`20 B` TCP header)
+/// - `opts_mode == 1`: 4-byte MSS option (`[2, 4, mss_hi, mss_lo]`)
+/// - `opts_mode == 2`: 8-byte MSS + NOP + WScale(0) options (`[2, 4, mss_hi, mss_lo, 1, 3, 3, 0]`)
+pub fn write_tcp_ipv6_frame_syn_opts(
     buf: &mut [u8],
     dst_mac: &[u8; 6],
     src_mac: &[u8; 6],
@@ -973,7 +1198,7 @@ pub fn write_tcp_ipv6_frame(
     ack: u32,
     flags: u8,
     window: u16,
-    with_mss_opt: bool,
+    opts_mode: u8,
     payload: &[u8],
 ) -> (n: usize)
     requires
@@ -984,10 +1209,16 @@ pub fn write_tcp_ipv6_frame(
         n <= final(buf)@.len(),
         n <= MIN_TX_BUF_LEN,
 {
-    let opts_len: usize = if with_mss_opt { 4 } else { 0 };
+    let opts_len: usize = if opts_mode == 2 {
+        8
+    } else if opts_mode == 1 {
+        4
+    } else {
+        0
+    };
     let tcp_hdr_len: usize = TCP_MIN_HDR_LEN + opts_len;
     let data_off: usize = ETH_HDR_LEN + IPV6_HDR_LEN + tcp_hdr_len;
-    let max_payload: usize = MIN_TX_BUF_LEN - (ETH_HDR_LEN + IPV6_HDR_LEN + TCP_MIN_HDR_LEN + 4);
+    let max_payload: usize = MIN_TX_BUF_LEN - (ETH_HDR_LEN + IPV6_HDR_LEN + TCP_MIN_HDR_LEN + 8);
     if buf.len() < MIN_TX_BUF_LEN || payload.len() > max_payload {
         return 0;
     }
@@ -1010,16 +1241,28 @@ pub fn write_tcp_ipv6_frame(
     write_u16_be(buf, tcp_off + 2, dst_port);
     write_u32_be(buf, tcp_off + 4, seq);
     write_u32_be(buf, tcp_off + 8, ack);
-    buf[tcp_off + 12] = if with_mss_opt { 0x60 } else { 0x50 };
+    buf[tcp_off + 12] = if opts_mode == 2 {
+        0x70
+    } else if opts_mode == 1 {
+        0x60
+    } else {
+        0x50
+    };
     buf[tcp_off + 13] = flags;
     write_u16_be(buf, tcp_off + 14, window);
     write_u16_be(buf, tcp_off + 16, 0);
     write_u16_be(buf, tcp_off + 18, 0);
 
-    if with_mss_opt {
+    if opts_mode == 1 || opts_mode == 2 {
         buf[tcp_off + 20] = 2;
         buf[tcp_off + 21] = 4;
         write_u16_be(buf, tcp_off + 22, TCP_MSS as u16);
+    }
+    if opts_mode == 2 {
+        buf[tcp_off + 24] = 1; // NOP
+        buf[tcp_off + 25] = 3; // Window Scale kind
+        buf[tcp_off + 26] = 3; // Window Scale length
+        buf[tcp_off + 27] = 0; // rcv_wscale = 0
     }
 
     let plen = payload.len();
@@ -1045,6 +1288,48 @@ pub fn write_tcp_ipv6_frame(
     let tcp_csum = tcp_ipv6_checksum(src_ip, dst_ip, &buf[tcp_off..frame_total_len]);
     write_u16_be(buf, tcp_off + 16, tcp_csum);
     frame_total_len
+}
+
+/// Write a complete Ethernet + IPv6 + TCP frame into `buf`.
+/// When `with_mss_opt` is true, appends the 4-byte MSS option (`1220` bytes) to the TCP header.
+pub fn write_tcp_ipv6_frame(
+    buf: &mut [u8],
+    dst_mac: &[u8; 6],
+    src_mac: &[u8; 6],
+    src_ip: &[u8; 16],
+    dst_ip: &[u8; 16],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    with_mss_opt: bool,
+    payload: &[u8],
+) -> (n: usize)
+    requires
+        old(buf)@.len() >= MIN_TX_BUF_LEN,
+        payload@.len() <= TCP_MSS,
+    ensures
+        final(buf)@.len() == old(buf)@.len(),
+        n <= final(buf)@.len(),
+        n <= MIN_TX_BUF_LEN,
+{
+    write_tcp_ipv6_frame_syn_opts(
+        buf,
+        dst_mac,
+        src_mac,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        seq,
+        ack,
+        flags,
+        window,
+        if with_mss_opt { 1 } else { 0 },
+        payload,
+    )
 }
 
 /// Emit an RFC 9293 §3.5.2 TCPv6 `RST` reply for an incoming segment targeting a closed

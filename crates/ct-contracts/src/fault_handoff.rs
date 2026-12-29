@@ -558,6 +558,9 @@ fn build_single_func_ref<'a>(f: &'a OwnedFuncCert, blks: &'a [BlockCert<'a>]) ->
         exit_overrides: &f.exit_overrides,
         alt_exit: f.alt_exit.as_ref().map(|a| a.as_cert_ref()),
         blocks: blks,
+        uses_simd: f.uses_simd,
+        block_entry_ymms: &f.block_entry_ymms,
+        exit_ymm: f.exit_ymm,
     }
 }
 
@@ -672,6 +675,7 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
     }
     let mut cpu = RelCpu {
         regs,
+        ymm: uws_x86_ct::concrete::verifier::init_ms_x64_ymm(),
         flags: RelFlags {
             cf: SecBit::Secret,
             pf: SecBit::Secret,
@@ -687,6 +691,8 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
     let cfg = MemLayout {
         rdata: &pe.rdata,
         rdata_base: pe.rdata_base,
+        extra_pub: &[],
+        extra_pub_base: 0,
         stack_perm: &stack_perm,
         stack_base,
         arena_perm: &arena_perm,
@@ -2208,7 +2214,7 @@ pub fn verify_post_ebs_enter_trampoline_m2(
         ud2_regs[slot] = match rn_root.exit_core.regs[slot] {
             AbsByte::Secret => AbsByte::Secret,
             AbsByte::Const(c) => AbsByte::Const(c),
-            AbsByte::Param(_) => AbsByte::Secret,
+            AbsByte::Param(_) | AbsByte::CallerXmm(_) => AbsByte::Secret,
             AbsByte::PubExpr { node, byte_idx } => AbsByte::PubExpr {
                 node: full_cal_nm[node as usize],
                 byte_idx,
@@ -2634,6 +2640,9 @@ pub fn verify_post_ebs_enter_trampoline_m2(
         exit_overrides: Vec::new(),
         alt_exit: None,
         blocks: vec![blk0, ud2_blk],
+        uses_simd: false,
+        block_entry_ymms: Vec::new(),
+        exit_ymm: None,
     };
 
     let mut combined = Vec::with_capacity(1 + run_net_funcs.len());

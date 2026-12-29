@@ -321,7 +321,7 @@ fn keccak_round(s: &mut KeccakState, ir: usize)
 
 /// Keccak-f[1600] permutation (FIPS 202 Algorithm 7).
 #[inline(never)]
-/// @ct_contract(id = KeccakF1600, name = "keccak::keccak_f1600", pub_alt(), entry_pub(state), exit_pub(state))
+/// @ct_contract(id = KeccakF1600, name = "keccak::keccak_f1600", pub_out_alt(state), entry_pub(state), exit_pub(state))
 pub fn keccak_f1600(state: &mut KeccakState)
     ensures
         final(state)@ == spec_keccak_f1600(old(state)@),
@@ -341,6 +341,37 @@ pub fn keccak_f1600(state: &mut KeccakState)
             lemma_keccak_rounds_advance(old(state)@, r as nat);
         }
         r += 1;
+    }
+}
+
+/// Scalar 4-way `Keccak-f[1600]` fallback.
+#[inline(never)]
+pub(crate) fn keccak_f1600_x4_scalar(states: &mut [KeccakState; 4])
+    ensures
+        forall|k: int| 0 <= k < 4 ==> final(states)@[k]@ == spec_keccak_f1600(old(states)@[k]@),
+{
+    keccak_f1600(&mut states[0]);
+    keccak_f1600(&mut states[1]);
+    keccak_f1600(&mut states[2]);
+    keccak_f1600(&mut states[3]);
+    let _ = crate::primitives::ct_barrier_u64(states[3][0]);
+}
+
+/// 4-way parallel `Keccak-f[1600]` (`AVX2` accelerated when enabled).
+/// `ws` is a caller-supplied 1,600-byte ping-pong workspace (kept separate from the
+/// callee's saved-GPR stack frame so M3 can track it as a pure `PubMemRange`).
+#[inline(never)]
+pub fn keccak_f1600_x4(states: &mut [KeccakState; 4], ws: &mut [KeccakState; 8])
+    requires
+        forall|k: int, j: int| 0 <= k < 8 && 0 <= j < 25 ==> old(ws)@[k]@[j] == 0u64,
+    ensures
+        forall|k: int| 0 <= k < 4 ==> final(states)@[k]@ == spec_keccak_f1600(old(states)@[k]@),
+        forall|k: int, j: int| 0 <= k < 8 && 0 <= j < 25 ==> final(ws)@[k]@[j] == 0u64,
+{
+    if (crate::simd_hs::hs_simd_caps() & crate::simd_hs::SIMD_CAP_AVX2) != 0 {
+        crate::simd_hs::keccak_f1600_x4_avx2(states, ws);
+    } else {
+        keccak_f1600_x4_scalar(states);
     }
 }
 
@@ -708,6 +739,115 @@ pub(crate) fn shake128_absorb_34(state: &mut KeccakState, rho: &[u8], b0: u8, b1
             }
         }
         lemma_xor_block_congr(old(state)@, blk@, padded, 168);
+    }
+}
+
+/// Absorb 4 independent `rho[0..32] || b0s[l] || b1s[l]` SHAKE128 blocks in parallel using `keccak_f1600_x4`.
+#[inline]
+pub(crate) fn shake128_absorb_34_x4(
+    states: &mut [KeccakState; 4],
+    ws: &mut [KeccakState; 8],
+    rho: &[u8; 32],
+    b0s: &[u8; 4],
+    b1s: &[u8; 4],
+)
+    requires
+        forall|l: int| 0 <= l < 4 ==> old(states)@[l]@ == spec_zero_state(),
+        forall|k: int, j: int| 0 <= k < 8 && 0 <= j < 25 ==> old(ws)@[k]@[j] == 0u64,
+    ensures
+        forall|l: int|
+            0 <= l < 4 ==> final(states)@[l]@ == spec_keccak_absorb_final(
+                rho@.push(b0s@[l]).push(b1s@[l]),
+                168,
+                0x1fu8,
+            ),
+        forall|k: int, j: int| 0 <= k < 8 && 0 <= j < 25 ==> final(ws)@[k]@[j] == 0u64,
+{
+    let mut blk: [u8; 168] = [0u8; 168];
+    let mut i: usize = 0;
+    while i < 32
+        invariant
+            0 <= i <= 32,
+            blk@.len() == 168,
+            forall|k: int| 0 <= k < i ==> #[trigger] blk@[k] == rho@[k],
+            forall|k: int| i <= k < 168 ==> #[trigger] blk@[k] == 0u8,
+        decreases 32 - i,
+    {
+        blk[i] = rho[i];
+        i += 1;
+    }
+    blk[34] = SHAKE_DS;
+    blk[167] = 0x80u8;
+
+    let mut l: usize = 0;
+    while l < 4
+        invariant
+            0 <= l <= 4,
+            blk@.len() == 168,
+            forall|k: int| 0 <= k < 32 ==> #[trigger] blk@[k] == rho@[k],
+            blk@[34] == SHAKE_DS,
+            blk@[167] == 0x80u8,
+            forall|k: int| 35 <= k < 167 ==> #[trigger] blk@[k] == 0u8,
+            forall|j: int|
+                0 <= j < l ==> states@[j]@ == spec_xor_block(
+                    spec_zero_state(),
+                    spec_keccak_pad(rho@.push(b0s@[j]).push(b1s@[j]), 168, 0x1fu8),
+                    168,
+                ),
+            forall|j: int| l <= j < 4 ==> states@[j]@ == spec_zero_state(),
+        decreases 4 - l,
+    {
+        let b0 = b0s[l];
+        let b1 = b1s[l];
+        blk[32] = b0;
+        blk[33] = b1;
+        xor_block(&mut states[l], &blk, SHAKE128_RATE);
+        proof {
+            let seed = rho@.push(b0).push(b1);
+            let padded = spec_keccak_pad(seed, 168, 0x1fu8);
+            assert(seed.len() == 34);
+            assert((seed.len() as int) % 168 == 34);
+            assert(padded.len() == 168);
+            assert forall|k: int| 0 <= k < 168 implies blk@[k] == padded[k] by {
+                if k < 32 {
+                    assert(seed[k] == rho@[k]);
+                } else if k == 32 {
+                    assert(seed[32] == b0);
+                } else if k == 33 {
+                    assert(seed[33] == b1);
+                } else if k == 34 {
+                    assert(0x1fu8 | 0u8 == 0x1fu8) by (bit_vector);
+                    assert(spec_pad_byte(34, 168, 0x1fu8, 0) == 0x1fu8);
+                } else if k == 167 {
+                    assert(0u8 | 0x80u8 == 0x80u8) by (bit_vector);
+                    assert(spec_pad_byte(34, 168, 0x1fu8, 133) == 0x80u8);
+                } else {
+                    assert(0u8 | 0u8 == 0u8) by (bit_vector);
+                    assert(spec_pad_byte(34, 168, 0x1fu8, k - 34) == 0u8);
+                }
+            }
+            lemma_xor_block_congr(old(states)@[l as int]@, blk@, padded, 168);
+        }
+        l += 1;
+    }
+
+    let ghost pre = states@;
+    keccak_f1600_x4(states, ws);
+    proof {
+        assert forall|j: int| 0 <= j < 4 implies states@[j]@ == spec_keccak_absorb_final(
+            rho@.push(b0s@[j]).push(b1s@[j]),
+            168,
+            0x1fu8,
+        ) by {
+            let seed = rho@.push(b0s@[j]).push(b1s@[j]);
+            let padded = spec_keccak_pad(seed, 168, 0x1fu8);
+            assert(padded.len() == 168);
+            assert(padded.subrange(0, 0) =~= Seq::<u8>::empty());
+            assert(padded.subrange(0, 168) =~= padded);
+            lemma_absorb_blocks_short(spec_zero_state(), Seq::<u8>::empty(), 168);
+            lemma_absorb_blocks_step(spec_zero_state(), padded, 168);
+            assert(pre[j]@ == spec_xor_block(spec_zero_state(), padded, 168));
+        }
     }
 }
 

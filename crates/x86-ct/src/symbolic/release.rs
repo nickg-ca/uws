@@ -2067,7 +2067,7 @@ proof fn lemma_m3_release_memslice_byte_eq(
 }
 
 #[verifier::spinoff_prover]
-#[verifier::rlimit(160)]
+#[verifier::rlimit(300)]
 proof fn lemma_m3_release_memslice_step(
     nodes: Seq<SymNode>,
     regions: Seq<MemRegionSpec>,
@@ -2414,7 +2414,7 @@ proof fn lemma_m3_release_memslice_step(
 /// Evaluates all `ReleasePointSpec` entries matching `core.rip` against `witnesses`, allocating
 /// fresh `Unconstrained` variables for `ReleaseWitness::Reg` and pushing `PubMemRange`s for `MemSlice`.
 #[verifier::spinoff_prover]
-#[verifier::rlimit(70)]
+#[verifier::rlimit(800)]
 pub fn check_releases_at_rip_exec(
     nodes: &[SymNode],
     num_vars: u16,
@@ -4924,7 +4924,7 @@ pub(crate) proof fn lemma_strip_secret_ovs_props(
         (r_idx as int) < num_regions,
         !regions[r_idx as int].is_dma,
         forall|k: int| 0 <= k < prefix.len() && (#[trigger] prefix[k]).region_idx == r_idx ==>
-            match prefix[k].val { AbsByte::Param(_) => false, _ => true },
+            match prefix[k].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true },
         prefix.len() <= full_ovs.len(),
         forall|k: int| 0 <= k < prefix.len() ==> prefix[k] == full_ovs[k],
     ensures
@@ -4996,7 +4996,7 @@ pub(crate) proof fn lemma_strip_secret_ovs_final_lookup(
 )
     requires
         forall|k: int| 0 <= k < full_ovs.len() && (#[trigger] full_ovs[k]).region_idx == r_idx ==>
-            match full_ovs[k].val { AbsByte::Param(_) => false, _ => true },
+            match full_ovs[k].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true },
     ensures
         spec_lookup_override_opt(spec_m3_strip_secret_ovs(full_ovs, r_idx), r_idx, q_off) == (
             match spec_lookup_override_opt(full_ovs, r_idx, q_off) {
@@ -5023,7 +5023,7 @@ proof fn lemma_strip_secret_ovs_final_lookup_rec(
             let out = spec_m3_strip_secret_ovs_rec(prefix, full_ovs, r_idx);
             let fv = spec_lookup_override_opt(full_ovs, r_idx, q_off);
             let ov = spec_lookup_override_opt(out, r_idx, q_off);
-            (match fv { None | Some(AbsByte::Secret) | Some(AbsByte::Param(_)) => true, _ => false } ==> ov == None)
+            (match fv { None | Some(AbsByte::Secret) | Some(AbsByte::Param(_)) | Some(AbsByte::CallerXmm(_)) => true, _ => false } ==> ov == None)
                 && (match fv { Some(AbsByte::Const(_)) | Some(AbsByte::PubExpr { .. }) => true, _ => false } ==> (
                     spec_lookup_override_opt(prefix, r_idx, q_off) == fv ==> ov == fv
                 ))
@@ -5385,7 +5385,7 @@ pub(crate) fn check_no_param_ov_on_pub_range_regions_exec(
             0 <= oi < ov_len
                 && 0 <= pj < pr_len
                 && (#[trigger] overrides@[oi]).region_idx == (#[trigger] pub_ranges@[pj]).region_idx
-            ==> (match overrides@[oi].val { AbsByte::Param(_) => false, _ => true }),
+            ==> (match overrides@[oi].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true }),
 {
     if pr_len == 0 {
         return true;
@@ -5400,11 +5400,11 @@ pub(crate) fn check_no_param_ov_on_pub_range_regions_exec(
                 0 <= k < oi
                     && 0 <= pj < pr_len
                     && (#[trigger] overrides@[k]).region_idx == (#[trigger] pub_ranges@[pj]).region_idx
-                ==> (match overrides@[k].val { AbsByte::Param(_) => false, _ => true }),
+                ==> (match overrides@[k].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true }),
         decreases ov_len - oi,
     {
         let ov = overrides[oi];
-        if matches!(ov.val, AbsByte::Param(_)) {
+        if matches!(ov.val, AbsByte::Param(_) | AbsByte::CallerXmm(_)) {
             let mut pj: usize = 0;
             while pj < pr_len
                 invariant
@@ -5503,6 +5503,13 @@ proof fn lemma_non_write_inst_obs_no_mem_write(
         }
         X86Inst::Iretq => {
             reveal(spec_step_iret_obs_ct);
+        }
+        X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. } => {
+            reveal(spec_step_bmi2_adx_obs_ct);
+        }
+        X86Inst::Simd(_) => {
+            reveal(crate::isa::simd::spec_step_simd_ct);
+            reveal(crate::isa::simd::spec_step_simd_obs_ct);
         }
         _ => {}
     }
@@ -6324,7 +6331,7 @@ proof fn lemma_step_m3_branch_a_post_mem_matches(
             0 <= oi < old_ovs.len()
                 && 0 <= pj < post_prs.len()
                 && (#[trigger] old_ovs[oi]).region_idx == (#[trigger] post_prs[pj]).region_idx
-            ==> match old_ovs[oi].val { AbsByte::Param(_) => false, _ => true },
+            ==> match old_ovs[oi].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true },
         (wm_opt is None || all_pub_mov) ==> (
             forall|a: u64|
                 #[trigger] spec_addr_in_pub_ranges(nodes, regions, post_prs, env_ld, a)
@@ -6411,7 +6418,7 @@ proof fn lemma_step_m3_branch_a_post_mem_matches(
                             && (old_ovs[oi].off as int) == off
                             && old_ovs[oi].val == ab;
                         assert(old_ovs[oi].region_idx == post_prs[j].region_idx);
-                        assert(!matches!(ab, AbsByte::Param(_)));
+                        assert(!matches!(ab, AbsByte::Param(_) | AbsByte::CallerXmm(_)));
                     }
                     assert(rel_pre_ld.mem[a] == SecByte::Secret);
                     if wm_opt.is_none() || all_pub_mov {
@@ -6434,7 +6441,7 @@ proof fn lemma_step_m3_branch_a_post_mem_matches(
 }
 
 #[verifier::spinoff_prover]
-#[verifier::rlimit(100)]
+#[verifier::rlimit(180)]
 fn step_m3_branch_a_exec(
     nodes: &[SymNode],
     num_vars: u16,
@@ -6676,7 +6683,7 @@ fn step_m3_branch_a_exec(
             0 <= oi < old_ovs.len()
                 && 0 <= pj < prs_after_filter.len()
                 && (#[trigger] old_ovs[oi]).region_idx == (#[trigger] prs_after_filter[pj]).region_idx
-            implies match old_ovs[oi].val { AbsByte::Param(_) => false, _ => true }
+            implies match old_ovs[oi].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true }
         by {
             assert(overrides@[oi] == old_ovs[oi]);
             assert(pub_ranges@[pj] == prs_after_filter[pj]);
@@ -6980,7 +6987,7 @@ pub(crate) proof fn lemma_m3_branch_b_pre_env_ok(
         spec_overrides_wf(old_ovs, regions.len() as int, nodes.len() as int),
         spec_overrides_default_compat(regions, old_ovs),
         forall|k: int| 0 <= k < old_ovs.len() && (#[trigger] old_ovs[k]).region_idx == r_idx ==>
-            match old_ovs[k].val { AbsByte::Param(_) => false, _ => true },
+            match old_ovs[k].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true },
         env_ext == match bound_load {
             None => env,
             Some(flb) => spec_bind_fresh_load_env(
@@ -7104,7 +7111,7 @@ pub(crate) proof fn lemma_m3_branch_b_pre_matches(
         spec_overrides_wf(old_ovs, regions.len() as int, nodes.len() as int),
         spec_overrides_default_compat(regions, old_ovs),
         forall|k: int| 0 <= k < old_ovs.len() && (#[trigger] old_ovs[k]).region_idx == r_idx ==>
-            match old_ovs[k].val { AbsByte::Param(_) => false, _ => true },
+            match old_ovs[k].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true },
         spec_pub_ranges_wf(old_prs, regions, nodes.len() as int),
         spec_regions_env_valid(nodes, regions, rdata_base, rdata, env_ext),
         spec_regions_env_valid(nodes, spec_m3_step_regions(regions, r_idx), rdata_base, rdata, env_ext),
@@ -7165,7 +7172,7 @@ pub(crate) proof fn lemma_m3_branch_b_pre_matches(
             lemma_strip_secret_ovs_final_lookup(old_ovs, r_idx, off);
             if let Some(ab) = spec_lookup_override_opt(old_ovs, r_idx, off) {
                 lemma_lookup_override_some_in_seq(old_ovs, r_idx, off, ab);
-                assert(!matches!(ab, AbsByte::Param(_)));
+                assert(!matches!(ab, AbsByte::Param(_) | AbsByte::CallerXmm(_)));
             }
             if rel_w_pre.mem[a] == rel_step_pre.mem[a] {
                 assert(sec_byte_matches(rel_w_pre.mem[a], param_env1, s1.mem[a]));
@@ -7203,7 +7210,7 @@ proof fn lemma_m3_branch_b_read_local_mem(
         spec_region_uses_overrides(regions[r_idx as int].kind),
         spec_overrides_wf(old_ovs, regions.len() as int, nodes.len() as int),
         forall|k: int| 0 <= k < old_ovs.len() && (#[trigger] old_ovs[k]).region_idx == r_idx ==>
-            match old_ovs[k].val { AbsByte::Param(_) => false, _ => true },
+            match old_ovs[k].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true },
         spec_pub_ranges_wf(old_prs, regions, nodes.len() as int),
         (prac.pub_range_idx as int) < old_prs.len(),
         old_prs[prac.pub_range_idx as int].region_idx == r_idx,
@@ -7308,7 +7315,7 @@ proof fn lemma_m3_branch_b_read_local_mem(
         let off = (ak as int) - (spec_region_base(nodes, regions[r_idx as int], env_ext) as int);
         if let Some(ab) = spec_lookup_override_opt(old_ovs, r_idx, off) {
             lemma_lookup_override_some_in_seq(old_ovs, r_idx, off, ab);
-            assert(!matches!(ab, AbsByte::Param(_)));
+            assert(!matches!(ab, AbsByte::Param(_) | AbsByte::CallerXmm(_)));
         }
         if rel_pre_base.mem[ak] == SecByte::Secret {
             assert(rel_w_pre.mem[ak] == SecByte::Public(env_ext.rw_pub_mem[ak]));
@@ -7415,6 +7422,74 @@ pub(crate) proof fn lemma_m3_post_core_same_sym(
 
 #[verifier::spinoff_prover]
 #[verifier::rlimit(40)]
+proof fn lemma_eval_non_simd_preserves_ymm_len(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInput,
+    s: SpecConcreteState,
+)
+    requires
+        match inst {
+            X86Inst::Mov { .. } | X86Inst::Movzx { .. } | X86Inst::Movsx { .. }
+            | X86Inst::Cmovcc { .. } | X86Inst::AluBin { .. } | X86Inst::BitTest { .. }
+            | X86Inst::Mul { .. } | X86Inst::Pop { .. } | X86Inst::Leave => true,
+            _ => false,
+        },
+        s.ymm.len() == 512,
+        eval_inst_ext_spec(inst, inst_len, ext, s).is_some(),
+    ensures
+        eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().0.ymm == s.ymm,
+{
+    reveal(eval_inst_ext_spec);
+    reveal(eval_inst_raw_spec);
+    match inst {
+        X86Inst::Mov { .. } | X86Inst::Movzx { .. } => {
+            assert(eval_mov_basic_spec(inst, inst_len, s).unwrap().0.ymm == s.ymm) by {
+                reveal(eval_mov_basic_spec);
+                reveal(spec_write_loc_concrete);
+            };
+        }
+        X86Inst::Movsx { .. } => {
+            assert(eval_sext_lea_spec(inst, inst_len, s).unwrap().0.ymm == s.ymm) by {
+                reveal(eval_sext_lea_spec);
+                reveal(spec_write_loc_concrete);
+            };
+        }
+        X86Inst::AluBin { .. } => {
+            assert(eval_alu_bin_spec(inst, inst_len, s).unwrap().0.ymm == s.ymm) by {
+                reveal(eval_alu_bin_spec);
+                reveal(spec_write_loc_concrete);
+            };
+        }
+        X86Inst::BitTest { .. } => {
+            assert(eval_dshift_bt_spec(inst, inst_len, s).unwrap().0.ymm == s.ymm) by {
+                reveal(eval_dshift_bt_spec);
+                reveal(spec_write_loc_concrete);
+            };
+        }
+        X86Inst::Mul { .. } => {
+            assert(eval_mul_div_spec(inst, inst_len, s).unwrap().0.ymm == s.ymm) by {
+                reveal(eval_mul_div_spec);
+            };
+        }
+        X86Inst::Cmovcc { .. } => {
+            assert(eval_misc_cond_spec(inst, inst_len, s).unwrap().0.ymm == s.ymm) by {
+                reveal(eval_misc_cond_spec);
+                reveal(spec_write_loc_concrete);
+            };
+        }
+        X86Inst::Pop { .. } | X86Inst::Leave => {
+            assert(eval_stack_branch_spec(inst, inst_len, s).unwrap().0.ymm == s.ymm) by {
+                reveal(eval_stack_branch_spec);
+                reveal(spec_write_loc_concrete);
+            };
+        }
+        _ => {}
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(40)]
 pub(crate) proof fn lemma_rel_matches_combine_regs_mem(
     rel_target: SpecRelState,
     rel_regs_src: SpecRelState,
@@ -7430,6 +7505,8 @@ pub(crate) proof fn lemma_rel_matches_combine_regs_mem(
         rel_target.flags == rel_regs_src.flags,
         rel_target.if_flag == rel_regs_src.if_flag,
         rel_target.rip == rel_regs_src.rip,
+        rel_target.ymm == rel_regs_src.ymm,
+        rel_target.ymm == None,
         rel_target.irq_handler_rip == None,
         rel_target.mem == rel_mem_src.mem,
         rel_target.mem_readable == rel_mem_src.mem_readable,
@@ -7444,6 +7521,7 @@ pub(crate) proof fn lemma_rel_matches_combine_regs_mem(
         s_out.if_flag == s_step.if_flag,
         s_out.rip == s_step.rip,
         s_out.irq_handler_rip == s_step.irq_handler_rip,
+        s_out.ymm.len() == 512,
         s_out.mem == s_orig.mem,
         s_out.mem_readable == s_orig.mem_readable,
         s_out.mem_writable == s_orig.mem_writable,
@@ -7508,7 +7586,7 @@ proof fn lemma_m3_branch_b_sound(
         spec_overrides_wf(old_ovs, regions.len() as int, nodes.len() as int),
         spec_overrides_default_compat(regions, old_ovs),
         forall|k: int| 0 <= k < old_ovs.len() && (#[trigger] old_ovs[k]).region_idx == r_idx ==>
-            match old_ovs[k].val { AbsByte::Param(_) => false, _ => true },
+            match old_ovs[k].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true },
         spec_pub_ranges_wf(old_prs, regions, nodes.len() as int),
         (prac.pub_range_idx as int) < old_prs.len(),
         old_prs[prac.pub_range_idx as int].region_idx == r_idx,
@@ -7625,6 +7703,8 @@ proof fn lemma_m3_branch_b_sound(
     let (s1_n, o1) = eval_inst_ext_spec(inst, inst_len, ext, s1).unwrap();
     let (s2_n, o2) = eval_inst_ext_spec(inst, inst_len, ext, s2).unwrap();
     assert(o1 == o2);
+    lemma_eval_non_simd_preserves_ymm_len(inst, inst_len, ext, s1);
+    lemma_eval_non_simd_preserves_ymm_len(inst, inst_len, ext, s2);
 
     let rel_step_sync = spec_instantiate_rel(nodes, step_regions, post_core.regs@, post_core.flags, post_core.rip, step_ovs_final, env_step_sync);
     assert(rel_subsumes(rel_step_sync, rel_step));
@@ -7686,7 +7766,7 @@ pub(crate) fn build_m3_pub_src_view_exec(
                 final(step_ovs_arr)@.subrange(0, *final(step_ov_len) as int),
             )
             && (forall|k: int| 0 <= k < ovs.len() && (#[trigger] ovs[k]).region_idx == r_idx ==>
-                match ovs[k].val { AbsByte::Param(_) => false, _ => true })
+                match ovs[k].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true })
         }),
 {
     let n_regs = regions.len();
@@ -7724,14 +7804,14 @@ pub(crate) fn build_m3_pub_src_view_exec(
             *step_ov_len <= oi,
             step_ovs_arr@.len() == MAX_M3_STEP_OVS,
             forall|k: int| 0 <= k < oi && (#[trigger] ovs[k]).region_idx == r_idx ==>
-                match ovs[k].val { AbsByte::Param(_) => false, _ => true },
+                match ovs[k].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true },
             step_ovs_arr@.subrange(0, *step_ov_len as int)
                 == spec_m3_strip_secret_ovs_rec(ovs.subrange(0, oi as int), ovs, r_idx),
         decreases ov_len - oi,
     {
         let ov = overrides[oi];
         let keep = if ov.region_idx == r_idx {
-            if matches!(ov.val, AbsByte::Param(_)) {
+            if matches!(ov.val, AbsByte::Param(_) | AbsByte::CallerXmm(_)) {
                 return false;
             }
             if matches!(ov.val, AbsByte::Secret) {
@@ -8573,6 +8653,7 @@ pub(crate) proof fn lemma_with_pub_ranges_subsumes_of_secret_subset(
 )
     requires
         rel_base.regs.len() == 128,
+        match rel_base.ymm { None => true, Some(ry) => ry.len() == 512 },
         rel_base.mem == Map::new(
             spec_all_u64_set(),
             |a: u64| spec_scan_region_byte(nodes, regions, ovs, env, a, 0),
@@ -8870,12 +8951,12 @@ pub(crate) fn apply_one_pub_range_op_exec(
                     ov_len <= overrides@.len(),
                     ovs == overrides@.subrange(0, ov_len as int),
                     forall|q: int| 0 <= q < oi && (#[trigger] ovs[q]).region_idx == region_idx
-                        ==> (match ovs[q].val { AbsByte::Param(_) => false, _ => true }),
+                        ==> (match ovs[q].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true }),
                 decreases ov_len - oi,
             {
                 let ov = overrides[oi];
                 let is_param = match ov.val {
-                    AbsByte::Param(_) => true,
+                    AbsByte::Param(_) | AbsByte::CallerXmm(_) => true,
                     _ => false,
                 };
                 if ov.region_idx == region_idx && is_param {

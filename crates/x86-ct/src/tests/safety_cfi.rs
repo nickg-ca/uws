@@ -388,6 +388,9 @@ fn p6_b_m2_verifier_positive_and_negative_tests() {
         exit_core: isr_exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &isr_blocks,
     };
 
@@ -587,6 +590,9 @@ fn p6_b_m2_verifier_positive_and_negative_tests() {
         exit_core: root_exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &root_blocks,
     };
     let layout = SteadyStateLayoutExec {

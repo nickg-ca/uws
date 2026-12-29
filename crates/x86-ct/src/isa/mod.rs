@@ -4,3 +4,4 @@ pub mod decoder;
 pub mod model;
 pub mod refinement;
 pub mod semantics;
+pub mod simd;

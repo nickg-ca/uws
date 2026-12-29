@@ -60,10 +60,22 @@ pub(crate) fn verify_bootx64_machine_code_ct(
         next_slot: usize,
         verified_count: usize,
         verbose: bool,
+        extra_pub_base: u64,
+        extra_pub: &'static [u8],
     }
 
     impl<'a> CtHarness<'a> {
         fn new(pe: &'a PeSections, symbols: &'a [(u64, String)], verbose: bool) -> Self {
+            const TLS_SIMD_CAPS_VAL: &[u8] = &[0x07, 0, 0, 0, 0, 0, 0, 0];
+            let (extra_pub_base, extra_pub): (u64, &'static [u8]) =
+                match uws_ct_contracts::steady_state::find_static_symbol_span(
+                    symbols,
+                    "TLS_SIMD_CAPS",
+                    8,
+                ) {
+                    Ok((vma, _)) => (vma, TLS_SIMD_CAPS_VAL),
+                    Err(_) => (0, &[]),
+                };
             let entry_rsp = STACK_BASE + (STACK_LEN as u64) - 512;
             Self {
                 pe,
@@ -79,6 +91,7 @@ pub(crate) fn verify_bootx64_machine_code_ct(
                 cache: vec![CachedCallSite::empty(); 256],
                 cpu: RelCpu {
                     regs: [SecByte::Secret; 128],
+                    ymm: uws_x86_ct::concrete::verifier::init_ms_x64_ymm(),
                     flags: RelFlags {
                         cf: SecBit::Secret,
                         pf: SecBit::Secret,
@@ -94,6 +107,8 @@ pub(crate) fn verify_bootx64_machine_code_ct(
                 next_slot: 0,
                 verified_count: 0,
                 verbose,
+                extra_pub_base,
+                extra_pub,
             }
         }
 
@@ -107,6 +122,7 @@ pub(crate) fn verify_bootx64_machine_code_ct(
 
             self.cpu = RelCpu {
                 regs: [SecByte::Secret; 128],
+                ymm: uws_x86_ct::concrete::verifier::init_ms_x64_ymm(),
                 flags: RelFlags {
                     cf: SecBit::Secret,
                     pf: SecBit::Secret,
@@ -172,6 +188,8 @@ pub(crate) fn verify_bootx64_machine_code_ct(
             let cfg = MemLayout {
                 rdata: &self.pe.rdata,
                 rdata_base: self.pe.rdata_base,
+                extra_pub: self.extra_pub,
+                extra_pub_base: self.extra_pub_base,
                 stack_perm: &self.stack_perm,
                 stack_base: STACK_BASE,
                 arena_perm: &self.arena_perm,
@@ -243,6 +261,8 @@ pub(crate) fn verify_bootx64_machine_code_ct(
             let cfg = MemLayout {
                 rdata: &self.pe.rdata,
                 rdata_base: self.pe.rdata_base,
+                extra_pub: self.extra_pub,
+                extra_pub_base: self.extra_pub_base,
                 stack_perm: &self.stack_perm,
                 stack_base: STACK_BASE,
                 arena_perm: &self.arena_perm,

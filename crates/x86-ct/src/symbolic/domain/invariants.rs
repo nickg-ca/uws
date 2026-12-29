@@ -473,7 +473,7 @@ pub proof fn lemma_apply_dma_mem_agree_on_readable(
 /// Applying public `dma_writes` to `(s1, s2)` while updating `env.rw_pub_mem` via `spec_apply_dma_mem`
 /// preserves both `rel_matches` (on `s1_dma` and `s2_dma`) AND `spec_region_invs_hold`!
 #[verifier::spinoff_prover]
-#[verifier::rlimit(80)]
+#[verifier::rlimit(160)]
 pub proof fn lemma_apply_dma_preserves_rel_and_invs(
     nodes: Seq<SymNode>,
     regions: Seq<MemRegionSpec>,

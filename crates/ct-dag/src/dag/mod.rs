@@ -604,6 +604,12 @@ impl SymDag {
         self.nodes.truncate(saved_len);
     }
 
+    #[inline]
+    pub fn truncate_vars(&mut self, saved_nodes_len: usize, saved_num_vars: u16) {
+        self.truncate(saved_nodes_len);
+        self.num_vars = saved_num_vars;
+    }
+
     pub fn alloc_var(&mut self) -> u16 {
         let v = self.num_vars;
         self.num_vars = self.num_vars.checked_add(1).expect("SymDag var overflow");
@@ -1157,7 +1163,7 @@ pub fn raw_word_node_w64_from_word(dag: &mut SymDag, aw: AbsWord) -> Option<u16>
     let mut pub_bytes = [AbsBytePub::Const(0); 8];
     for i in 0..8 {
         match aw.bytes[i] {
-            AbsByte::Secret | AbsByte::Param(_) => return None,
+            AbsByte::Secret | AbsByte::Param(_) | AbsByte::CallerXmm(_) => return None,
             AbsByte::Const(c) => {
                 packed |= (c as u64) << (i * 8);
                 pub_bytes[i] = AbsBytePub::Const(c);
@@ -1210,7 +1216,7 @@ pub fn raw_word_node_w32(dag: &mut SymDag, regs: &[AbsByte; 128], reg: u8) -> Op
     let mut pub_bytes = [AbsBytePub::Const(0); 8];
     for i in 0..4 {
         match regs[base + i] {
-            AbsByte::Secret | AbsByte::Param(_) => return None,
+            AbsByte::Secret | AbsByte::Param(_) | AbsByte::CallerXmm(_) => return None,
             AbsByte::Const(c) => {
                 packed |= (c as u64) << (i * 8);
                 pub_bytes[i] = AbsBytePub::Const(c);

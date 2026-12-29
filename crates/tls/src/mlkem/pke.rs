@@ -604,6 +604,442 @@ pub(crate) fn phase2_release_rho(dst: &mut [u8; 32], src: &[u8; 64])
     let _ = crate::aead::ct_barrier_u64(0);
 }
 
+proof fn lemma_row_dot_3(
+    rho: Seq<u8>,
+    tr: bool,
+    i: int,
+    mb: nat,
+    e0: Seq<u16>,
+    e1: Seq<u16>,
+    e2: Seq<u16>,
+    v0: Seq<u16>,
+    v1: Seq<u16>,
+    v2: Seq<u16>,
+    z: Seq<u16>,
+)
+    requires
+        spec_row_ok(rho, tr, i, mb),
+        e0 == spec_row_entry_poly(rho, tr, i, 0, mb),
+        e1 == spec_row_entry_poly(rho, tr, i, 1, mb),
+        e2 == spec_row_entry_poly(rho, tr, i, 2, mb),
+        z == spec_zero_poly(),
+    ensures
+        spec_poly_add(
+            spec_poly_add(
+                spec_poly_add(z, spec_multiply_ntts(e0, v0)),
+                spec_multiply_ntts(e1, v1),
+            ),
+            spec_multiply_ntts(e2, v2),
+        ) == spec_row_dot(rho, tr, i, mb, v0, v1, v2),
+{
+    assert(spec_poly_add(
+        spec_poly_add(
+            spec_poly_add(z, spec_multiply_ntts(e0, v0)),
+            spec_multiply_ntts(e1, v1),
+        ),
+        spec_multiply_ntts(e2, v2),
+    ) == spec_row_dot(rho, tr, i, mb, v0, v1, v2)) by {
+        reveal(spec_row_dot);
+        reveal(spec_dot3);
+    }
+}
+
+proof fn lemma_t_hat_from_row(
+    rho: Seq<u8>,
+    sigma: Seq<u8>,
+    i: int,
+    mb: nat,
+    dot: Seq<u16>,
+    err: Seq<u16>,
+)
+    requires
+        spec_row_ok(rho, false, i, mb),
+        dot == spec_row_dot(rho, false, i, mb, spec_noise_ntt(sigma, 0), spec_noise_ntt(sigma, 1), spec_noise_ntt(sigma, 2)),
+        err == spec_noise_ntt(sigma, 3 + i),
+    ensures
+        spec_poly_add(dot, err) == spec_t_hat(rho, sigma, i, mb),
+{
+    assert(spec_poly_add(dot, err) == spec_t_hat(rho, sigma, i, mb)) by {
+        reveal(spec_t_hat);
+    }
+}
+
+proof fn lemma_u_poly_from_row(
+    rho: Seq<u8>,
+    rseed: Seq<u8>,
+    i: int,
+    mb: nat,
+    dot: Seq<u16>,
+    err: Seq<u16>,
+)
+    requires
+        spec_row_ok(rho, true, i, mb),
+        dot == spec_row_dot(rho, true, i, mb, spec_noise_ntt(rseed, 0), spec_noise_ntt(rseed, 1), spec_noise_ntt(rseed, 2)),
+        err == spec_prf_cbd(rseed, 3 + i),
+    ensures
+        spec_poly_add(spec_inv_ntt(dot), err) == spec_u_poly(rho, rseed, i, mb),
+{
+    assert(spec_poly_add(spec_inv_ntt(dot), err) == spec_u_poly(rho, rseed, i, mb)) by {
+        reveal(spec_u_poly);
+    }
+}
+
+/// Generate all 3 rows of `K-PKE.KeyGen` using 4-way parallel `SHAKE128` matrix `A_hat` sampling.
+#[inline(never)]
+fn keygen_rows_x4(
+    ps: &mut PkeScratch,
+    rho: &[u8; 32],
+    ek: &mut [u8; 1184],
+    mb: usize,
+    Ghost(sigma): Ghost<Seq<u8>>,
+) -> (ok: bool)
+    requires
+        old(ps).hs.ready(),
+        sigma.len() == 32,
+        old(ps).prf_in@.subrange(0, 32) == sigma,
+        1 <= mb <= 64,
+        spec_poly_canon(old(ps).vec@[0]@),
+        spec_poly_canon(old(ps).vec@[1]@),
+        spec_poly_canon(old(ps).vec@[2]@),
+        old(ps).vec@[0]@ == spec_noise_ntt(sigma, 0),
+        old(ps).vec@[1]@ == spec_noise_ntt(sigma, 1),
+        old(ps).vec@[2]@ == spec_noise_ntt(sigma, 2),
+    ensures
+        final(ps).ready(),
+        ok == spec_matrix_ok(rho@, mb as nat),
+        ok ==> (
+            final(ek)@.subrange(0, 384) == spec_byte_encode(12, spec_t_hat(rho@, sigma, 0, mb as nat))
+            && final(ek)@.subrange(384, 768) == spec_byte_encode(12, spec_t_hat(rho@, sigma, 1, mb as nat))
+            && final(ek)@.subrange(768, 1152) == spec_byte_encode(12, spec_t_hat(rho@, sigma, 2, mb as nat))
+        ),
+{
+    let ghost rho_s = rho@;
+    let ghost v0 = ps.vec@[0]@;
+    let ghost v1 = ps.vec@[1]@;
+    let ghost v2 = ps.vec@[2]@;
+    let mut batch: [Poly; 4] = [[0u16; 256]; 4];
+    let mut row_acc: Poly = [0u16; 256];
+
+    // Batch 1: (0,0), (1,0), (2,0), (0,1)
+    let b0_1: [u8; 4] = [0, 1, 2, 0];
+    let b1_1: [u8; 4] = [0, 0, 0, 1];
+    let ok1 = sample_ntt_x4_capped(&mut batch, rho, &b0_1, &b1_1, mb);
+    if !ok1 {
+        proof {
+            lemma_matrix_ok_rows(rho_s, mb as nat, false);
+        }
+        ps.zeroize();
+        return false;
+    }
+    let ghost b1_e0 = batch@[0]@;
+    let ghost b1_e1 = batch@[1]@;
+    let ghost b1_e2 = batch@[2]@;
+    let ghost b1_e3 = batch@[3]@;
+    proof {
+        assert(b1_e0 == spec_row_entry_poly(rho_s, false, 0, 0, mb as nat));
+        assert(b1_e1 == spec_row_entry_poly(rho_s, false, 0, 1, mb as nat));
+        assert(b1_e2 == spec_row_entry_poly(rho_s, false, 0, 2, mb as nat));
+        assert(b1_e3 == spec_row_entry_poly(rho_s, false, 1, 0, mb as nat));
+    }
+
+    // Row 0
+    zeroize_poly(&mut ps.acc);
+    let ghost z0 = ps.acc@;
+    multiply_ntts_acc(&mut ps.acc, &batch[0], &ps.vec[0]);
+    multiply_ntts_acc(&mut ps.acc, &batch[1], &ps.vec[1]);
+    multiply_ntts_acc(&mut ps.acc, &batch[2], &ps.vec[2]);
+    let ghost dot0 = ps.acc@;
+    noise_poly(&mut ps.prf_in, &mut ps.prf_out, &mut ps.hs, &mut ps.tmp, 3, true, Ghost(sigma));
+    let ghost err0 = ps.tmp@;
+    poly_add(&mut ps.acc, &ps.tmp);
+    proof {
+        lemma_zero_is_spec(z0);
+        lemma_row_dot_3(rho_s, false, 0, mb as nat, b1_e0, b1_e1, b1_e2, v0, v1, v2, z0);
+        lemma_t_hat_from_row(rho_s, sigma, 0, mb as nat, dot0, err0);
+    }
+    byte_encode_12(&ps.acc, ek, 0);
+    let ghost e0 = spec_byte_encode(12, spec_t_hat(rho_s, sigma, 0, mb as nat));
+    proof {
+        assert(ek@.subrange(0, 384) == e0);
+    }
+
+    // Start Row 1 with (0,1)
+    zeroize_poly(&mut row_acc);
+    let ghost z1 = row_acc@;
+    multiply_ntts_acc(&mut row_acc, &batch[3], &ps.vec[0]);
+
+    // Batch 2: (1,1), (2,1), (0,2), (1,2)
+    let b0_2: [u8; 4] = [1, 2, 0, 1];
+    let b1_2: [u8; 4] = [1, 1, 2, 2];
+    let ok2 = sample_ntt_x4_capped(&mut batch, rho, &b0_2, &b1_2, mb);
+    if !ok2 {
+        proof {
+            lemma_matrix_ok_rows(rho_s, mb as nat, false);
+        }
+        zeroize_poly(&mut row_acc);
+        ps.zeroize();
+        return false;
+    }
+    let ghost b2_e0 = batch@[0]@;
+    let ghost b2_e1 = batch@[1]@;
+    let ghost b2_e2 = batch@[2]@;
+    let ghost b2_e3 = batch@[3]@;
+    proof {
+        assert(b2_e0 == spec_row_entry_poly(rho_s, false, 1, 1, mb as nat));
+        assert(b2_e1 == spec_row_entry_poly(rho_s, false, 1, 2, mb as nat));
+        assert(b2_e2 == spec_row_entry_poly(rho_s, false, 2, 0, mb as nat));
+        assert(b2_e3 == spec_row_entry_poly(rho_s, false, 2, 1, mb as nat));
+    }
+
+    // Finish Row 1
+    multiply_ntts_acc(&mut row_acc, &batch[0], &ps.vec[1]);
+    multiply_ntts_acc(&mut row_acc, &batch[1], &ps.vec[2]);
+    let ghost dot1 = row_acc@;
+    noise_poly(&mut ps.prf_in, &mut ps.prf_out, &mut ps.hs, &mut ps.tmp, 4, true, Ghost(sigma));
+    let ghost err1 = ps.tmp@;
+    poly_add(&mut row_acc, &ps.tmp);
+    proof {
+        lemma_zero_is_spec(z1);
+        lemma_row_dot_3(rho_s, false, 1, mb as nat, b1_e3, b2_e0, b2_e1, v0, v1, v2, z1);
+        lemma_t_hat_from_row(rho_s, sigma, 1, mb as nat, dot1, err1);
+    }
+    byte_encode_12(&row_acc, ek, 384);
+    let ghost e1 = spec_byte_encode(12, spec_t_hat(rho_s, sigma, 1, mb as nat));
+    proof {
+        assert(ek@.subrange(0, 384) =~= e0);
+        assert(ek@.subrange(384, 768) == e1);
+    }
+
+    // Start Row 2 with (0,2), (1,2)
+    zeroize_poly(&mut ps.acc);
+    let ghost z2 = ps.acc@;
+    multiply_ntts_acc(&mut ps.acc, &batch[2], &ps.vec[0]);
+    multiply_ntts_acc(&mut ps.acc, &batch[3], &ps.vec[1]);
+
+    // Entry 9: (2,2)
+    let ok3 = sample_ntt_capped(&mut ps.tmp, rho, 2, 2, &mut ps.hs, mb);
+    if !ok3 {
+        proof {
+            lemma_matrix_ok_rows(rho_s, mb as nat, false);
+        }
+        zeroize_poly(&mut row_acc);
+        zeroize_poly(&mut batch[0]);
+        zeroize_poly(&mut batch[1]);
+        zeroize_poly(&mut batch[2]);
+        zeroize_poly(&mut batch[3]);
+        ps.zeroize();
+        return false;
+    }
+    let ghost e22 = ps.tmp@;
+    multiply_ntts_acc(&mut ps.acc, &ps.tmp, &ps.vec[2]);
+    let ghost dot2 = ps.acc@;
+    noise_poly(&mut ps.prf_in, &mut ps.prf_out, &mut ps.hs, &mut ps.tmp, 5, true, Ghost(sigma));
+    let ghost err2 = ps.tmp@;
+    poly_add(&mut ps.acc, &ps.tmp);
+    proof {
+        lemma_matrix_ok_rows(rho_s, mb as nat, false);
+        assert(e22 == spec_row_entry_poly(rho_s, false, 2, 2, mb as nat));
+        lemma_zero_is_spec(z2);
+        lemma_row_dot_3(rho_s, false, 2, mb as nat, b2_e2, b2_e3, e22, v0, v1, v2, z2);
+        lemma_t_hat_from_row(rho_s, sigma, 2, mb as nat, dot2, err2);
+    }
+    byte_encode_12(&ps.acc, ek, 768);
+    proof {
+        assert(ek@.subrange(0, 384) =~= e0);
+        assert(ek@.subrange(384, 768) =~= e1);
+        assert(ek@.subrange(768, 1152) == spec_byte_encode(12, spec_t_hat(rho_s, sigma, 2, mb as nat)));
+        assert(spec_matrix_ok(rho_s, mb as nat));
+    }
+    zeroize_poly(&mut row_acc);
+    zeroize_poly(&mut batch[0]);
+    zeroize_poly(&mut batch[1]);
+    zeroize_poly(&mut batch[2]);
+    zeroize_poly(&mut batch[3]);
+    ps.zeroize();
+    true
+}
+
+/// Generate all 3 `u[i]` rows of `K-PKE.Encrypt` using 4-way parallel `SHAKE128` matrix `A_hat^T` sampling.
+#[inline(never)]
+fn encrypt_u_rows_x4(
+    ps: &mut PkeScratch,
+    rho: &[u8; 32],
+    ct: &mut [u8],
+    mb: usize,
+    Ghost(rseed): Ghost<Seq<u8>>,
+) -> (ok: bool)
+    requires
+        old(ps).hs.ready(),
+        rseed.len() == 32,
+        old(ps).prf_in@.subrange(0, 32) == rseed,
+        1 <= mb <= 64,
+        old(ct)@.len() == 1088,
+        spec_poly_canon(old(ps).vec@[0]@),
+        spec_poly_canon(old(ps).vec@[1]@),
+        spec_poly_canon(old(ps).vec@[2]@),
+        old(ps).vec@[0]@ == spec_noise_ntt(rseed, 0),
+        old(ps).vec@[1]@ == spec_noise_ntt(rseed, 1),
+        old(ps).vec@[2]@ == spec_noise_ntt(rseed, 2),
+    ensures
+        final(ps).hs.ready(),
+        final(ps).vec@ == old(ps).vec@,
+        final(ps).prf_in@.subrange(0, 32) == rseed,
+        final(ct)@.len() == 1088,
+        ok == spec_matrix_ok(rho@, mb as nat),
+        ok ==> (
+            final(ct)@.subrange(0, 320) == spec_byte_encode(10, spec_poly_compress(1024, spec_u_poly(rho@, rseed, 0, mb as nat)))
+            && final(ct)@.subrange(320, 640) == spec_byte_encode(10, spec_poly_compress(1024, spec_u_poly(rho@, rseed, 1, mb as nat)))
+            && final(ct)@.subrange(640, 960) == spec_byte_encode(10, spec_poly_compress(1024, spec_u_poly(rho@, rseed, 2, mb as nat)))
+        ),
+{
+    let ghost rho_s = rho@;
+    let ghost v0 = ps.vec@[0]@;
+    let ghost v1 = ps.vec@[1]@;
+    let ghost v2 = ps.vec@[2]@;
+    let mut batch: [Poly; 4] = [[0u16; 256]; 4];
+    let mut row_acc: Poly = [0u16; 256];
+
+    // Batch 1 (tr = true): (0,0), (0,1), (0,2), (1,0)
+    let b0_1: [u8; 4] = [0, 0, 0, 1];
+    let b1_1: [u8; 4] = [0, 1, 2, 0];
+    let ok1 = sample_ntt_x4_capped(&mut batch, rho, &b0_1, &b1_1, mb);
+    if !ok1 {
+        proof {
+            lemma_matrix_ok_rows(rho_s, mb as nat, true);
+        }
+        return false;
+    }
+    let ghost b1_e0 = batch@[0]@;
+    let ghost b1_e1 = batch@[1]@;
+    let ghost b1_e2 = batch@[2]@;
+    let ghost b1_e3 = batch@[3]@;
+    proof {
+        assert(b1_e0 == spec_row_entry_poly(rho_s, true, 0, 0, mb as nat));
+        assert(b1_e1 == spec_row_entry_poly(rho_s, true, 0, 1, mb as nat));
+        assert(b1_e2 == spec_row_entry_poly(rho_s, true, 0, 2, mb as nat));
+        assert(b1_e3 == spec_row_entry_poly(rho_s, true, 1, 0, mb as nat));
+    }
+
+    // Row 0
+    zeroize_poly(&mut ps.acc);
+    let ghost z0 = ps.acc@;
+    multiply_ntts_acc(&mut ps.acc, &batch[0], &ps.vec[0]);
+    multiply_ntts_acc(&mut ps.acc, &batch[1], &ps.vec[1]);
+    multiply_ntts_acc(&mut ps.acc, &batch[2], &ps.vec[2]);
+    let ghost dot0 = ps.acc@;
+    inv_ntt(&mut ps.acc);
+    noise_poly(&mut ps.prf_in, &mut ps.prf_out, &mut ps.hs, &mut ps.tmp, 3, false, Ghost(rseed));
+    let ghost err0 = ps.tmp@;
+    poly_add(&mut ps.acc, &ps.tmp);
+    proof {
+        lemma_zero_is_spec(z0);
+        lemma_row_dot_3(rho_s, true, 0, mb as nat, b1_e0, b1_e1, b1_e2, v0, v1, v2, z0);
+        lemma_u_poly_from_row(rho_s, rseed, 0, mb as nat, dot0, err0);
+    }
+    poly_compress_10(&mut ps.acc);
+    byte_encode_10(&ps.acc, ct, 0);
+    let ghost c0 = spec_byte_encode(10, spec_poly_compress(1024, spec_u_poly(rho_s, rseed, 0, mb as nat)));
+    proof {
+        assert(ct@.subrange(0, 320) == c0);
+    }
+
+    // Start Row 1
+    zeroize_poly(&mut row_acc);
+    let ghost z1 = row_acc@;
+    multiply_ntts_acc(&mut row_acc, &batch[3], &ps.vec[0]);
+
+    // Batch 2 (tr = true): (1,1), (1,2), (2,0), (2,1)
+    let b0_2: [u8; 4] = [1, 1, 2, 2];
+    let b1_2: [u8; 4] = [1, 2, 0, 1];
+    let ok2 = sample_ntt_x4_capped(&mut batch, rho, &b0_2, &b1_2, mb);
+    if !ok2 {
+        proof {
+            lemma_matrix_ok_rows(rho_s, mb as nat, true);
+        }
+        zeroize_poly(&mut row_acc);
+        return false;
+    }
+    let ghost b2_e0 = batch@[0]@;
+    let ghost b2_e1 = batch@[1]@;
+    let ghost b2_e2 = batch@[2]@;
+    let ghost b2_e3 = batch@[3]@;
+    proof {
+        assert(b2_e0 == spec_row_entry_poly(rho_s, true, 1, 1, mb as nat));
+        assert(b2_e1 == spec_row_entry_poly(rho_s, true, 1, 2, mb as nat));
+        assert(b2_e2 == spec_row_entry_poly(rho_s, true, 2, 0, mb as nat));
+        assert(b2_e3 == spec_row_entry_poly(rho_s, true, 2, 1, mb as nat));
+    }
+
+    // Finish Row 1
+    multiply_ntts_acc(&mut row_acc, &batch[0], &ps.vec[1]);
+    multiply_ntts_acc(&mut row_acc, &batch[1], &ps.vec[2]);
+    let ghost dot1 = row_acc@;
+    inv_ntt(&mut row_acc);
+    noise_poly(&mut ps.prf_in, &mut ps.prf_out, &mut ps.hs, &mut ps.tmp, 4, false, Ghost(rseed));
+    let ghost err1 = ps.tmp@;
+    poly_add(&mut row_acc, &ps.tmp);
+    proof {
+        lemma_zero_is_spec(z1);
+        lemma_row_dot_3(rho_s, true, 1, mb as nat, b1_e3, b2_e0, b2_e1, v0, v1, v2, z1);
+        lemma_u_poly_from_row(rho_s, rseed, 1, mb as nat, dot1, err1);
+    }
+    poly_compress_10(&mut row_acc);
+    byte_encode_10(&row_acc, ct, 320);
+    let ghost c1 = spec_byte_encode(10, spec_poly_compress(1024, spec_u_poly(rho_s, rseed, 1, mb as nat)));
+    proof {
+        assert(ct@.subrange(0, 320) =~= c0);
+        assert(ct@.subrange(320, 640) == c1);
+    }
+
+    // Start Row 2
+    zeroize_poly(&mut ps.acc);
+    let ghost z2 = ps.acc@;
+    multiply_ntts_acc(&mut ps.acc, &batch[2], &ps.vec[0]);
+    multiply_ntts_acc(&mut ps.acc, &batch[3], &ps.vec[1]);
+
+    // Entry 9: (2,2)
+    let ok3 = sample_ntt_capped(&mut ps.tmp, rho, 2, 2, &mut ps.hs, mb);
+    if !ok3 {
+        proof {
+            lemma_matrix_ok_rows(rho_s, mb as nat, true);
+        }
+        zeroize_poly(&mut row_acc);
+        zeroize_poly(&mut batch[0]);
+        zeroize_poly(&mut batch[1]);
+        zeroize_poly(&mut batch[2]);
+        zeroize_poly(&mut batch[3]);
+        return false;
+    }
+    let ghost e22 = ps.tmp@;
+    multiply_ntts_acc(&mut ps.acc, &ps.tmp, &ps.vec[2]);
+    let ghost dot2 = ps.acc@;
+    inv_ntt(&mut ps.acc);
+    noise_poly(&mut ps.prf_in, &mut ps.prf_out, &mut ps.hs, &mut ps.tmp, 5, false, Ghost(rseed));
+    let ghost err2 = ps.tmp@;
+    poly_add(&mut ps.acc, &ps.tmp);
+    proof {
+        lemma_matrix_ok_rows(rho_s, mb as nat, true);
+        assert(e22 == spec_row_entry_poly(rho_s, true, 2, 2, mb as nat));
+        lemma_zero_is_spec(z2);
+        lemma_row_dot_3(rho_s, true, 2, mb as nat, b2_e2, b2_e3, e22, v0, v1, v2, z2);
+        lemma_u_poly_from_row(rho_s, rseed, 2, mb as nat, dot2, err2);
+    }
+    poly_compress_10(&mut ps.acc);
+    byte_encode_10(&ps.acc, ct, 640);
+    proof {
+        assert(ct@.subrange(0, 320) =~= c0);
+        assert(ct@.subrange(320, 640) =~= c1);
+        assert(ct@.subrange(640, 960) == spec_byte_encode(10, spec_poly_compress(1024, spec_u_poly(rho_s, rseed, 2, mb as nat))));
+        assert(spec_matrix_ok(rho_s, mb as nat));
+    }
+    zeroize_poly(&mut row_acc);
+    zeroize_poly(&mut batch[0]);
+    zeroize_poly(&mut batch[1]);
+    zeroize_poly(&mut batch[2]);
+    zeroize_poly(&mut batch[3]);
+    true
+}
+
 /// Post-`PHASE2-RELEASE(rho)` body of `K-PKE.KeyGen`: `ps.prf_in[0..32]` holds secret `sigma`,
 /// while `rho` is public. Zeroizes `ps` (and `ek`, `dk` on failure) before returning.
 #[verifier::rlimit(100)]
@@ -650,6 +1086,37 @@ pub(crate) fn k_pke_keygen_after_rho(
         assert(s0 == spec_noise_ntt(sigma, 0));
         assert(s1 == spec_noise_ntt(sigma, 1));
         assert(s2 == spec_noise_ntt(sigma, 2));
+    }
+
+    if (crate::simd_hs::hs_simd_caps() & crate::simd_hs::SIMD_CAP_AVX2) != 0 {
+        let ghost d0 = spec_byte_encode(12, s0);
+        let ghost d1 = spec_byte_encode(12, s1);
+        let ghost d2 = spec_byte_encode(12, s2);
+        byte_encode_12(&ps.vec[0], dk, 0);
+        byte_encode_12(&ps.vec[1], dk, 384);
+        byte_encode_12(&ps.vec[2], dk, 768);
+        let ok = keygen_rows_x4(ps, rho, ek, mb, Ghost(sigma));
+        if !ok {
+            zeroize_slice(ek);
+            zeroize_slice(dk);
+            return false;
+        }
+        copy_into(ek, 1152, rho, 0, 32);
+        proof {
+            let e0 = spec_byte_encode(12, spec_t_hat(rho_s, sigma, 0, mb as nat));
+            let e1 = spec_byte_encode(12, spec_t_hat(rho_s, sigma, 1, mb as nat));
+            let e2 = spec_byte_encode(12, spec_t_hat(rho_s, sigma, 2, mb as nat));
+            assert(ek@.subrange(0, 384) =~= e0);
+            assert(ek@.subrange(384, 768) =~= e1);
+            assert(ek@.subrange(768, 1152) =~= e2);
+            assert(ek@.subrange(1152, 1184) =~= rho_s);
+            assert(dk@.subrange(0, 1152).subrange(0, 384) =~= d0);
+            assert(dk@.subrange(0, 1152).subrange(384, 768) =~= d1);
+            assert(dk@.subrange(0, 1152).subrange(768, 1152) =~= d2);
+            lemma_concat4(ek@, e0, e1, e2, rho_s);
+            lemma_concat3(dk@.subrange(0, 1152), d0, d1, d2);
+        }
+        return true;
     }
 
     if !keygen_row(ps, rho, ek, 0, mb, Ghost(sigma)) {
@@ -1027,32 +1494,41 @@ pub(crate) fn k_pke_encrypt_into_capped(
     noise_poly(&mut ps.prf_in, &mut ps.prf_out, &mut ps.hs, &mut ps.vec[1], 1, true, Ghost(rseed));
     noise_poly(&mut ps.prf_in, &mut ps.prf_out, &mut ps.hs, &mut ps.vec[2], 2, true, Ghost(rseed));
 
-    if !encrypt_u_row(ps, &rho, ct, 0, mb, Ghost(rseed)) {
-        encrypt_fail(ct, ps);
-        return 0u64;
+    if (crate::simd_hs::hs_simd_caps() & crate::simd_hs::SIMD_CAP_AVX2) != 0 {
+        if !encrypt_u_rows_x4(ps, &rho, ct, mb, Ghost(rseed)) {
+            encrypt_fail(ct, ps);
+            return 0u64;
+        }
+    } else {
+        if !encrypt_u_row(ps, &rho, ct, 0, mb, Ghost(rseed)) {
+            encrypt_fail(ct, ps);
+            return 0u64;
+        }
+        let ghost c0 = spec_byte_encode(10, spec_poly_compress(1024, spec_u_poly(rho_s, rseed, 0, mb as nat)));
+        proof {
+            assert(ct@.subrange(0, 320) == c0);
+        }
+        if !encrypt_u_row(ps, &rho, ct, 1, mb, Ghost(rseed)) {
+            encrypt_fail(ct, ps);
+            return 0u64;
+        }
+        let ghost c1 = spec_byte_encode(10, spec_poly_compress(1024, spec_u_poly(rho_s, rseed, 1, mb as nat)));
+        proof {
+            assert(ct@.subrange(0, 320) =~= c0);
+            assert(ct@.subrange(320, 640) == c1);
+        }
+        if !encrypt_u_row(ps, &rho, ct, 2, mb, Ghost(rseed)) {
+            encrypt_fail(ct, ps);
+            return 0u64;
+        }
     }
     let ghost c0 = spec_byte_encode(10, spec_poly_compress(1024, spec_u_poly(rho_s, rseed, 0, mb as nat)));
-    proof {
-        assert(ct@.subrange(0, 320) == c0);
-    }
-    if !encrypt_u_row(ps, &rho, ct, 1, mb, Ghost(rseed)) {
-        encrypt_fail(ct, ps);
-        return 0u64;
-    }
     let ghost c1 = spec_byte_encode(10, spec_poly_compress(1024, spec_u_poly(rho_s, rseed, 1, mb as nat)));
-    proof {
-        assert(ct@.subrange(0, 320) =~= c0);
-        assert(ct@.subrange(320, 640) == c1);
-    }
-    if !encrypt_u_row(ps, &rho, ct, 2, mb, Ghost(rseed)) {
-        encrypt_fail(ct, ps);
-        return 0u64;
-    }
     let ghost c2 = spec_byte_encode(10, spec_poly_compress(1024, spec_u_poly(rho_s, rseed, 2, mb as nat)));
     proof {
         assert(ct@.subrange(0, 320) =~= c0);
         assert(ct@.subrange(320, 640) =~= c1);
-        assert(ct@.subrange(640, 960) == c2);
+        assert(ct@.subrange(640, 960) =~= c2);
     }
 
     encrypt_v_into(ek, m, ct, ps, Ghost(rseed));

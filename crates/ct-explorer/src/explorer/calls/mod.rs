@@ -125,6 +125,8 @@ pub(super) struct CalleeSpecEnv<'e> {
     pub(super) is_probestack: bool,
     pub(super) m2_est_budget: Option<u32>,
     pub(super) is_m3: bool,
+    pub(super) target_uses_simd: bool,
+    pub(super) target_is_pub_simd: bool,
     pub(super) target_sym: &'e str,
 }
 
@@ -751,7 +753,11 @@ impl<'a> BundleBuilder<'a> {
                         && post_push_ovs.iter().any(|ov| ov.region_idx == hr_i as u8);
                     let is_ref_static =
                         target_static_refs.as_ref().is_some_and(|s| s.contains(&cb));
-                    if is_rdata || is_static_content_ro || is_ref_static {
+                    let is_fixed_public_ro = self.m2.is_none()
+                        && matches!(r.kind, RegionKind::PublicRo)
+                        && !r.is_sink
+                        && !r.is_dma;
+                    if is_rdata || is_static_content_ro || is_ref_static || is_fixed_public_ro {
                         static_const_regions.push((
                             hr_i as u8,
                             r.kind,
@@ -1100,6 +1106,7 @@ impl<'a> BundleBuilder<'a> {
         let mut avail_vcs_mask: u16 = 0;
         let mut req_vcs_mask: u16 = 0;
         if (matches!(caller_stack_reg.default_class, RegionDefault::PubUnknown)
+            || m2_stack_top.is_some()
             || self.m3.is_some())
             && !is_chkstk
         {
@@ -1141,7 +1148,11 @@ impl<'a> BundleBuilder<'a> {
             .or_else(|| compat_vcs_masks.first().copied())
             .unwrap_or(desired_vcs_mask);
         let is_m3 = self.m3.is_some();
+        let target_uses_simd = self.function_uses_simd(target);
         let target_sym = self.sym_name(target);
+        let target_is_pub_simd = target_sym.contains("keccak_f1600_x4")
+            || (target_sym.contains("keccak_f1600") && caller_name.contains("keccak_f1600_x4"))
+            || target_sym.contains("sample_ntt_squeeze_block");
 
         let env = CalleeSpecEnv {
             caller_name,
@@ -1174,6 +1185,8 @@ impl<'a> BundleBuilder<'a> {
             is_probestack,
             m2_est_budget,
             is_m3,
+            target_uses_simd,
+            target_is_pub_simd,
             target_sym: &target_sym,
         };
         let build_callee_spec = |refinements: Option<&[RegionRefinement]>,

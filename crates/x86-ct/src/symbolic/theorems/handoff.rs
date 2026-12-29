@@ -1576,6 +1576,8 @@ pub open spec fn spec_post_boot_handoff_pair(
                 rel3.regs.len() == 128
                     && s1.regs.len() == 128
                     && s2.regs.len() == 128
+                    && s1.ymm.len() == 512
+                    && s2.ymm.len() == 512
                     && param_env1.len() >= 64
                     && param_env2.len() >= 64
                     && s1.rip == rel3.rip
@@ -1591,11 +1593,90 @@ pub open spec fn spec_post_boot_handoff_pair(
                         sec_byte_matches(rel3.mem[a], param_env1, s1.mem[a])
                         && (!spec_in_any_handoff_secret_range(secret_ranges, a) ==> s2.mem[a] == s1.mem[a])
                         && (match rel3.mem[a] {
-                            SecByte::Param(_) => sec_byte_matches(rel3.mem[a], param_env2, s2.mem[a]),
+                            SecByte::Param(_) | SecByte::CallerXmm(_) => sec_byte_matches(rel3.mem[a], param_env2, s2.mem[a]),
                             _ => true,
                         })
                     ))
             }))
+}
+
+#[verifier::rlimit(80)]
+proof fn lemma_post_boot_handoff_pair_intro(
+    m2: SteadyStateLayout,
+    m3: SteadyStateLayout,
+    rdata_base: u64,
+    rdata: Seq<u8>,
+    secret_ranges: Seq<HandoffSecretRange>,
+    s1: SpecConcreteState,
+    s2: SpecConcreteState,
+    env: PubEnv,
+    param_env: Seq<u8>,
+)
+    requires
+        m2.stack_top >= 512u64 * 1024u64,
+        s1.rip == m3.run_network_rip,
+        s2.rip == m3.run_network_rip,
+        s1.irq_handler_rip == m2.isr_entry_rip,
+        s2.irq_handler_rip == m2.isr_entry_rip,
+        !s1.flags.df,
+        !s2.flags.df,
+        forall|k: int| 0 <= k < 512 * 1024 ==>
+            #[trigger] s1.mem_readable[(spec_stack_lo(m2.stack_top) + k) as u64]
+            && s1.mem_writable[(spec_stack_lo(m2.stack_top) + k) as u64]
+            && !s1.mem_sink[(spec_stack_lo(m2.stack_top) + k) as u64],
+        forall|k: int| 0 <= k < 512 * 1024 ==>
+            #[trigger] s2.mem_readable[(spec_stack_lo(m2.stack_top) + k) as u64]
+            && s2.mem_writable[(spec_stack_lo(m2.stack_top) + k) as u64]
+            && !s2.mem_sink[(spec_stack_lo(m2.stack_top) + k) as u64],
+        env.vars.len() >= (m3.num_func_vars as nat),
+        spec_pub_mem_matches_rdata(rdata_base, rdata, env.pub_mem),
+        spec_all_constraints_hold(m3.func_nodes, m3.preconditions, env),
+        spec_region_invs_hold(m2.func_nodes, m2.regions, m2.region_invs, env, s1),
+        spec_region_invs_hold(m2.func_nodes, m2.regions, m2.region_invs, env, s2),
+        forall|a: u64| #[trigger] spec_region_addr_readable(m2.func_nodes, m2.regions, env, a) ==>
+            s1.mem_readable[a]
+            && s1.mem_dma[a] == spec_region_addr_dma(m2.func_nodes, m2.regions, env, a)
+            && s2.mem_readable[a]
+            && s2.mem_dma[a] == spec_region_addr_dma(m2.func_nodes, m2.regions, env, a),
+        forall|a: u64| #[trigger] spec_region_addr_writable(m2.func_nodes, m2.regions, env, a) ==>
+            s1.mem_writable[a] && s2.mem_writable[a],
+        forall|a: u64| #[trigger] spec_region_addr_readable(m3.func_nodes, m3.regions, env, a) ==>
+            s1.mem_sink[a] == spec_region_addr_sink(m3.func_nodes, m3.regions, env, a)
+            && s2.mem_sink[a] == spec_region_addr_sink(m3.func_nodes, m3.regions, env, a),
+        ({
+            let rel3 = spec_layout_entry_rel(m3, env);
+            rel3.regs.len() == 128
+                && s1.regs.len() == 128
+                && s2.regs.len() == 128
+                && s1.ymm.len() == 512
+                && s2.ymm.len() == 512
+                && param_env.len() >= 64
+                && s1.rip == rel3.rip
+                && s2.rip == rel3.rip
+                && flags_match(rel3.flags, s1.flags)
+                && flags_match(rel3.flags, s2.flags)
+                && sec_bit_matches(rel3.if_flag, s1.if_flag)
+                && sec_bit_matches(rel3.if_flag, s2.if_flag)
+                && (forall|i: int| 0 <= i < 128 ==>
+                    sec_byte_matches(#[trigger] rel3.regs[i], param_env, s1.regs[i])
+                    && sec_byte_matches(rel3.regs[i], param_env, s2.regs[i]))
+                && (forall|a: u64| #[trigger] rel3.mem_readable[a] ==> (
+                    sec_byte_matches(rel3.mem[a], param_env, s1.mem[a])
+                    && (!spec_in_any_handoff_secret_range(secret_ranges, a) ==> s2.mem[a] == s1.mem[a])
+                    && (match rel3.mem[a] {
+                        SecByte::Param(_) | SecByte::CallerXmm(_) => sec_byte_matches(rel3.mem[a], param_env, s2.mem[a]),
+                        _ => true,
+                    })
+                ))
+        }),
+    ensures
+        spec_post_boot_handoff_pair(m2, m3, rdata_base, rdata, secret_ranges, s1, s2),
+{
+    let rel3 = spec_layout_entry_rel(m3, env);
+    assert(rel3.regs.len() == 128);
+    assert(param_env.len() >= 64);
+    assert(spec_region_invs_hold(m2.func_nodes, m2.regions, m2.region_invs, env, s1));
+    assert(spec_region_invs_hold(m2.func_nodes, m2.regions, m2.region_invs, env, s2));
 }
 
 /// Bridges `spec_boot_to_serve_layout_compatible` and `spec_post_boot_handoff_pair` into
@@ -1655,6 +1736,8 @@ pub proof fn lemma_boot_to_serve_handoff_establishes_m3_pair(
                 rel3.regs.len() == 128
                     && s1.regs.len() == 128
                     && s2.regs.len() == 128
+                    && s1.ymm.len() == 512
+                    && s2.ymm.len() == 512
                     && param_env1.len() >= 64
                     && param_env2.len() >= 64
                     && s1.rip == rel3.rip
@@ -1670,7 +1753,7 @@ pub proof fn lemma_boot_to_serve_handoff_establishes_m3_pair(
                         sec_byte_matches(rel3.mem[a], param_env1, s1.mem[a])
                         && (!spec_in_any_handoff_secret_range(secret_ranges, a) ==> s2.mem[a] == s1.mem[a])
                         && (match rel3.mem[a] {
-                            SecByte::Param(_) => sec_byte_matches(rel3.mem[a], param_env2, s2.mem[a]),
+                            SecByte::Param(_) | SecByte::CallerXmm(_) => sec_byte_matches(rel3.mem[a], param_env2, s2.mem[a]),
                             _ => true,
                         })
                     ))
@@ -1773,7 +1856,7 @@ pub proof fn lemma_boot_to_serve_handoff_establishes_m3_pair(
             assert(s2.mem[a] == s1.mem[a]);
             match rel3.mem[a] {
                 SecByte::Public(_) | SecByte::Secret => {}
-                SecByte::Param(_) => {}
+                SecByte::Param(_) | SecByte::CallerXmm(_) => {}
             }
         }
     };
@@ -2068,6 +2151,7 @@ pub proof fn lemma_boot_to_serve_handoff_non_vacuous()
     let regs_zero: Seq<u8> = Seq::new(128, |_i: int| 0u8);
     let s1 = SpecConcreteState {
         regs: regs_zero,
+        ymm: Seq::new(512, |_i: int| 0u8),
         flags: arch_flags,
         if_flag: false,
         rip: serve_rip,
@@ -2296,7 +2380,7 @@ pub proof fn lemma_boot_to_serve_handoff_non_vacuous()
             sec_byte_matches(rel3.mem[a], param_env, s1.mem[a])
             && (!spec_in_any_handoff_secret_range(secret_ranges, a) ==> s2.mem[a] == s1.mem[a])
             && (match rel3.mem[a] {
-                SecByte::Param(_) => sec_byte_matches(rel3.mem[a], param_env, s2.mem[a]),
+                SecByte::Param(_) | SecByte::CallerXmm(_) => sec_byte_matches(rel3.mem[a], param_env, s2.mem[a]),
                 _ => true,
             })
         ) by {
@@ -2350,6 +2434,14 @@ pub proof fn lemma_boot_to_serve_handoff_non_vacuous()
         assert(spec_region_invs_hold(m2.func_nodes, m2.regions, m2.region_invs, env, s1));
         assert(spec_region_invs_hold(m2.func_nodes, m2.regions, m2.region_invs, env, s2));
         assert(param_env.len() == 64);
+        assert(env.vars.len() >= (m3.num_func_vars as nat));
+        assert(spec_pub_mem_matches_rdata(rdata_base, rdata, env.pub_mem));
+        assert(spec_all_constraints_hold(m3.func_nodes, m3.preconditions, env));
+        assert(rel3.regs.len() == 128 && s1.regs.len() == 128 && s2.regs.len() == 128);
+        assert(m2.stack_top >= 512u64 * 1024u64);
+        assert(s1.rip == m3.run_network_rip && s2.rip == m3.run_network_rip);
+        assert(s1.irq_handler_rip == m2.isr_entry_rip && s2.irq_handler_rip == m2.isr_entry_rip);
+        assert(!s1.flags.df && !s2.flags.df);
         assert(s1.rip == rel3.rip && s2.rip == rel3.rip);
         assert(flags_match(rel3.flags, s1.flags) && flags_match(rel3.flags, s2.flags));
         assert(sec_bit_matches(rel3.if_flag, s1.if_flag) && sec_bit_matches(rel3.if_flag, s2.if_flag));
@@ -2372,6 +2464,7 @@ pub proof fn lemma_boot_to_serve_handoff_non_vacuous()
             lemma_all_u64_contains(ak);
             assert(!spec_region_addr_sink(m3.func_nodes, m3.regions, env, ak));
         };
+        lemma_post_boot_handoff_pair_intro(m2, m3, rdata_base, rdata, secret_ranges, s1, s2, env, param_env);
     };
 
     lemma_boot_to_serve_handoff_establishes_m3_pair(m2, m3, rdata_base, rdata, secret_ranges, s1, s2);

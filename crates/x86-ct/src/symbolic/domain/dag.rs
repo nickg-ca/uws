@@ -42,13 +42,15 @@ pub enum AbsBytePub {
 /// Symbolic relational byte lattice:
 /// - `Secret`: arbitrary secret/tainted byte (`SecByte::Secret`)
 /// - `Const(v)`: concrete public byte (`SecByte::Public(v)`)
-/// - `Param(slot)`: entry MS x64 non-volatile register byte (`SecByte::Param(slot)`, `slot < 64`)
+/// - `Param(slot)`: entry MS x64 non-volatile register byte (`SecByte::Param(slot)`, `slot < 128`)
+/// - `CallerXmm(slot)`: entry MS x64 non-volatile `XMM6..XMM15[127:0]` byte (`slot < 160`)
 /// - `PubExpr`: byte `byte_idx` (`0..8`) of symbolic public `u64` node `node`
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AbsByte {
     Secret,
     Const(u8),
     Param(u8),
+    CallerXmm(u8),
     PubExpr { node: u16, byte_idx: u8 },
 }
 
@@ -240,6 +242,7 @@ pub fn abs_byte_eq_exec(x: AbsByte, y: AbsByte) -> (eq: bool)
         (AbsByte::Secret, AbsByte::Secret) => true,
         (AbsByte::Const(a), AbsByte::Const(b)) => a == b,
         (AbsByte::Param(a), AbsByte::Param(b)) => a == b,
+        (AbsByte::CallerXmm(a), AbsByte::CallerXmm(b)) => a == b,
         (
             AbsByte::PubExpr { node: n1, byte_idx: i1 },
             AbsByte::PubExpr { node: n2, byte_idx: i2 },
@@ -467,6 +470,7 @@ pub open spec fn spec_abs_byte_wf(b: AbsByte, bound: int) -> bool {
     match b {
         AbsByte::Secret | AbsByte::Const(_) => true,
         AbsByte::Param(slot) => slot < 128u8,
+        AbsByte::CallerXmm(slot) => slot < 160u8,
         AbsByte::PubExpr { node, byte_idx } => (node as int) < bound && byte_idx < 8u8,
     }
 }
@@ -478,6 +482,7 @@ pub fn check_abs_byte_wf(b: AbsByte, bound: usize) -> (ok: bool)
     match b {
         AbsByte::Secret | AbsByte::Const(_) => true,
         AbsByte::Param(slot) => slot < 128,
+        AbsByte::CallerXmm(slot) => slot < 160,
         AbsByte::PubExpr { node, byte_idx } => (node as usize) < bound && byte_idx < 8,
     }
 }
@@ -979,6 +984,7 @@ pub open spec fn spec_instantiate_byte(nodes: Seq<SymNode>, b: AbsByte, env: Pub
         AbsByte::Secret => SecByte::Secret,
         AbsByte::Const(v) => SecByte::Public(v),
         AbsByte::Param(slot) => SecByte::Param(slot),
+        AbsByte::CallerXmm(slot) => SecByte::CallerXmm(slot),
         AbsByte::PubExpr { node, byte_idx } =>
             SecByte::Public(spec_extract_byte(spec_eval_node(nodes, node as nat, env), byte_idx as int)),
     }
@@ -2118,6 +2124,12 @@ pub open spec fn rel_subsumes(gen_rel: SpecRelState, spec_rel: SpecRelState) -> 
         && gen_rel.mem_dma == spec_rel.mem_dma
         && (forall|i: int| 0 <= i < 128 ==> sec_byte_subsumes(#[trigger] gen_rel.regs[i], spec_rel.regs[i]))
         && (forall|a: u64| #[trigger] spec_rel.mem_readable[a] ==> sec_byte_subsumes(gen_rel.mem[a], spec_rel.mem[a]))
+        && match (gen_rel.ymm, spec_rel.ymm) {
+            (None, _) => true,
+            (Some(gy), Some(sy)) => gy.len() == 512 && sy.len() == 512
+                && (forall|i: int| 0 <= i < 512 ==> sec_byte_subsumes(#[trigger] gy[i], sy[i])),
+            (Some(_), None) => false,
+        }
 }
 
 pub proof fn lemma_rel_subsumes_matches(
@@ -2141,11 +2153,19 @@ pub proof fn lemma_rel_subsumes_matches(
         assert(sec_byte_subsumes(gen_rel.mem[a], spec_rel.mem[a]));
         assert(sec_byte_matches(spec_rel.mem[a], env, s.mem[a]));
     };
+    if let Some(gy) = gen_rel.ymm {
+        let sy = spec_rel.ymm.unwrap();
+        assert forall|i: int| 0 <= i < 512 implies sec_byte_matches(#[trigger] gy[i], env, s.ymm[i]) by {
+            assert(sec_byte_subsumes(gy[i], sy[i]));
+            assert(sec_byte_matches(sy[i], env, s.ymm[i]));
+        };
+    }
 }
 
 pub proof fn lemma_rel_subsumes_refl(rel: SpecRelState)
     requires
         rel.regs.len() == 128,
+        match rel.ymm { None => true, Some(ry) => ry.len() == 512 },
     ensures
         rel_subsumes(rel, rel),
 {

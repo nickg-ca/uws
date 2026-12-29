@@ -332,6 +332,9 @@ pub proof fn lemma_h_boot_1_m2_non_vacuous()
         exit_core: entry_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &[],
     };
     let layout = SteadyStateLayout {
@@ -370,6 +373,7 @@ pub proof fn lemma_h_boot_1_m2_non_vacuous()
     let regs_zero: Seq<u8> = Seq::new(128, |_i: int| 0u8);
     let s0 = SpecConcreteState {
         regs: regs_zero,
+        ymm: Seq::new(512, |_i: int| 0u8),
         flags: arch_flags,
         if_flag: false,
         rip: run_network_rip,
@@ -941,6 +945,9 @@ pub open spec fn spec_m2_nonvac_funcs() -> &'static [FuncCert<'static>] { &[
             },
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &[BlockCert {
                 num_vars: 0u16,
                 num_entry_vars: 0u16,
@@ -1206,6 +1213,9 @@ pub open spec fn spec_m2_nonvac_funcs() -> &'static [FuncCert<'static>] { &[
             },
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &[BlockCert {
                 num_vars: 3u16,
                 num_entry_vars: 3u16,
@@ -1533,6 +1543,7 @@ proof fn lemma_m2_nonvac_root_block_sound(
         rdata_base == 0x1400_5000u64,
         rdata == seq![0x5au8; 8],
         bundle.funcs@.len() == 2,
+        !bundle.funcs@[0].uses_simd,
         bundle.funcs@[0].blocks@.len() == 1,
         spec_func_wf(bundle.funcs@[0], rdata_base, rdata),
         bundle.funcs@[0].isr_frame_region.is_none(),
@@ -1787,6 +1798,7 @@ proof fn lemma_m2_nonvac_root_block_safety(
         code == seq![0xebu8, 0xfeu8, 0x48u8, 0xcfu8],
         code_base == 0x1400_1000u64,
         bundle.funcs@.len() == 2,
+        !bundle.funcs@[0].uses_simd,
         bundle.funcs@[0].blocks@.len() == 1,
         bundle.funcs@[0].regions@.len() >= 1,
         bundle.funcs@[0].regions@[0].base_node == 0u16,
@@ -1896,6 +1908,7 @@ proof fn lemma_m2_nonvac_root_wf(
                 && root.entry_rip == 0x1400_1000u64
                 && root.expected_irq_rip == Some(0x1400_1002u64)
                 && root.isr_frame_region.is_none()
+                && !root.uses_simd
                 && root.alt_exit.is_none()
                 && root.ret_addr_node == 4u16
                 && root.num_func_vars == 0u16
@@ -2224,6 +2237,7 @@ proof fn lemma_m2_nonvac_h_boot_1(
         env.rw_pub_mem == Map::new(spec_all_u64_set(), |_a: u64| 0u8),
         param_env.len() == 64,
         s0.regs.len() == 128,
+        s0.ymm.len() == 512,
         forall|i: int| 32 <= i < 40 ==> #[trigger] s0.regs[i] == spec_extract_byte(0x000F_FFF8u64, i - 32),
         !s0.flags.df,
         !s0.if_flag,
@@ -2485,6 +2499,7 @@ pub proof fn lemma_m2_theorem_non_vacuous()
     let regs_zero: Seq<u8> = Seq::new(128, |i: int| if 32 <= i && i < 40 { spec_extract_byte(ret_base, i - 32) } else { 0u8 });
     let s0 = SpecConcreteState {
         regs: regs_zero,
+        ymm: Seq::new(512, |_i: int| 0u8),
         flags: arch_flags,
         if_flag: false,
         rip: run_network_rip,
@@ -2710,6 +2725,8 @@ pub proof fn lemma_m2_theorem_non_vacuous()
                     })
                 )
             by {
+                reveal(spec_isr_func_shape_ok);
+                assert(!func.uses_simd);
                 assert(spec_eff_m3_block_entry_rel(func, block, None, 0, e) == spec_block_entry_rel(func, block, e));
                 assert forall|t: nat, suf1: Seq<ReleasedValue>, suf2: Seq<ReleasedValue>|
                     t <= m

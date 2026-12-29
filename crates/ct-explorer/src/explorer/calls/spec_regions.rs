@@ -43,6 +43,8 @@ pub(super) fn build_spec_regions(
         is_probestack,
         m2_est_budget,
         is_m3,
+        target_uses_simd,
+        target_is_pub_simd,
         target_sym,
     } = *env;
     let mut c_dag = SymDag::new(0);
@@ -90,12 +92,18 @@ pub(super) fn build_spec_regions(
     let c_sb_node = c_dag.var(v_sb);
     var_subst.push(caller_sb_sub_node);
 
-    // Callee Region 0: `StackFrame` `[v_sb, c_budget)`
-    let stack_default_class = if matches!(caller_stack_reg.default_class, RegionDefault::PubUnknown)
-    {
+    // Callee Region 0: `StackFrame` `[v_sb, c_budget)`.
+    // SIMD leaves spill non-volatile `XMM6..15` (`AbsByte::CallerXmm(_)`) onto their stack frame,
+    // which requires `RegionDefault::Secret` even when an M2 caller has a `PubUnknown` stack.
+    let arg_default_class = if matches!(caller_stack_reg.default_class, RegionDefault::PubUnknown) {
         RegionDefault::PubUnknown
     } else {
         RegionDefault::Secret
+    };
+    let stack_default_class = if target_uses_simd {
+        RegionDefault::Secret
+    } else {
+        arg_default_class
     };
     let c_frame_len_n = c_dag.const_u64(c_budget as u64);
     c_regions.push(MemRegionSpec {
@@ -168,7 +176,7 @@ pub(super) fn build_spec_regions(
         kind: RegionKind::StackArgRo,
         base_node: c_args_base,
         len_node: c_args_len_n,
-        default_class: stack_default_class,
+        default_class: arg_default_class,
         is_sink: false,
         is_dma: false,
     });
@@ -994,16 +1002,43 @@ pub(super) fn build_spec_regions(
                     );
 
                     let c_default_class = if ((matches!(c_kind, RegionKind::StackArgRo)
-                        || (is_m3 && matches!(c_kind, RegionKind::BufferRw) && sub_len <= 3))
+                        || (is_m3
+                            && matches!(c_kind, RegionKind::BufferRw)
+                            && (sub_len <= 3 || target_is_pub_simd)))
                         && region_uses_overrides_exec(h_reg.kind)
                         && sub_len > 0
                         && sub_len <= 4096
                         && (c_off as u64) + sub_len <= (u32::MAX as u64)
                         && (0..(sub_len as u32)).all(|k| {
+                            let abs_k = c_off + k;
                             matches!(
-                                post_push_ov_map.get(&(info.hr, c_off + k)).copied(),
+                                post_push_ov_map.get(&(info.hr, abs_k)).copied(),
                                 Some(AbsByte::Const(_) | AbsByte::PubExpr { .. })
-                            )
+                            ) || (target_is_pub_simd && is_m3 && {
+                                let abs_u64 = abs_k as u64;
+                                let fast_covered = caller_prs.iter().any(|pr| {
+                                    pr.region_idx == info.hr
+                                        && caller_dag
+                                            .eval_ground_u64(pr.off_node)
+                                            .zip(caller_dag.eval_ground_u64(pr.len_node))
+                                            .is_some_and(|(po, pl)| {
+                                                po <= abs_u64 && abs_u64 - po < pl
+                                            })
+                                });
+                                if fast_covered {
+                                    true
+                                } else {
+                                    let (s_k, n_k) =
+                                        (caller_ctx.steps.len(), caller_dag.nodes.len());
+                                    let bo = caller_dag.const_u64(abs_u64);
+                                    let bl = caller_dag.const_u64(1);
+                                    let ok = caller_pr_covers_slice(
+                                        caller_dag, caller_ctx, caller_prs, info.hr, bo, bl,
+                                    );
+                                    caller_ctx.rollback_to(caller_dag, s_k, n_k);
+                                    ok
+                                }
+                            })
                         }))
                         || (region_uses_overrides_exec(c_kind)
                             && (region_is_pub_ro_exec(h_reg.kind)
@@ -1011,7 +1046,10 @@ pub(super) fn build_spec_regions(
                                     && (h_is_pub_unk
                                         || h_strided_sub_pub
                                         || (h_pr_pub
-                                            && matches!(c_kind, RegionKind::StackArgRo))))))
+                                            && (matches!(c_kind, RegionKind::StackArgRo)
+                                                || (target_is_pub_simd
+                                                    && is_m3
+                                                    && matches!(c_kind, RegionKind::BufferRw))))))))
                     {
                         RegionDefault::PubUnknown
                     } else if region_uses_overrides_exec(c_kind) && h_keep_strided {
@@ -1151,7 +1189,17 @@ pub(super) fn build_spec_regions(
                         kind: eff_c_kind,
                         base_node: c_ptr_n,
                         len_node: c_len_n,
-                        default_class: eff_c_default_class,
+                        default_class: if target_uses_simd
+                            && m2_stack_top.is_some()
+                            && !is_m3
+                            && region_is_writable_exec(eff_c_kind)
+                            && !h_reg.is_dma
+                            && !h_reg.is_sink
+                        {
+                            RegionDefault::Secret
+                        } else {
+                            eff_c_default_class
+                        },
                         is_sink: region_is_writable_exec(eff_c_kind) && h_reg.is_sink,
                         is_dma: h_reg.is_dma,
                     });
@@ -1355,7 +1403,12 @@ pub(super) fn build_spec_regions(
                     h_is_pub_unk || h_pr_pub || h_keep_strided || has_entry_pr_prefix,
                 );
                 let c_default_class = if region_uses_overrides_exec(c_kind)
-                    && (h_is_pub_unk || (h_pr_pub && matches!(c_kind, RegionKind::StackArgRo)))
+                    && (h_is_pub_unk
+                        || (h_pr_pub
+                            && (matches!(c_kind, RegionKind::StackArgRo)
+                                || (target_is_pub_simd
+                                    && is_m3
+                                    && matches!(c_kind, RegionKind::BufferRw)))))
                 {
                     RegionDefault::PubUnknown
                 } else if region_uses_overrides_exec(c_kind) && h_keep_strided {
@@ -1367,7 +1420,17 @@ pub(super) fn build_spec_regions(
                     kind: c_kind,
                     base_node: c_ptr_n,
                     len_node: c_len_n,
-                    default_class: c_default_class,
+                    default_class: if target_uses_simd
+                        && m2_stack_top.is_some()
+                        && !is_m3
+                        && region_is_writable_exec(c_kind)
+                        && !h_reg.is_dma
+                        && !h_reg.is_sink
+                    {
+                        RegionDefault::Secret
+                    } else {
+                        c_default_class
+                    },
                     is_sink: region_is_writable_exec(c_kind) && h_reg.is_sink,
                     is_dma: h_reg.is_dma,
                 });
@@ -1656,7 +1719,12 @@ pub(super) fn build_spec_regions(
                 h_is_pub_unk || h_pr_pub || has_entry_pr_prefix,
             );
             let mut eff_c_default_class = if region_uses_overrides_exec(eff_c_kind)
-                && (h_is_pub_unk || (h_pr_pub && matches!(eff_c_kind, RegionKind::StackArgRo)))
+                && (h_is_pub_unk
+                    || (h_pr_pub
+                        && (matches!(eff_c_kind, RegionKind::StackArgRo)
+                            || (target_is_pub_simd
+                                && is_m3
+                                && matches!(eff_c_kind, RegionKind::BufferRw)))))
             {
                 RegionDefault::PubUnknown
             } else {
@@ -2166,7 +2234,17 @@ pub(super) fn build_spec_regions(
                 kind: eff_c_kind,
                 base_node: c_ptr_n,
                 len_node: c_len_n,
-                default_class: eff_c_default_class,
+                default_class: if target_uses_simd
+                    && m2_stack_top.is_some()
+                    && !is_m3
+                    && region_is_writable_exec(eff_c_kind)
+                    && !h_reg.is_dma
+                    && !h_reg.is_sink
+                {
+                    RegionDefault::Secret
+                } else {
+                    eff_c_default_class
+                },
                 is_sink: region_is_writable_exec(eff_c_kind) && h_reg.is_sink,
                 is_dma: h_reg.is_dma,
             });
@@ -2273,7 +2351,8 @@ pub(super) fn build_spec_regions(
     // Populate `c_entry_regs` (using `AbsByte::Param(slot)` for all non-argument registers!)
     // and `c_entry_overrides` (for `StackArgRo` arguments + any public/const overrides in sub-buffers!).
     let _ = is_probestack;
-    let use_m2_vcs = matches!(stack_default_class, RegionDefault::PubUnknown) || is_m3;
+    let use_m2_vcs =
+        matches!(stack_default_class, RegionDefault::PubUnknown) || m2_stack_top.is_some() || is_m3;
     let mut c_entry_regs = [AbsByte::Secret; 128];
     if !use_m2_vcs {
         for slot in 0u8..128u8 {

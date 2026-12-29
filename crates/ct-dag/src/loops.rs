@@ -404,6 +404,7 @@ fn abs_bytes_match_outer(
     match (snap_b, back_b) {
         (AbsByte::Const(c1), AbsByte::Const(c2)) => c1 == c2,
         (AbsByte::Param(p1), AbsByte::Param(p2)) => p1 == p2,
+        (AbsByte::CallerXmm(p1), AbsByte::CallerXmm(p2)) => p1 == p2,
         (
             AbsByte::PubExpr {
                 node: n1,
@@ -4165,9 +4166,10 @@ pub fn prune_secrecy_pr_covered_ovs(
                 reg.default_class,
                 uws_x86_ct::symbolic::domain::RegionDefault::Secret
             )
-            || ovs
-                .iter()
-                .any(|ov| ov.region_idx == pr.region_idx && matches!(ov.val, AbsByte::Param(_)))
+            || ovs.iter().any(|ov| {
+                ov.region_idx == pr.region_idx
+                    && matches!(ov.val, AbsByte::Param(_) | AbsByte::CallerXmm(_))
+            })
         {
             continue;
         }
@@ -4245,7 +4247,7 @@ pub fn prune_secrecy_pr_covered_ovs(
                 return true;
             }
             match ov.val {
-                AbsByte::Param(_) | AbsByte::Secret => true,
+                AbsByte::Param(_) | AbsByte::CallerXmm(_) | AbsByte::Secret => true,
                 AbsByte::Const(_) => protected_const_offs.contains(&(ov.region_idx, ov.off)),
                 AbsByte::PubExpr { node, .. } => match dag.nodes.get(node as usize) {
                     Some(SymNode::AddrVal { .. }) => true,

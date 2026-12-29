@@ -102,6 +102,8 @@ impl<'a> BundleBuilder<'a> {
         .any(|f| matches!(f, AbsFlag::Secret))
         .then_some(SecretOrigin::EntryFlags);
 
+        let mut ymm_state: Option<Box<uws_x86_ct::symbolic::simd::SymYmmState>> =
+            slots[b_idx].entry_ymm.clone();
         loop {
             let (inst, inst_len) = decode_at_rip(self.code_base, self.code, core.rip)
                 .map_err(|e| format!("{fn_name}: {e}"))?;
@@ -200,8 +202,11 @@ impl<'a> BundleBuilder<'a> {
                     }
                     _ => {}
                 }
-                let single_trace_pub_rng =
-                    self.m3.is_none() && self.m2.as_ref().is_some_and(|m| m.single_trace_pub_rng);
+                let in_simd_leaf =
+                    ymm_state.is_some() || slots.iter().any(|s| s.entry_ymm.is_some());
+                let single_trace_pub_rng = self.m3.is_none()
+                    && !in_simd_leaf
+                    && self.m2.as_ref().is_some_and(|m| m.single_trace_pub_rng);
                 let pre_regs = core.regs;
                 let pre_inst_cur_var = cur_var;
                 let pre_prs = if self.m3.is_some() {
@@ -858,23 +863,45 @@ impl<'a> BundleBuilder<'a> {
                     (b7a_h, None, None, Vec::new())
                 } else {
                     let n_before = dag.nodes.len();
-                    let mut hint = build_inst_hint(
-                        &mut dag,
-                        &mut ctx,
-                        &mut block_fresh_vars,
-                        &mut assumptions,
-                        regions,
-                        &self.current_region_invs,
-                        self.rdata_base,
-                        self.rdata,
-                        &core,
-                        &ov_buf[..ov_len],
-                        inst,
-                        inst_len,
-                        single_trace_pub_rng,
-                        self.m2.is_some(),
-                        self.m3.is_some(),
-                    )
+                    let in_simd =
+                        ymm_state.is_some() || slots.iter().any(|s| s.entry_ymm.is_some());
+                    let mut hint = if in_simd && !matches!(inst, X86Inst::Simd(_)) {
+                        crate::explorer::inst_hint::build_inst_hint_in_simd(
+                            &mut dag,
+                            &mut ctx,
+                            &mut block_fresh_vars,
+                            &mut assumptions,
+                            regions,
+                            &self.current_region_invs,
+                            self.rdata_base,
+                            self.rdata,
+                            &core,
+                            &ov_buf[..ov_len],
+                            inst,
+                            inst_len,
+                            single_trace_pub_rng,
+                            self.m2.is_some(),
+                            self.m3.is_some(),
+                        )
+                    } else {
+                        build_inst_hint(
+                            &mut dag,
+                            &mut ctx,
+                            &mut block_fresh_vars,
+                            &mut assumptions,
+                            regions,
+                            &self.current_region_invs,
+                            self.rdata_base,
+                            self.rdata,
+                            &core,
+                            &ov_buf[..ov_len],
+                            inst,
+                            inst_len,
+                            single_trace_pub_rng,
+                            self.m2.is_some(),
+                            self.m3.is_some(),
+                        )
+                    }
                     .map_err(|e| format!("{fn_name}: {e}"))?;
                     if dag.nodes.len() > n_before + 40
                         && fn_name.contains("select_window")
@@ -937,6 +964,71 @@ impl<'a> BundleBuilder<'a> {
                             inst_len as u64,
                             &hint,
                         )
+                    } else if let X86Inst::Simd(si) = inst {
+                        if ymm_state.is_none() {
+                            ymm_state =
+                                Some(Box::new(uws_x86_ct::symbolic::simd::make_simd_entry_ymm()));
+                            if slots[b_idx].entry_ymm.is_none() {
+                                slots[b_idx].entry_ymm = Some(Box::new(
+                                    uws_x86_ct::symbolic::simd::make_simd_entry_ymm(),
+                                ));
+                            }
+                        }
+                        let cur_var_before = cur_var;
+                        let saved_fv_len = block_fresh_vars.len();
+                        let saved_nodes_len = dag.nodes.len();
+                        let saved_num_vars = dag.num_vars;
+                        let prealloc = if cur_var == dag.num_vars
+                            && saved_fv_len == (cur_var.saturating_sub(num_entry_vars) as usize)
+                            && dag.num_vars <= u16::MAX - 8
+                            && dag.nodes.len() + 8 <= u16::MAX as usize
+                        {
+                            for _ in 0..8 {
+                                block_fresh_vars.push(FreshVarDecl::Unconstrained);
+                                let _ = dag.alloc_var();
+                            }
+                            8usize
+                        } else {
+                            0usize
+                        };
+                        let simd_bctx = StepBlockCtx {
+                            num_entry_vars,
+                            fresh_vars: &block_fresh_vars,
+                            region_invs: &self.current_region_invs,
+                        };
+                        let ymm_mut = ymm_state.as_mut().expect("ymm initialized");
+                        let s_ok = uws_x86_ct::symbolic::simd::step_sym_simd_inst(
+                            &dag.nodes,
+                            dag.num_vars,
+                            regions,
+                            &ctx.steps,
+                            self.rdata_base,
+                            self.rdata,
+                            &mut core,
+                            ymm_mut,
+                            &mut ov_buf,
+                            &mut ov_len,
+                            simd_bctx,
+                            &mut cur_var,
+                            si,
+                            inst_len as u64,
+                            &hint,
+                        );
+                        let used = cur_var.saturating_sub(cur_var_before) as usize;
+                        if prealloc > 0 && used <= prealloc {
+                            block_fresh_vars.truncate(saved_fv_len + used);
+                            dag.truncate_vars(
+                                saved_nodes_len + used,
+                                saved_num_vars + (used as u16),
+                            );
+                        } else {
+                            while block_fresh_vars.len()
+                                < (cur_var.saturating_sub(num_entry_vars) as usize)
+                            {
+                                block_fresh_vars.push(FreshVarDecl::Unconstrained);
+                            }
+                        }
+                        s_ok
                     } else {
                         step_sym_inst(
                             &dag.nodes,
@@ -1208,6 +1300,7 @@ impl<'a> BundleBuilder<'a> {
                 // registers and memory overrides into fresh child block variables via a
                 // `Fallthrough` split before hitting `MAX_BLOCK_NODES = 4096`.
                 if self.m3.is_some()
+                    && !in_simd_leaf
                     && dag.nodes.len() >= 2000
                     && !is_ext_nonterm_inst(inst)
                     && st_promote.is_none()
@@ -1442,6 +1535,9 @@ impl<'a> BundleBuilder<'a> {
                             failed_widens: Vec::new(),
                             explored: false,
                             entry_pub_ranges: child_prs,
+                            entry_ymm: ymm_state.as_deref().map(|y| {
+                                Box::new(sanitize_ymm_for_entry(y, func_nodes.len() as u16))
+                            }),
                             final_block: None,
                         });
                         let (mut edge_ctx, edge_hyps, edge_hyp_sources) =
@@ -1816,6 +1912,7 @@ impl<'a> BundleBuilder<'a> {
                         ret_sites,
                         &mut edge_prs,
                         fallthrough_ops_arg,
+                        ymm_state.as_deref(),
                     )?;
                     slots[b_idx].explored = true;
                     let m3_blk = self.m3.is_some().then(|| OwnedBlockReleaseCert {
@@ -2163,6 +2260,12 @@ impl<'a> BundleBuilder<'a> {
                                         failed_widens: Vec::new(),
                                         explored: false,
                                         entry_pub_ranges: tail_prs_c,
+                                        entry_ymm: ymm_state.as_deref().map(|y| {
+                                            Box::new(sanitize_ymm_for_entry(
+                                                y,
+                                                func_nodes.len() as u16,
+                                            ))
+                                        }),
                                         final_block: None,
                                     });
                                     let (mut edge_ctx, edge_hyps, edge_hyp_sources) =
@@ -2252,6 +2355,7 @@ impl<'a> BundleBuilder<'a> {
                             ret_sites,
                             &mut cur_prs,
                             self.m3.is_some().then_some((&mut term_pub_range_ops, true)),
+                            ymm_state.as_deref(),
                         )?,
                     };
                     term_edge_ranges = edge_ranges;
@@ -2342,30 +2446,32 @@ impl<'a> BundleBuilder<'a> {
                                     ancestors,
                                     slots,
                                 );
-                            let prejoin_res =
-                                if taken_scope == loop_scope && not_taken_scope == loop_scope {
-                                    self.try_skip_if_prejoin(
-                                        fn_name,
-                                        num_func_vars,
-                                        ret_addr_node,
-                                        func_nodes,
-                                        regions,
-                                        &mut dag,
-                                        &assumptions,
-                                        &mut ctx,
-                                        None,
-                                        None,
-                                        &taken_core,
-                                        &not_taken_core,
-                                        &cur_ovs,
-                                        loop_scope,
-                                        ancestors,
-                                        slots,
-                                        ret_sites,
-                                    )?
-                                } else {
-                                    None
-                                };
+                            let prejoin_res = if ymm_state.is_none()
+                                && taken_scope == loop_scope
+                                && not_taken_scope == loop_scope
+                            {
+                                self.try_skip_if_prejoin(
+                                    fn_name,
+                                    num_func_vars,
+                                    ret_addr_node,
+                                    func_nodes,
+                                    regions,
+                                    &mut dag,
+                                    &assumptions,
+                                    &mut ctx,
+                                    None,
+                                    None,
+                                    &taken_core,
+                                    &not_taken_core,
+                                    &cur_ovs,
+                                    loop_scope,
+                                    ancestors,
+                                    slots,
+                                    ret_sites,
+                                )?
+                            } else {
+                                None
+                            };
                             let explore_ft_first = if let Some(ps) = &self.prejoin_state {
                                 if ps.loop_scope == loop_scope && ps.captured_slot.is_none() {
                                     if target == ps.join_rip {
@@ -2400,6 +2506,7 @@ impl<'a> BundleBuilder<'a> {
                                     ancestors,
                                     slots,
                                     ret_sites,
+                                    ymm_state.as_deref(),
                                 )?;
                                 let fe_w0 = slots[fe.target_block as usize].widen_patches.len();
                                 let te = self.resolve_or_explore_edge(
@@ -2418,6 +2525,7 @@ impl<'a> BundleBuilder<'a> {
                                     ancestors,
                                     slots,
                                     ret_sites,
+                                    ymm_state.as_deref(),
                                 )?;
                                 let fe_patches: Vec<DiamondPatch> =
                                     slots[fe.target_block as usize].widen_patches[fe_w0..].to_vec();
@@ -2442,6 +2550,7 @@ impl<'a> BundleBuilder<'a> {
                                     ancestors,
                                     slots,
                                     ret_sites,
+                                    ymm_state.as_deref(),
                                 )?;
                                 let te_w0 = slots[te.target_block as usize].widen_patches.len();
                                 let fe = self.resolve_or_explore_edge(
@@ -2460,6 +2569,7 @@ impl<'a> BundleBuilder<'a> {
                                     ancestors,
                                     slots,
                                     ret_sites,
+                                    ymm_state.as_deref(),
                                 )?;
                                 let te_patches: Vec<DiamondPatch> =
                                     slots[te.target_block as usize].widen_patches[te_w0..].to_vec();
@@ -2505,6 +2615,7 @@ impl<'a> BundleBuilder<'a> {
                                     ret_sites,
                                     &mut cur_prs,
                                     self.m3.is_some().then_some((&mut term_pub_range_ops, true)),
+                                    ymm_state.as_deref(),
                                 )?;
                                 term_edge_ranges = te_ranges;
                                 OwnedTermCert::Jcc {
@@ -2533,6 +2644,7 @@ impl<'a> BundleBuilder<'a> {
                                     ret_sites,
                                     &mut cur_prs,
                                     self.m3.is_some().then_some((&mut term_pub_range_ops, true)),
+                                    ymm_state.as_deref(),
                                 )?;
                                 term_edge2_ranges = fe_ranges;
                                 OwnedTermCert::Jcc {
@@ -2579,6 +2691,7 @@ impl<'a> BundleBuilder<'a> {
                                                     .any(|&(rr, _)| rr == ridx as u8))
                                     });
                                 let prejoin_res = if self.m2.is_some()
+                                    && ymm_state.is_none()
                                     && (self.m3.is_none()
                                         || (cur_prs.is_empty() && !has_m3_written_secret_buf))
                                     && taken_scope == loop_scope
@@ -2648,6 +2761,7 @@ impl<'a> BundleBuilder<'a> {
                                             self.m3
                                                 .is_some()
                                                 .then_some((&mut term_pub_range_ops, true)),
+                                            ymm_state.as_deref(),
                                         )?;
                                     let fe_w0 = slots[fe.target_block as usize].widen_patches.len();
                                     let (te, te_ranges) = self
@@ -2672,6 +2786,7 @@ impl<'a> BundleBuilder<'a> {
                                             self.m3
                                                 .is_some()
                                                 .then_some((&mut term_pub_range_ops, true)),
+                                            ymm_state.as_deref(),
                                         )?;
                                     let fe_patches: Vec<DiamondPatch> =
                                         slots[fe.target_block as usize].widen_patches[fe_w0..]
@@ -2704,6 +2819,7 @@ impl<'a> BundleBuilder<'a> {
                                             self.m3
                                                 .is_some()
                                                 .then_some((&mut term_pub_range_ops, true)),
+                                            ymm_state.as_deref(),
                                         )?;
                                     let te_w0 = slots[te.target_block as usize].widen_patches.len();
                                     let (fe, fe_ranges) = self
@@ -2728,6 +2844,7 @@ impl<'a> BundleBuilder<'a> {
                                             self.m3
                                                 .is_some()
                                                 .then_some((&mut term_pub_range_ops, true)),
+                                            ymm_state.as_deref(),
                                         )?;
                                     // Replay join-widenings of `te`'s target applied while exploring `fe`.
                                     let te_patches: Vec<DiamondPatch> =
@@ -3091,6 +3208,7 @@ impl<'a> BundleBuilder<'a> {
                             ancestors,
                             slots,
                             ret_sites,
+                            ymm_state.as_deref(),
                         )?;
                     term_edge_ranges = done_ranges;
                     term_edge2_ranges = loop_ranges;
@@ -3190,6 +3308,7 @@ impl<'a> BundleBuilder<'a> {
                             ancestors,
                             slots,
                             ret_sites,
+                            None,
                         )?
                     };
 
@@ -3308,6 +3427,7 @@ impl<'a> BundleBuilder<'a> {
                                 ancestors,
                                 slots,
                                 ret_sites,
+                                None,
                             )?;
                             Some(OwnedHltIrqCert {
                                 isr_idx: m2.isr_postorder_idx as u16,

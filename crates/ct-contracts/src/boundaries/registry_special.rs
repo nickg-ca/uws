@@ -236,7 +236,7 @@ impl<'a> KernelContractEnv<'a> {
 
             BoundaryModuleId::TlsEncryptRecord => {
                 let mut b = self.new_builder("encrypt_tls13_record", entry_rip, irq, budget, 0x38);
-                self.add_rdata(&mut b);
+                self.add_steady_state_regions(&mut b, entry_rip, false, false, &[])?;
                 let (_, keys_ptr) = if self.m3_mode {
                     let (_, kp) = b.add_dynamic_region_const_len(
                         RegionKind::StackArgRo,
@@ -295,7 +295,7 @@ impl<'a> KernelContractEnv<'a> {
                 let (out_ridx, out_ptr) = b.add_dynamic_region_len_node(
                     RegionKind::BufferRw,
                     v_out_len,
-                    self.buf_default(true),
+                    RegionDefault::Secret,
                 );
                 b.set_entry_reg_node(REG_RCX, keys_ptr);
                 b.set_entry_reg_node(REG_RDX, v_seq);
@@ -330,7 +330,7 @@ impl<'a> KernelContractEnv<'a> {
                         }
                     };
                     let mut b = self.new_builder(sname, entry_rip, irq, budget, 0x38);
-                    self.add_rdata(&mut b);
+                    self.add_steady_state_regions(&mut b, entry_rip, false, false, &[])?;
                     let (sret_ridx, sret_ptr) = b.add_dynamic_region_const_len(
                         RegionKind::BufferRw,
                         24,
@@ -382,7 +382,7 @@ impl<'a> KernelContractEnv<'a> {
                     let (_, out_ptr) = b.add_dynamic_region_const_len(
                         RegionKind::BufferRw,
                         out_cap,
-                        self.buf_default(true),
+                        RegionDefault::Secret,
                     );
                     b.set_entry_reg_node(REG_RCX, sret_ptr);
                     b.set_entry_reg_node(REG_RDX, keys_ptr);

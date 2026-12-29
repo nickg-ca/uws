@@ -563,6 +563,9 @@ pub struct OwnedFuncCert {
     pub exit_overrides: Vec<TrackedMemByte>,
     pub alt_exit: Option<OwnedAltExitSpec>,
     pub blocks: Vec<OwnedBlockCert>,
+    pub uses_simd: bool,
+    pub block_entry_ymms: Vec<uws_x86_ct::symbolic::simd::SymYmmState>,
+    pub exit_ymm: Option<uws_x86_ct::symbolic::simd::SymYmmState>,
 }
 
 /// Certified function pairing its base M1/M2 certificate with its optional M3 release overlay.
@@ -660,6 +663,7 @@ pub struct BlockSlot {
     pub failed_widens: Vec<FailedWidenSig>,
     pub explored: bool,
     pub entry_pub_ranges: Vec<uws_x86_ct::symbolic::cert::PubMemRange>,
+    pub entry_ymm: Option<Box<uws_x86_ct::symbolic::simd::SymYmmState>>,
     pub final_block: Option<OwnedCertifiedBlock>,
 }
 
@@ -749,6 +753,56 @@ pub struct HeaderBackEdgeFailure {
     pub dest_core: SymCoreState,
     pub dest_ovs: Vec<TrackedMemByte>,
     pub dest_prs: Vec<uws_x86_ct::symbolic::cert::PubMemRange>,
+    pub dest_ymm: Option<Box<uws_x86_ct::symbolic::simd::SymYmmState>>,
+}
+
+pub(in crate::explorer) fn sanitize_ymm_for_entry(
+    ymm: &uws_x86_ct::symbolic::simd::SymYmmState,
+    entry_func_node_len: u16,
+) -> uws_x86_ct::symbolic::simd::SymYmmState {
+    let mut out = *ymm;
+    for b in &mut out.bytes {
+        if let AbsByte::PubExpr { node, .. } = *b {
+            if node >= entry_func_node_len {
+                *b = AbsByte::Secret;
+            }
+        }
+    }
+    out
+}
+
+pub(in crate::explorer) fn widen_ymm_state(
+    target: &mut uws_x86_ct::symbolic::simd::SymYmmState,
+    actual: &uws_x86_ct::symbolic::simd::SymYmmState,
+    entry_func_node_len: u16,
+) -> bool {
+    let mut changed = false;
+    for i in 0..512usize {
+        let t = target.bytes[i];
+        let a = actual.bytes[i];
+        let keep = match (t, a) {
+            (AbsByte::Secret, _) => AbsByte::Secret,
+            (AbsByte::Const(x), AbsByte::Const(y)) if x == y => t,
+            (AbsByte::Param(x), AbsByte::Param(y)) if x == y => t,
+            (AbsByte::CallerXmm(x), AbsByte::CallerXmm(y)) if x == y => t,
+            (
+                AbsByte::PubExpr {
+                    node: n1,
+                    byte_idx: b1,
+                },
+                AbsByte::PubExpr {
+                    node: n2,
+                    byte_idx: b2,
+                },
+            ) if n1 == n2 && b1 == b2 && n1 < entry_func_node_len => t,
+            _ => AbsByte::Secret,
+        };
+        if keep != t {
+            target.bytes[i] = keep;
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[derive(Clone, Debug)]

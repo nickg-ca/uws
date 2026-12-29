@@ -64,7 +64,13 @@ fn callee_writable_region_covered_by_pr_and_exit_prs(
             false
         }
     });
-    if !has_full_exit_pr {
+    let pub_unknown_exit = !has_full_exit_pr
+        && matches!(c_reg.default_class, RegionDefault::PubUnknown)
+        && callee.exit_overrides.iter().all(|ov| {
+            ov.region_idx as usize != cr
+                || matches!(ov.val, AbsByte::Const(_) | AbsByte::PubExpr { .. })
+        });
+    if !has_full_exit_pr && !pub_unknown_exit {
         return false;
     }
 
@@ -364,81 +370,336 @@ pub(super) fn synthesize_call_secrecy_transfers(
     //    over a `Secret` / non-disjoint `StridedSecretRanges` caller region via an enclosing
     //    caller `PubMemRange`, attach its `M3CallRangeBind`; otherwise `None`.
     let mut region_pub_binds = Vec::with_capacity(callee.regions.len());
-    for (cr, c_reg) in callee.regions.iter().enumerate() {
-        let bind = region_binds[cr];
-        let h_reg = caller_regions[bind.caller_region_idx as usize];
-        let cl_m = full_cal_nm[c_reg.len_node as usize];
-        let is_zero_len = sym_node_eq(caller_dag.nodes[cl_m as usize], SymNode::Const(0));
-        let non_pub_host = matches!(
-            h_reg.default_class,
-            RegionDefault::Secret | RegionDefault::StridedSecretRanges { .. }
-        );
-        let natively_pub_strided = match (h_reg.default_class, caller_dag.const_of(cl_m)) {
-            (
-                RegionDefault::StridedSecretRanges {
-                    stride: hs,
-                    num_ranges: hn,
-                    ranges: hr,
-                },
-                Some(const_cl),
-            ) if hs > 0 && const_cl <= (hs as u64) => {
-                if let Some(c_off) = bind.const_sub_off {
-                    let rem = c_off % hs;
-                    (rem as u64) + const_cl <= (hs as u64)
-                        && check_range_disjoint_secret_ranges(
-                            hn,
-                            hr,
-                            rem as u64,
-                            (rem as u64) + const_cl,
-                        )
-                } else if let Some(ss) = bind.sub_stride_slot {
-                    ss.stride == hs
-                        && (ss.start_off % hs) == 0
-                        && (ss.field_off as u64) + const_cl <= (hs as u64)
-                        && check_range_disjoint_secret_ranges(
-                            hn,
-                            hr,
-                            ss.field_off as u64,
-                            (ss.field_off as u64) + const_cl,
-                        )
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        };
-        let needs_m3_bind = !is_zero_len
-            && !natively_pub_strided
-            && region_uses_overrides_exec(c_reg.kind)
-            && region_uses_overrides_exec(h_reg.kind)
-            && !c_reg.is_dma
-            && !h_reg.is_dma
-            && (matches!(c_reg.default_class, RegionDefault::PubUnknown)
-                || (matches!(
-                    c_reg.default_class,
-                    RegionDefault::StridedSecretRanges { .. }
-                ) && matches!(h_reg.default_class, RegionDefault::Secret)))
-            && non_pub_host
-            && !ov_covers_pub_const(
-                caller_dag,
-                post_push_ovs,
-                bind.caller_region_idx,
-                bind.const_sub_off,
-                cl_m,
+    let mut reg_ops_mutated = false;
+    let ops_start_reg = pre_call_ops.len();
+    for pass in 0..2 {
+        if pass == 1 && !reg_ops_mutated {
+            break;
+        }
+        region_pub_binds.clear();
+        for (cr, c_reg) in callee.regions.iter().enumerate() {
+            let bind = region_binds[cr];
+            let h_reg = caller_regions[bind.caller_region_idx as usize];
+            let cl_m = full_cal_nm[c_reg.len_node as usize];
+            let is_zero_len = sym_node_eq(caller_dag.nodes[cl_m as usize], SymNode::Const(0));
+            let non_pub_host = matches!(
+                h_reg.default_class,
+                RegionDefault::Secret | RegionDefault::StridedSecretRanges { .. }
             );
-        if needs_m3_bind {
-            let find_reg_bind = |caller_dag: &mut SymDag,
-                                 caller_ctx: &mut ProofCtx,
-                                 post_push_prs: &[PubMemRange]|
+            let natively_pub_strided = match (h_reg.default_class, caller_dag.const_of(cl_m)) {
+                (
+                    RegionDefault::StridedSecretRanges {
+                        stride: hs,
+                        num_ranges: hn,
+                        ranges: hr,
+                    },
+                    Some(const_cl),
+                ) if hs > 0 && const_cl <= (hs as u64) => {
+                    if let Some(c_off) = bind.const_sub_off {
+                        let rem = c_off % hs;
+                        (rem as u64) + const_cl <= (hs as u64)
+                            && check_range_disjoint_secret_ranges(
+                                hn,
+                                hr,
+                                rem as u64,
+                                (rem as u64) + const_cl,
+                            )
+                    } else if let Some(ss) = bind.sub_stride_slot {
+                        ss.stride == hs
+                            && (ss.start_off % hs) == 0
+                            && (ss.field_off as u64) + const_cl <= (hs as u64)
+                            && check_range_disjoint_secret_ranges(
+                                hn,
+                                hr,
+                                ss.field_off as u64,
+                                (ss.field_off as u64) + const_cl,
+                            )
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            let needs_m3_bind = !is_zero_len
+                && !natively_pub_strided
+                && region_uses_overrides_exec(c_reg.kind)
+                && region_uses_overrides_exec(h_reg.kind)
+                && !c_reg.is_dma
+                && !h_reg.is_dma
+                && (matches!(c_reg.default_class, RegionDefault::PubUnknown)
+                    || (matches!(
+                        c_reg.default_class,
+                        RegionDefault::StridedSecretRanges { .. }
+                    ) && matches!(h_reg.default_class, RegionDefault::Secret)))
+                && non_pub_host
+                && !ov_covers_pub_const(
+                    caller_dag,
+                    post_push_ovs,
+                    bind.caller_region_idx,
+                    bind.const_sub_off,
+                    cl_m,
+                );
+            if needs_m3_bind {
+                let find_reg_bind = |caller_dag: &mut SymDag,
+                                     caller_ctx: &mut ProofCtx,
+                                     post_push_prs: &[PubMemRange]|
+                 -> Option<M3CallRangeBind> {
+                    for (pri, spr) in post_push_prs.iter().enumerate() {
+                        if spr.region_idx != bind.caller_region_idx {
+                            continue;
+                        }
+                        if let Some(c_off) = bind.const_sub_off {
+                            let c_off_node = caller_dag.const_u64(c_off as u64);
+                            let saved_n = caller_dag.nodes.len();
+                            let saved_s = caller_ctx.steps.len();
+                            if let Some((
+                                lo_ule_step,
+                                callee_end_node,
+                                callee_end_no_ovf_step,
+                                caller_end_node,
+                                caller_end_no_ovf_step,
+                                hi_ule_step,
+                            )) = prove_subrange_contained(
+                                caller_dag,
+                                caller_ctx,
+                                c_off_node,
+                                cl_m,
+                                spr.off_node,
+                                spr.len_node,
+                            ) {
+                                return Some(M3CallRangeBind {
+                                    caller_pr_idx: pri as u8,
+                                    shifted_off_node: Some(c_off_node),
+                                    shifted_off_no_ovf_step: None,
+                                    lo_ule_step,
+                                    callee_end_node,
+                                    callee_end_no_ovf_step,
+                                    caller_end_node,
+                                    caller_end_no_ovf_step,
+                                    hi_ule_step,
+                                });
+                            }
+                            caller_ctx.rollback_to(caller_dag, saved_s, saved_n);
+                        } else if let Some(dn) = bind.sub_off_node {
+                            let saved_n = caller_dag.nodes.len();
+                            let saved_s = caller_ctx.steps.len();
+                            if let Some((
+                                lo_ule_step,
+                                callee_end_node,
+                                callee_end_no_ovf_step,
+                                caller_end_node,
+                                caller_end_no_ovf_step,
+                                hi_ule_step,
+                            )) = prove_subrange_contained(
+                                caller_dag,
+                                caller_ctx,
+                                dn,
+                                cl_m,
+                                spr.off_node,
+                                spr.len_node,
+                            ) {
+                                return Some(M3CallRangeBind {
+                                    caller_pr_idx: pri as u8,
+                                    shifted_off_node: None,
+                                    shifted_off_no_ovf_step: None,
+                                    lo_ule_step,
+                                    callee_end_node,
+                                    callee_end_no_ovf_step,
+                                    caller_end_node,
+                                    caller_end_no_ovf_step,
+                                    hi_ule_step,
+                                });
+                            }
+                            caller_ctx.rollback_to(caller_dag, saved_s, saved_n);
+                        }
+                    }
+                    None
+                };
+                let mut found = find_reg_bind(caller_dag, caller_ctx, post_push_prs);
+                if found.is_none() {
+                    let want_off = bind.const_sub_off.map(|o| o as u64);
+                    let want_len = caller_dag.const_of(cl_m);
+                    let is_stack_frame = matches!(
+                        caller_regions[bind.caller_region_idx as usize].kind,
+                        RegionKind::StackFrame
+                    );
+                    let merge_window = want_off
+                        .zip(want_len)
+                        .map(|(o, l)| (o, o.saturating_add(l)));
+                    for _ in 0..8 {
+                        let m1 = try_synthesize_b4a_merge_region_impl(
+                            caller_dag,
+                            caller_ctx,
+                            caller_regions,
+                            pre_call_cur_var,
+                            post_push_prs,
+                            pre_call_ops,
+                            bind.caller_region_idx,
+                            is_stack_frame,
+                            merge_window,
+                        );
+                        let promoted = try_synthesize_b4b_promote_ovs(
+                            caller_dag,
+                            caller_ctx,
+                            caller_regions,
+                            pre_push_ovs,
+                            post_push_prs,
+                            pre_call_ops,
+                            bind.caller_region_idx,
+                            want_off,
+                            want_len,
+                        );
+                        let m2 = try_synthesize_b4a_merge_region_impl(
+                            caller_dag,
+                            caller_ctx,
+                            caller_regions,
+                            pre_call_cur_var,
+                            post_push_prs,
+                            pre_call_ops,
+                            bind.caller_region_idx,
+                            is_stack_frame,
+                            merge_window,
+                        );
+                        if m1 || promoted || m2 {
+                            found = find_reg_bind(caller_dag, caller_ctx, post_push_prs);
+                            if found.is_some() {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if found.is_none() {
+                    return Err(format!(
+                        "{fn_name}: callee `{}` region cr[{cr}] ({:?}, len={:?}) is PubUnknown over non-public caller region hr[{}] ({:?}, c_off={:?}) without enclosing caller PubMemRange or public overrides",
+                        callee.name,
+                        c_reg.kind,
+                        caller_dag.nodes.get(cl_m as usize),
+                        bind.caller_region_idx,
+                        h_reg.default_class,
+                        bind.const_sub_off,
+                    ));
+                }
+                region_pub_binds.push(found);
+            } else {
+                region_pub_binds.push(None);
+            }
+        }
+        if pass == 0 {
+            reg_ops_mutated = pre_call_ops.len() != ops_start_reg;
+        }
+    }
+
+    // 2. `entry_range_binds` (aligned 1:1 with `m3_callee.entry_pub_ranges`)
+    let mut entry_range_binds = Vec::with_capacity(callee_entry_prs.len());
+    let mut entry_ops_mutated = false;
+    let ops_start_entry = pre_call_ops.len();
+    for pass in 0..2 {
+        if pass == 1 && !entry_ops_mutated {
+            break;
+        }
+        entry_range_binds.clear();
+        for (ei, cpr) in callee_entry_prs.iter().enumerate() {
+            let cr = cpr.region_idx as usize;
+            let bind = region_binds[cr];
+            let h_reg = caller_regions[bind.caller_region_idx as usize];
+            let pub_ro_or_unknown = uws_x86_ct::symbolic::domain::region_is_pub_ro_exec(h_reg.kind)
+                || (region_uses_overrides_exec(h_reg.kind)
+                    && matches!(h_reg.default_class, RegionDefault::PubUnknown)
+                    && post_push_ovs.iter().all(|ov| {
+                        ov.region_idx != bind.caller_region_idx
+                            || uws_x86_ct::symbolic::domain::check_abs_byte_is_pub(ov.val)
+                    }));
+            if pub_ro_or_unknown {
+                entry_range_binds.push(None);
+                continue;
+            }
+            let m_off = full_cal_nm[cpr.off_node as usize];
+            let m_len = full_cal_nm[cpr.len_node as usize];
+            let find_entry_bind = |caller_dag: &mut SymDag,
+                                   caller_ctx: &mut ProofCtx,
+                                   post_push_prs: &[PubMemRange]|
              -> Option<M3CallRangeBind> {
                 for (pri, spr) in post_push_prs.iter().enumerate() {
                     if spr.region_idx != bind.caller_region_idx {
                         continue;
                     }
+                    let saved_n = caller_dag.nodes.len();
+                    let saved_s = caller_ctx.steps.len();
                     if let Some(c_off) = bind.const_sub_off {
-                        let c_off_node = caller_dag.const_u64(c_off as u64);
-                        let saved_n = caller_dag.nodes.len();
-                        let saved_s = caller_ctx.steps.len();
+                        if let (
+                            Some(SymNode::Const(mv)),
+                            Some(SymNode::Const(len_v)),
+                            Some(SymNode::Const(spo)),
+                            Some(SymNode::Const(spl)),
+                        ) = (
+                            caller_dag.nodes.get(m_off as usize).copied(),
+                            caller_dag.nodes.get(m_len as usize).copied(),
+                            caller_dag.nodes.get(spr.off_node as usize).copied(),
+                            caller_dag.nodes.get(spr.len_node as usize).copied(),
+                        ) {
+                            let c_u64 = c_off as u64;
+                            if c_u64 <= u64::MAX - mv {
+                                let eff_c = c_u64 + mv;
+                                if eff_c >= spo
+                                    && eff_c <= u64::MAX - len_v
+                                    && (eff_c - spo) + len_v <= spl
+                                {
+                                    return Some(M3CallRangeBind {
+                                        caller_pr_idx: pri as u8,
+                                        shifted_off_node: None,
+                                        shifted_off_no_ovf_step: None,
+                                        lo_ule_step: None,
+                                        callee_end_node: 0,
+                                        callee_end_no_ovf_step: None,
+                                        caller_end_node: 0,
+                                        caller_end_no_ovf_step: None,
+                                        hi_ule_step: None,
+                                    });
+                                }
+                            }
+                        }
+                        let (eff_off, shifted_off_node, shifted_off_no_ovf_step) = if c_off == 0 {
+                            (m_off, None, None)
+                        } else if sym_node_eq(caller_dag.nodes[m_off as usize], SymNode::Const(0)) {
+                            let cn = caller_dag.const_u64(c_off as u64);
+                            (cn, Some(cn), None)
+                        } else {
+                            let cn = caller_dag.const_u64(c_off as u64);
+                            let sum_n = caller_dag.intern(SymNode::AluVal {
+                                bin_op: AluOp::Add,
+                                w: Width::W64,
+                                a: cn,
+                                b: m_off,
+                                cf_in: AbsFlagPub::Const(false),
+                            });
+                            let Some(nos) = caller_ctx.prove_no_overflow_add(caller_dag, cn, m_off)
+                            else {
+                                caller_ctx.rollback_to(caller_dag, saved_s, saved_n);
+                                continue;
+                            };
+                            if let Some(mv) = caller_dag.const_of(m_off) {
+                                if let Some(folded) = (c_off as u64).checked_add(mv) {
+                                    let folded_n = caller_dag.const_u64(folded);
+                                    if let Some(eq_s) = caller_ctx.try_emit(
+                                        caller_dag,
+                                        Constraint::Eq {
+                                            a: sum_n,
+                                            b: folded_n,
+                                        },
+                                        ProofRule::EvalConst {
+                                            eq1: None,
+                                            eq2: None,
+                                            eq3: None,
+                                        },
+                                    ) {
+                                        caller_ctx.saturate_from(caller_dag, eq_s as usize);
+                                    }
+                                }
+                            }
+                            (sum_n, Some(sum_n), Some(nos))
+                        };
                         if let Some((
                             lo_ule_step,
                             callee_end_node,
@@ -449,15 +710,15 @@ pub(super) fn synthesize_call_secrecy_transfers(
                         )) = prove_subrange_contained(
                             caller_dag,
                             caller_ctx,
-                            c_off_node,
-                            cl_m,
+                            eff_off,
+                            m_len,
                             spr.off_node,
                             spr.len_node,
                         ) {
                             return Some(M3CallRangeBind {
                                 caller_pr_idx: pri as u8,
-                                shifted_off_node: Some(c_off_node),
-                                shifted_off_no_ovf_step: None,
+                                shifted_off_node,
+                                shifted_off_no_ovf_step,
                                 lo_ule_step,
                                 callee_end_node,
                                 callee_end_no_ovf_step,
@@ -468,8 +729,25 @@ pub(super) fn synthesize_call_secrecy_transfers(
                         }
                         caller_ctx.rollback_to(caller_dag, saved_s, saved_n);
                     } else if let Some(dn) = bind.sub_off_node {
-                        let saved_n = caller_dag.nodes.len();
-                        let saved_s = caller_ctx.steps.len();
+                        let (eff_off, shifted_off_node, shifted_off_no_ovf_step) =
+                            if sym_node_eq(caller_dag.nodes[m_off as usize], SymNode::Const(0)) {
+                                (dn, None, None)
+                            } else {
+                                let sum_n = caller_dag.alu_val_cf(
+                                    Width::W64,
+                                    AluOp::Add,
+                                    dn,
+                                    m_off,
+                                    AbsFlagPub::Const(false),
+                                );
+                                let Some(nos) =
+                                    caller_ctx.prove_no_overflow_add(caller_dag, dn, m_off)
+                                else {
+                                    caller_ctx.rollback_to(caller_dag, saved_s, saved_n);
+                                    continue;
+                                };
+                                (sum_n, Some(sum_n), Some(nos))
+                            };
                         if let Some((
                             lo_ule_step,
                             callee_end_node,
@@ -480,15 +758,15 @@ pub(super) fn synthesize_call_secrecy_transfers(
                         )) = prove_subrange_contained(
                             caller_dag,
                             caller_ctx,
-                            dn,
-                            cl_m,
+                            eff_off,
+                            m_len,
                             spr.off_node,
                             spr.len_node,
                         ) {
                             return Some(M3CallRangeBind {
                                 caller_pr_idx: pri as u8,
-                                shifted_off_node: None,
-                                shifted_off_no_ovf_step: None,
+                                shifted_off_node,
+                                shifted_off_no_ovf_step,
                                 lo_ule_step,
                                 callee_end_node,
                                 callee_end_no_ovf_step,
@@ -502,180 +780,90 @@ pub(super) fn synthesize_call_secrecy_transfers(
                 }
                 None
             };
-            let mut found = find_reg_bind(caller_dag, caller_ctx, post_push_prs);
-            if found.is_none() {
-                let want_off = bind.const_sub_off.map(|o| o as u64);
-                let want_len = caller_dag.const_of(cl_m);
-                let is_stack_frame = matches!(
-                    caller_regions[bind.caller_region_idx as usize].kind,
-                    RegionKind::StackFrame
+            let mut bound = find_entry_bind(caller_dag, caller_ctx, post_push_prs);
+            if bound.is_none() {
+                let want_off = bind.const_sub_off.and_then(|c| {
+                    caller_dag
+                        .const_of(m_off)
+                        .and_then(|mo| (c as u64).checked_add(mo))
+                });
+                let want_len = caller_dag.const_of(m_len);
+                let eff_want_off = want_off.or_else(|| bind.const_sub_off.map(|o| o as u64));
+                let promoted = try_synthesize_b4b_promote_ovs(
+                    caller_dag,
+                    caller_ctx,
+                    caller_regions,
+                    pre_push_ovs,
+                    post_push_prs,
+                    pre_call_ops,
+                    bind.caller_region_idx,
+                    eff_want_off,
+                    want_len,
                 );
-                let merge_window = want_off
-                    .zip(want_len)
-                    .map(|(o, l)| (o, o.saturating_add(l)));
-                for _ in 0..8 {
-                    let m1 = try_synthesize_b4a_merge_region_impl(
-                        caller_dag,
-                        caller_ctx,
-                        caller_regions,
-                        pre_call_cur_var,
-                        post_push_prs,
-                        pre_call_ops,
-                        bind.caller_region_idx,
-                        is_stack_frame,
-                        merge_window,
-                    );
-                    let promoted = try_synthesize_b4b_promote_ovs(
-                        caller_dag,
-                        caller_ctx,
-                        caller_regions,
-                        pre_push_ovs,
-                        post_push_prs,
-                        pre_call_ops,
-                        bind.caller_region_idx,
-                        want_off,
-                        want_len,
-                    );
-                    let m2 = try_synthesize_b4a_merge_region_impl(
-                        caller_dag,
-                        caller_ctx,
-                        caller_regions,
-                        pre_call_cur_var,
-                        post_push_prs,
-                        pre_call_ops,
-                        bind.caller_region_idx,
-                        is_stack_frame,
-                        merge_window,
-                    );
-                    if m1 || promoted || m2 {
-                        found = find_reg_bind(caller_dag, caller_ctx, post_push_prs);
-                        if found.is_some() {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
+                let merged = try_synthesize_b4a_merge_region_impl(
+                    caller_dag,
+                    caller_ctx,
+                    caller_regions,
+                    pre_call_cur_var,
+                    post_push_prs,
+                    pre_call_ops,
+                    bind.caller_region_idx,
+                    matches!(
+                        caller_regions[bind.caller_region_idx as usize].kind,
+                        RegionKind::StackFrame
+                    ),
+                    eff_want_off
+                        .zip(want_len)
+                        .map(|(o, l)| (o, o.saturating_add(l))),
+                );
+                if promoted || merged {
+                    bound = find_entry_bind(caller_dag, caller_ctx, post_push_prs);
                 }
             }
-            if found.is_none() {
+            if bound.is_none() {
+                let prs_desc: Vec<_> = post_push_prs
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.region_idx,
+                            caller_dag.nodes.get(p.off_node as usize).copied(),
+                            caller_dag.nodes.get(p.len_node as usize).copied(),
+                        )
+                    })
+                    .collect();
                 return Err(format!(
-                    "{fn_name}: callee `{}` region cr[{cr}] ({:?}, len={:?}) is PubUnknown over non-public caller region hr[{}] ({:?}, c_off={:?}) without enclosing caller PubMemRange or public overrides",
+                    "{fn_name}: callee `{}` entry_pub_range[{ei}] (hr={}, c_off={:?}, off={:?}, len={:?}) not covered by caller pub_ranges={prs_desc:?}",
                     callee.name,
-                    c_reg.kind,
-                    caller_dag.nodes.get(cl_m as usize),
                     bind.caller_region_idx,
-                    h_reg.default_class,
                     bind.const_sub_off,
+                    caller_dag.nodes.get(m_off as usize).copied(),
+                    caller_dag.nodes.get(m_len as usize).copied(),
                 ));
             }
-            region_pub_binds.push(found);
-        } else {
-            region_pub_binds.push(None);
+            entry_range_binds.push(bound);
+        }
+        if pass == 0 {
+            entry_ops_mutated = pre_call_ops.len() != ops_start_entry;
         }
     }
-
-    // 2. `entry_range_binds` (aligned 1:1 with `m3_callee.entry_pub_ranges`)
-    let mut entry_range_binds = Vec::with_capacity(callee_entry_prs.len());
-    for (ei, cpr) in callee_entry_prs.iter().enumerate() {
-        let cr = cpr.region_idx as usize;
-        let bind = region_binds[cr];
-        let h_reg = caller_regions[bind.caller_region_idx as usize];
-        let pub_ro_or_unknown = uws_x86_ct::symbolic::domain::region_is_pub_ro_exec(h_reg.kind)
-            || (region_uses_overrides_exec(h_reg.kind)
-                && matches!(h_reg.default_class, RegionDefault::PubUnknown)
-                && post_push_ovs.iter().all(|ov| {
-                    ov.region_idx != bind.caller_region_idx
-                        || uws_x86_ct::symbolic::domain::check_abs_byte_is_pub(ov.val)
-                }));
-        if pub_ro_or_unknown {
-            entry_range_binds.push(None);
-            continue;
-        }
-        let m_off = full_cal_nm[cpr.off_node as usize];
-        let m_len = full_cal_nm[cpr.len_node as usize];
-        let find_entry_bind = |caller_dag: &mut SymDag,
-                               caller_ctx: &mut ProofCtx,
-                               post_push_prs: &[PubMemRange]|
-         -> Option<M3CallRangeBind> {
+    if entry_ops_mutated {
+        let mut refreshed = Vec::with_capacity(callee.regions.len());
+        for (cr, c_reg) in callee.regions.iter().enumerate() {
+            if region_pub_binds[cr].is_none() {
+                refreshed.push(None);
+                continue;
+            }
+            let bind = region_binds[cr];
+            let cl_m = full_cal_nm[c_reg.len_node as usize];
+            let mut found = None;
             for (pri, spr) in post_push_prs.iter().enumerate() {
                 if spr.region_idx != bind.caller_region_idx {
                     continue;
                 }
-                let saved_n = caller_dag.nodes.len();
-                let saved_s = caller_ctx.steps.len();
                 if let Some(c_off) = bind.const_sub_off {
-                    if let (
-                        Some(SymNode::Const(mv)),
-                        Some(SymNode::Const(len_v)),
-                        Some(SymNode::Const(spo)),
-                        Some(SymNode::Const(spl)),
-                    ) = (
-                        caller_dag.nodes.get(m_off as usize).copied(),
-                        caller_dag.nodes.get(m_len as usize).copied(),
-                        caller_dag.nodes.get(spr.off_node as usize).copied(),
-                        caller_dag.nodes.get(spr.len_node as usize).copied(),
-                    ) {
-                        let c_u64 = c_off as u64;
-                        if c_u64 <= u64::MAX - mv {
-                            let eff_c = c_u64 + mv;
-                            if eff_c >= spo
-                                && eff_c <= u64::MAX - len_v
-                                && (eff_c - spo) + len_v <= spl
-                            {
-                                return Some(M3CallRangeBind {
-                                    caller_pr_idx: pri as u8,
-                                    shifted_off_node: None,
-                                    shifted_off_no_ovf_step: None,
-                                    lo_ule_step: None,
-                                    callee_end_node: 0,
-                                    callee_end_no_ovf_step: None,
-                                    caller_end_node: 0,
-                                    caller_end_no_ovf_step: None,
-                                    hi_ule_step: None,
-                                });
-                            }
-                        }
-                    }
-                    let (eff_off, shifted_off_node, shifted_off_no_ovf_step) = if c_off == 0 {
-                        (m_off, None, None)
-                    } else if sym_node_eq(caller_dag.nodes[m_off as usize], SymNode::Const(0)) {
-                        let cn = caller_dag.const_u64(c_off as u64);
-                        (cn, Some(cn), None)
-                    } else {
-                        let cn = caller_dag.const_u64(c_off as u64);
-                        let sum_n = caller_dag.intern(SymNode::AluVal {
-                            bin_op: AluOp::Add,
-                            w: Width::W64,
-                            a: cn,
-                            b: m_off,
-                            cf_in: AbsFlagPub::Const(false),
-                        });
-                        let Some(nos) = caller_ctx.prove_no_overflow_add(caller_dag, cn, m_off)
-                        else {
-                            caller_ctx.rollback_to(caller_dag, saved_s, saved_n);
-                            continue;
-                        };
-                        if let Some(mv) = caller_dag.const_of(m_off) {
-                            if let Some(folded) = (c_off as u64).checked_add(mv) {
-                                let folded_n = caller_dag.const_u64(folded);
-                                if let Some(eq_s) = caller_ctx.try_emit(
-                                    caller_dag,
-                                    Constraint::Eq {
-                                        a: sum_n,
-                                        b: folded_n,
-                                    },
-                                    ProofRule::EvalConst {
-                                        eq1: None,
-                                        eq2: None,
-                                        eq3: None,
-                                    },
-                                ) {
-                                    caller_ctx.saturate_from(caller_dag, eq_s as usize);
-                                }
-                            }
-                        }
-                        (sum_n, Some(sum_n), Some(nos))
-                    };
+                    let c_off_node = caller_dag.const_u64(c_off as u64);
+                    let saved_n = caller_dag.nodes.len();
+                    let saved_s = caller_ctx.steps.len();
                     if let Some((
                         lo_ule_step,
                         callee_end_node,
@@ -686,15 +874,15 @@ pub(super) fn synthesize_call_secrecy_transfers(
                     )) = prove_subrange_contained(
                         caller_dag,
                         caller_ctx,
-                        eff_off,
-                        m_len,
+                        c_off_node,
+                        cl_m,
                         spr.off_node,
                         spr.len_node,
                     ) {
-                        return Some(M3CallRangeBind {
+                        found = Some(M3CallRangeBind {
                             caller_pr_idx: pri as u8,
-                            shifted_off_node,
-                            shifted_off_no_ovf_step,
+                            shifted_off_node: Some(c_off_node),
+                            shifted_off_no_ovf_step: None,
                             lo_ule_step,
                             callee_end_node,
                             callee_end_no_ovf_step,
@@ -702,27 +890,12 @@ pub(super) fn synthesize_call_secrecy_transfers(
                             caller_end_no_ovf_step,
                             hi_ule_step,
                         });
+                        break;
                     }
                     caller_ctx.rollback_to(caller_dag, saved_s, saved_n);
                 } else if let Some(dn) = bind.sub_off_node {
-                    let (eff_off, shifted_off_node, shifted_off_no_ovf_step) =
-                        if sym_node_eq(caller_dag.nodes[m_off as usize], SymNode::Const(0)) {
-                            (dn, None, None)
-                        } else {
-                            let sum_n = caller_dag.alu_val_cf(
-                                Width::W64,
-                                AluOp::Add,
-                                dn,
-                                m_off,
-                                AbsFlagPub::Const(false),
-                            );
-                            let Some(nos) = caller_ctx.prove_no_overflow_add(caller_dag, dn, m_off)
-                            else {
-                                caller_ctx.rollback_to(caller_dag, saved_s, saved_n);
-                                continue;
-                            };
-                            (sum_n, Some(sum_n), Some(nos))
-                        };
+                    let saved_n = caller_dag.nodes.len();
+                    let saved_s = caller_ctx.steps.len();
                     if let Some((
                         lo_ule_step,
                         callee_end_node,
@@ -733,15 +906,15 @@ pub(super) fn synthesize_call_secrecy_transfers(
                     )) = prove_subrange_contained(
                         caller_dag,
                         caller_ctx,
-                        eff_off,
-                        m_len,
+                        dn,
+                        cl_m,
                         spr.off_node,
                         spr.len_node,
                     ) {
-                        return Some(M3CallRangeBind {
+                        found = Some(M3CallRangeBind {
                             caller_pr_idx: pri as u8,
-                            shifted_off_node,
-                            shifted_off_no_ovf_step,
+                            shifted_off_node: None,
+                            shifted_off_no_ovf_step: None,
                             lo_ule_step,
                             callee_end_node,
                             callee_end_no_ovf_step,
@@ -749,73 +922,20 @@ pub(super) fn synthesize_call_secrecy_transfers(
                             caller_end_no_ovf_step,
                             hi_ule_step,
                         });
+                        break;
                     }
                     caller_ctx.rollback_to(caller_dag, saved_s, saved_n);
                 }
             }
-            None
-        };
-        let mut bound = find_entry_bind(caller_dag, caller_ctx, post_push_prs);
-        if bound.is_none() {
-            let want_off = bind.const_sub_off.and_then(|c| {
-                caller_dag
-                    .const_of(m_off)
-                    .and_then(|mo| (c as u64).checked_add(mo))
-            });
-            let want_len = caller_dag.const_of(m_len);
-            let eff_want_off = want_off.or_else(|| bind.const_sub_off.map(|o| o as u64));
-            let promoted = try_synthesize_b4b_promote_ovs(
-                caller_dag,
-                caller_ctx,
-                caller_regions,
-                pre_push_ovs,
-                post_push_prs,
-                pre_call_ops,
-                bind.caller_region_idx,
-                eff_want_off,
-                want_len,
-            );
-            let merged = try_synthesize_b4a_merge_region_impl(
-                caller_dag,
-                caller_ctx,
-                caller_regions,
-                pre_call_cur_var,
-                post_push_prs,
-                pre_call_ops,
-                bind.caller_region_idx,
-                matches!(
-                    caller_regions[bind.caller_region_idx as usize].kind,
-                    RegionKind::StackFrame
-                ),
-                eff_want_off
-                    .zip(want_len)
-                    .map(|(o, l)| (o, o.saturating_add(l))),
-            );
-            if promoted || merged {
-                bound = find_entry_bind(caller_dag, caller_ctx, post_push_prs);
+            if found.is_none() {
+                return Err(format!(
+                    "{fn_name}: callee `{}` region cr[{cr}] failed rebind after entry_range_binds merge",
+                    callee.name,
+                ));
             }
+            refreshed.push(found);
         }
-        if bound.is_none() {
-            let prs_desc: Vec<_> = post_push_prs
-                .iter()
-                .map(|p| {
-                    (
-                        p.region_idx,
-                        caller_dag.nodes.get(p.off_node as usize).copied(),
-                        caller_dag.nodes.get(p.len_node as usize).copied(),
-                    )
-                })
-                .collect();
-            return Err(format!(
-                "{fn_name}: callee `{}` entry_pub_range[{ei}] (hr={}, c_off={:?}, off={:?}, len={:?}) not covered by caller pub_ranges={prs_desc:?}",
-                callee.name,
-                bind.caller_region_idx,
-                bind.const_sub_off,
-                caller_dag.nodes.get(m_off as usize).copied(),
-                caller_dag.nodes.get(m_len as usize).copied(),
-            ));
-        }
-        entry_range_binds.push(bound);
+        region_pub_binds = refreshed;
     }
 
     // Materialize `Ule(bind.sub_end_add_node, pr_end)` steps required by Verus Rule B5b when

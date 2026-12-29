@@ -54,7 +54,7 @@ proof fn lemma_scan_pub_range_byte_not_param(
     ensures
         rel_m1.mem_readable[a],
         match rel_m1.mem[a] {
-            SecByte::Param(_) => false,
+            SecByte::Param(_) | SecByte::CallerXmm(_) => false,
             _ => true,
         },
 {
@@ -77,13 +77,13 @@ proof fn lemma_scan_pub_range_byte_not_param(
             && (overrides[oi].off as int) == off
             && overrides[oi].val == ab;
         assert(overrides[oi].region_idx == prs[pj].region_idx);
-        assert(!(ab is Param));
+        assert(!(ab is Param) && !(ab is CallerXmm));
     }
 }
 
 /// M3 single-address byte preservation across `Call` return (`apply_m3_callee_return_state_exec`).
 #[verifier::spinoff_prover]
-#[verifier::rlimit(90)]
+#[verifier::rlimit(200)]
 proof fn lemma_m3_callee_ret_single_addr_matches(
     caller_nodes: Seq<SymNode>,
     caller_regions: Seq<MemRegionSpec>,
@@ -112,6 +112,7 @@ proof fn lemma_m3_callee_ret_single_addr_matches(
     s1_cal_ret: SpecConcreteState,
     s2_cal_ret: SpecConcreteState,
     a: u64,
+    single_trace: bool,
 )
     requires
         spec_func_wf(callee, rdata_base, rdata),
@@ -165,7 +166,7 @@ proof fn lemma_m3_callee_ret_single_addr_matches(
             )
             && spec_m3_callee_bind_default_ok(
                 caller_nodes, caller_regions, post_push_ovs, post_push_prs, callee.func_nodes@, vs_entry,
-                callee.regions@[cr], binds[cr], env_ret,
+                callee.regions@[cr], binds[cr], env_ret, single_trace,
             )
         ),
         forall|qr: u8, qo: int| ({
@@ -208,6 +209,7 @@ proof fn lemma_m3_callee_ret_single_addr_matches(
                                 && (hb as int) + qo == (cb as int) + c_off_t
                                 && cal_opt.is_some()
                                 && !(cal_opt.unwrap() is Param)
+                                && !(cal_opt.unwrap() is CallerXmm)
                                 && spec_instantiate_byte(caller_nodes, cur_opt.unwrap(), env_ret)
                                     == spec_instantiate_byte(callee.func_nodes@, cal_opt.unwrap(), exit_cal_env)
                         }))
@@ -229,6 +231,13 @@ proof fn lemma_m3_callee_ret_single_addr_matches(
                         a,
                     )
                     || spec_addr_in_pub_ranges(callee.func_nodes@, callee.regions@, callee_exit_prs, exit_cal_env, a)
+                    || spec_addr_in_pub_unknown_exit_region(
+                        callee.func_nodes@,
+                        callee.regions@,
+                        callee.exit_overrides@,
+                        spec_subst_env(caller_nodes, vs_entry, env_ret),
+                        a,
+                    )
                 )
                 && spec_addr_in_pub_ranges(caller_nodes, caller_regions, post_push_prs, env_pp, a)
             )),
@@ -254,12 +263,13 @@ proof fn lemma_m3_callee_ret_single_addr_matches(
                 && rel_matches(rel_pp_m1, param_env2, s2_m)
                 && rel_matches(rel_pp_w, param_env1, s1_m)
                 && rel_matches(rel_pp_w, param_env2, s2_m)
-                && rel_matches(rel_cal_out_w, s1_m.regs, s1_cal_ret)
-                && rel_matches(rel_cal_out_w, s2_m.regs, s2_cal_ret)
+                && rel_matches(rel_cal_out_w, spec_callee_param_env(callee, s1_m), s1_cal_ret)
+                && rel_matches(rel_cal_out_w, spec_callee_param_env(callee, s2_m), s2_cal_ret)
                 && (!rel_cal_in.mem_writable[a] && !s1_m.mem_dma[a] ==> s1_cal_ret.mem[a] == s1_m.mem[a])
                 && (!rel_cal_in.mem_writable[a] && !s2_m.mem_dma[a] ==> s2_cal_ret.mem[a] == s2_m.mem[a])
                 && (!rel_cal_in.mem_writable[a] && s1_m.mem_dma[a] == s2_m.mem_dma[a] && s1_m.mem[a] == s2_m.mem[a]
                     ==> s1_cal_ret.mem[a] == s2_cal_ret.mem[a])
+                && (single_trace ==> s1_m == s2_m && param_env1 == param_env2 && s1_cal_ret == s2_cal_ret)
                 && spec_untouched_mem_holds(
                     callee.func_nodes@, callee.regions@, untouched_callee_regions, exit_cal_env, s1_m, s1_cal_ret,
                 )
@@ -303,8 +313,8 @@ proof fn lemma_m3_callee_ret_single_addr_matches(
     lemma_with_pub_ranges_subsumes_base(
         callee.func_nodes@, callee.regions@, callee_exit_prs, exit_cal_env, rel_cal_out,
     );
-    lemma_rel_subsumes_matches(rel_cal_out, rel_cal_out_w, s1_m.regs, s1_cal_ret);
-    lemma_rel_subsumes_matches(rel_cal_out, rel_cal_out_w, s2_m.regs, s2_cal_ret);
+    lemma_rel_subsumes_matches(rel_cal_out, rel_cal_out_w, spec_callee_param_env(callee, s1_m), s1_cal_ret);
+    lemma_rel_subsumes_matches(rel_cal_out, rel_cal_out_w, spec_callee_param_env(callee, s2_m), s2_cal_ret);
 
     assert(rel_pp.mem_readable[a]);
     assert(rel_res.mem_dma[a] == rel_pp.mem_dma[a]);
@@ -472,6 +482,7 @@ proof fn lemma_m3_callee_ret_single_addr_matches(
                                     && (hb_u as int) + qo == (cb as int) + c_off_t
                                     && cal_opt.is_some()
                                     && !(cal_opt.unwrap() is Param)
+                                    && !(cal_opt.unwrap() is CallerXmm)
                                     && spec_instantiate_byte(caller_nodes, cur_opt_u.unwrap(), env_ret)
                                         == spec_instantiate_byte(callee.func_nodes@, cal_opt.unwrap(), exit_cal_env)
                             });
@@ -493,16 +504,18 @@ proof fn lemma_m3_callee_ret_single_addr_matches(
                         );
                         assert((a as int) - (cb as int) == c_off_t);
                         assert(rel_cal_out.mem[a] == spec_instantiate_byte(callee.func_nodes@, cal_ab, exit_cal_env));
-                        assert(!(rel_cal_out.mem[a] is Param));
+                        assert(!(rel_cal_out.mem[a] is Param) && !(rel_cal_out.mem[a] is CallerXmm));
                         assert(rel_res.mem[a] == rel_cal_out.mem[a]);
-                        assert(sec_byte_matches(rel_cal_out.mem[a], s1_m.regs, s1_cal_ret.mem[a]));
-                        assert(sec_byte_matches(rel_cal_out.mem[a], s2_m.regs, s2_cal_ret.mem[a]));
+                        assert(sec_byte_matches(rel_cal_out.mem[a], spec_callee_param_env(callee, s1_m), s1_cal_ret.mem[a]));
+                        assert(sec_byte_matches(rel_cal_out.mem[a], spec_callee_param_env(callee, s2_m), s2_cal_ret.mem[a]));
                     }
                 }
                 None => {
                     if spec_region_default_is_pub(h_reg.default_class, qo) {
                         assert(rel_res.mem[a] == SecByte::Public(s1_cal_ret.mem[a]));
-                        if rel_cal_in.mem_writable[a] {
+                        if single_trace {
+                            assert(s1_cal_ret.mem[a] == s2_cal_ret.mem[a]);
+                        } else if rel_cal_in.mem_writable[a] {
                             let cw = choose|cw: int| 0 <= cw < callee.regions@.len()
                                 && spec_region_is_writable((#[trigger] callee.regions@[cw]).kind)
                                 && spec_region_contains(
@@ -512,7 +525,7 @@ proof fn lemma_m3_callee_ret_single_addr_matches(
                                 );
                             let hw = binds[cw].caller_region_idx as int;
                             assert(spec_callee_bind_geom_ok(caller_nodes, caller_regions, callee.func_nodes@, vs_entry, callee.regions@[cw], binds[cw], env_ret));
-                            assert(spec_m3_callee_bind_default_ok(caller_nodes, caller_regions, post_push_ovs, post_push_prs, callee.func_nodes@, vs_entry, callee.regions@[cw], binds[cw], env_ret));
+                            assert(spec_m3_callee_bind_default_ok(caller_nodes, caller_regions, post_push_ovs, post_push_prs, callee.func_nodes@, vs_entry, callee.regions@[cw], binds[cw], env_ret, single_trace));
                             assert(spec_region_contains(
                                 spec_region_base(caller_nodes, caller_regions[hw], env_ret),
                                 spec_region_len(caller_nodes, caller_regions[hw], env_ret),
@@ -549,8 +562,8 @@ proof fn lemma_m3_callee_ret_single_addr_matches(
                                 callee.func_nodes@, callee.regions@, cw as u8,
                                 callee.exit_overrides@, exit_cal_env, a,
                             );
-                            assert(sec_byte_matches(rel_cal_out.mem[a], s1_m.regs, s1_cal_ret.mem[a]));
-                            assert(sec_byte_matches(rel_cal_out.mem[a], s2_m.regs, s2_cal_ret.mem[a]));
+                            assert(sec_byte_matches(rel_cal_out.mem[a], spec_callee_param_env(callee, s1_m), s1_cal_ret.mem[a]));
+                            assert(sec_byte_matches(rel_cal_out.mem[a], spec_callee_param_env(callee, s2_m), s2_cal_ret.mem[a]));
                             assert(s1_cal_ret.mem[a] == s2_cal_ret.mem[a]);
                         } else {
                             lemma_region_one_byte_default_pub_is_public(
@@ -614,8 +627,7 @@ proof fn lemma_m3_callee_ret_single_addr_matches(
                 caller_nodes, caller_regions, post_push_prs, env_pp, rel_pp, param_env2, s2_m, pj, a,
             );
             assert(s1_cal_ret.mem[a] == s2_cal_ret.mem[a]);
-        } else {
-            assert(spec_addr_in_pub_ranges(callee.func_nodes@, callee.regions@, callee_exit_prs, exit_cal_env, a));
+        } else if spec_addr_in_pub_ranges(callee.func_nodes@, callee.regions@, callee_exit_prs, exit_cal_env, a) {
             reveal(spec_addr_in_pub_ranges);
             let cpj = choose|cpj: int|
                 0 <= cpj < callee_exit_prs.len()
@@ -628,12 +640,71 @@ proof fn lemma_m3_callee_ret_single_addr_matches(
             );
             lemma_with_pub_ranges_in_range_is_pub(
                 callee.func_nodes@, callee.regions@, callee_exit_prs, exit_cal_env,
-                rel_cal_out, s1_m.regs, s1_cal_ret, cpj, a,
+                rel_cal_out, spec_callee_param_env(callee, s1_m), s1_cal_ret, cpj, a,
             );
             lemma_with_pub_ranges_in_range_is_pub(
                 callee.func_nodes@, callee.regions@, callee_exit_prs, exit_cal_env,
-                rel_cal_out, s2_m.regs, s2_cal_ret, cpj, a,
+                rel_cal_out, spec_callee_param_env(callee, s2_m), s2_cal_ret, cpj, a,
             );
+            assert(s1_cal_ret.mem[a] == s2_cal_ret.mem[a]);
+        } else {
+            assert(spec_addr_in_pub_unknown_exit_region(
+                callee.func_nodes@, callee.regions@, callee.exit_overrides@, env_cal, a,
+            ));
+            let cw = choose|cw: int|
+                0 <= cw < callee.regions@.len()
+                && (#[trigger] callee.regions@[cw]).default_class == RegionDefault::PubUnknown
+                && !callee.regions@[cw].is_dma
+                && spec_region_uses_overrides(callee.regions@[cw].kind)
+                && spec_region_is_writable(callee.regions@[cw].kind)
+                && spec_no_secret_or_param_ov_in_region(callee.exit_overrides@, cw)
+                && spec_region_contains(
+                    spec_region_base(callee.func_nodes@, callee.regions@[cw], env_cal),
+                    spec_region_len(callee.func_nodes@, callee.regions@[cw], env_cal),
+                    a,
+                );
+            assert(spec_region_wf(callee.regions@[cw], csub.len() as int));
+            lemma_eval_node_prefix(csub, callee.func_nodes@, callee.regions@[cw].base_node as nat, env_cal);
+            lemma_eval_node_prefix(csub, callee.func_nodes@, callee.regions@[cw].base_node as nat, exit_cal_env);
+            lemma_eval_node_env_prefix(csub, callee.num_func_vars as nat, callee.regions@[cw].base_node as nat, exit_cal_env, env_cal);
+            lemma_eval_node_prefix(csub, callee.func_nodes@, callee.regions@[cw].len_node as nat, env_cal);
+            lemma_eval_node_prefix(csub, callee.func_nodes@, callee.regions@[cw].len_node as nat, exit_cal_env);
+            lemma_eval_node_env_prefix(csub, callee.num_func_vars as nat, callee.regions@[cw].len_node as nat, exit_cal_env, env_cal);
+            assert(spec_region_contains(
+                spec_region_base(callee.func_nodes@, callee.regions@[cw], exit_cal_env),
+                spec_region_len(callee.func_nodes@, callee.regions@[cw], exit_cal_env),
+                a,
+            ));
+            assert(rel_cal_out.mem_readable[a]);
+            lemma_scan_region_byte_exact(
+                callee.func_nodes@, callee.regions@, rdata_base, rdata,
+                callee.exit_overrides@, exit_cal_env, cw, a, 0,
+            );
+            let cb = spec_region_base(callee.func_nodes@, callee.regions@[cw], exit_cal_env);
+            let c_off_a = (a as int) - (cb as int);
+            match spec_lookup_override_opt(callee.exit_overrides@, cw as u8, c_off_a) {
+                Some(ab) => {
+                    assert(match ab {
+                        AbsByte::Const(_) | AbsByte::PubExpr { .. } => true,
+                        _ => false,
+                    }) by {
+                        lemma_lookup_override_no_secret_or_param(
+                            callee.exit_overrides@,
+                            cw,
+                            c_off_a,
+                            ab,
+                        );
+                    };
+                }
+                None => {
+                    lemma_region_one_byte_default_pub_is_public(
+                        callee.func_nodes@, callee.regions@, cw as u8,
+                        callee.exit_overrides@, exit_cal_env, a,
+                    );
+                }
+            }
+            assert(sec_byte_matches(rel_cal_out.mem[a], spec_callee_param_env(callee, s1_m), s1_cal_ret.mem[a]));
+            assert(sec_byte_matches(rel_cal_out.mem[a], spec_callee_param_env(callee, s2_m), s2_cal_ret.mem[a]));
             assert(s1_cal_ret.mem[a] == s2_cal_ret.mem[a]);
         }
         assert(rel_res_w.mem[a] == SecByte::Public(s1_cal_ret.mem[a]));
@@ -667,6 +738,7 @@ fn apply_m3_callee_return_state_exec(
     ov_len: &mut usize,
     pub_ranges: &[PubMemRange; MAX_PUB_RANGES],
     pr_len: usize,
+    single_trace: bool,
 ) -> (res_opt: Option<(SymCoreState, [PubMemRange; MAX_PUB_RANGES], usize)>)
     requires
         spec_func_wf(*callee, rdata_base, rdata@),
@@ -719,7 +791,7 @@ fn apply_m3_callee_return_state_exec(
                     pub_ranges@.subrange(0, pr_len as int),
                     callee.func_nodes@,
                     full_cal_vs@.subrange(0, callee.num_func_vars as int),
-                    callee.regions@[cr_b], binds@[cr_b], env,
+                    callee.regions@[cr_b], binds@[cr_b], env, single_trace,
                 )
             ),
     ensures
@@ -779,14 +851,14 @@ fn apply_m3_callee_return_state_exec(
                                 callee.func_nodes@, callee.regions@, spec_eff_m3_func_exit_prs(spec_m3_func_opt_of_ref(m3_callee)), exit_cal_env,
                                 spec_func_exit_rel(*callee, exit_cal_env),
                             ),
-                            s1_m.regs, s1_cal_ret,
+                            spec_callee_param_env(*callee, s1_m), s1_cal_ret,
                         ),
                         rel_matches(
                             spec_with_pub_ranges(
                                 callee.func_nodes@, callee.regions@, spec_eff_m3_func_exit_prs(spec_m3_func_opt_of_ref(m3_callee)), exit_cal_env,
                                 spec_func_exit_rel(*callee, exit_cal_env),
                             ),
-                            s2_m.regs, s2_cal_ret,
+                            spec_callee_param_env(*callee, s2_m), s2_cal_ret,
                         ),
                         spec_instantiate_rel(
                             caller_nodes@, caller_regions@, res_core.regs@, res_core.flags, res_core.rip,
@@ -859,14 +931,14 @@ fn apply_m3_callee_return_state_exec(
                                 callee.func_nodes@, callee.regions@, spec_eff_m3_func_exit_prs(spec_m3_func_opt_of_ref(m3_callee)), exit_cal_env,
                                 spec_func_exit_rel(*callee, exit_cal_env),
                             ),
-                            s1_m.regs, s1_cal_ret,
+                            spec_callee_param_env(*callee, s1_m), s1_cal_ret,
                         )
                         && rel_matches(
                             spec_with_pub_ranges(
                                 callee.func_nodes@, callee.regions@, spec_eff_m3_func_exit_prs(spec_m3_func_opt_of_ref(m3_callee)), exit_cal_env,
                                 spec_func_exit_rel(*callee, exit_cal_env),
                             ),
-                            s2_m.regs, s2_cal_ret,
+                            spec_callee_param_env(*callee, s2_m), s2_cal_ret,
                         )
                         && (forall|a: u64|
                             !#[trigger] spec_func_entry_rel(*callee, spec_subst_env(caller_nodes@, full_cal_vs@.subrange(0, callee.num_func_vars as int), env_ret)).mem_writable[a]
@@ -881,6 +953,7 @@ fn apply_m3_callee_return_state_exec(
                                 && s1_m.mem_dma[a] == s2_m.mem_dma[a]
                                 && s1_m.mem[a] == s2_m.mem[a]
                             ==> s1_cal_ret.mem[a] == s2_cal_ret.mem[a])
+                        && (single_trace ==> s1_m == s2_m && param_env1 == param_env2 && s1_cal_ret == s2_cal_ret)
                         && spec_untouched_mem_holds(
                             callee.func_nodes@, callee.regions@, untouched_callee_regions, exit_cal_env, s1_m, s1_cal_ret,
                         )
@@ -1012,14 +1085,14 @@ fn apply_m3_callee_return_state_exec(
                         callee.func_nodes@, callee.regions@, spec_eff_m3_func_exit_prs(spec_m3_func_opt_of_ref(m3_callee)), exit_cal_env,
                         spec_func_exit_rel(*callee, exit_cal_env),
                     ),
-                    s1_m.regs, s1_cal_ret,
+                    spec_callee_param_env(*callee, s1_m), s1_cal_ret,
                 ),
                 rel_matches(
                     spec_with_pub_ranges(
                         callee.func_nodes@, callee.regions@, spec_eff_m3_func_exit_prs(spec_m3_func_opt_of_ref(m3_callee)), exit_cal_env,
                         spec_func_exit_rel(*callee, exit_cal_env),
                     ),
-                    s2_m.regs, s2_cal_ret,
+                    spec_callee_param_env(*callee, s2_m), s2_cal_ret,
                 ),
                 spec_instantiate_rel(
                     caller_nodes@, caller_regions@, res_core.regs@, res_core.flags, res_core.rip, final_ovs, env_ret,
@@ -1091,14 +1164,14 @@ fn apply_m3_callee_return_state_exec(
                         callee.func_nodes@, callee.regions@, spec_eff_m3_func_exit_prs(spec_m3_func_opt_of_ref(m3_callee)), exit_cal_env,
                         spec_func_exit_rel(*callee, exit_cal_env),
                     ),
-                    s1_m.regs, s1_cal_ret,
+                    spec_callee_param_env(*callee, s1_m), s1_cal_ret,
                 )
                 && rel_matches(
                     spec_with_pub_ranges(
                         callee.func_nodes@, callee.regions@, spec_eff_m3_func_exit_prs(spec_m3_func_opt_of_ref(m3_callee)), exit_cal_env,
                         spec_func_exit_rel(*callee, exit_cal_env),
                     ),
-                    s2_m.regs, s2_cal_ret,
+                    spec_callee_param_env(*callee, s2_m), s2_cal_ret,
                 )
                 && (forall|a: u64|
                     !#[trigger] spec_func_entry_rel(*callee, spec_subst_env(caller_nodes@, vs_entry, env_ret)).mem_writable[a]
@@ -1113,6 +1186,7 @@ fn apply_m3_callee_return_state_exec(
                         && s1_m.mem_dma[a] == s2_m.mem_dma[a]
                         && s1_m.mem[a] == s2_m.mem[a]
                     ==> s1_cal_ret.mem[a] == s2_cal_ret.mem[a])
+                && (single_trace ==> s1_m == s2_m && param_env1 == param_env2 && s1_cal_ret == s2_cal_ret)
                 && spec_untouched_mem_holds(
                     callee.func_nodes@, callee.regions@, untouched_callee_regions, exit_cal_env, s1_m, s1_cal_ret,
                 )
@@ -1180,8 +1254,8 @@ fn apply_m3_callee_return_state_exec(
             lemma_with_pub_ranges_subsumes_base(
                 callee.func_nodes@, callee.regions@, spec_eff_m3_func_exit_prs(spec_m3_func_opt_of_ref(m3_callee)), exit_cal_env, rel_cal_out,
             );
-            lemma_rel_subsumes_matches(rel_cal_out, rel_cal_out_w, s1_m.regs, s1_cal_ret);
-            lemma_rel_subsumes_matches(rel_cal_out, rel_cal_out_w, s2_m.regs, s2_cal_ret);
+            lemma_rel_subsumes_matches(rel_cal_out, rel_cal_out_w, spec_callee_param_env(*callee, s1_m), s1_cal_ret);
+            lemma_rel_subsumes_matches(rel_cal_out, rel_cal_out_w, spec_callee_param_env(*callee, s2_m), s2_cal_ret);
 
             let s1_res = SpecConcreteState {
                 mem_readable: s1_m.mem_readable,
@@ -1212,10 +1286,13 @@ fn apply_m3_callee_return_state_exec(
                 assert(rel_res_w.regs[i] == rel_res_m1.regs[i]);
                 assert(spec_abs_byte_wf(callee.exit_core.regs@[i], fn_len as int));
                 assert(spec_mapped_exit_reg_byte(callee.exit_core.regs@[i], post_push_core.regs@, full_cal_nm@, res_regs@[i]));
-                assert(sec_byte_matches(rel_cal_out.regs[i], s1_m.regs, s1_cal_ret.regs[i]));
-                assert(sec_byte_matches(rel_cal_out.regs[i], s2_m.regs, s2_cal_ret.regs[i]));
+                assert(sec_byte_matches(rel_cal_out.regs[i], spec_callee_param_env(*callee, s1_m), s1_cal_ret.regs[i]));
+                assert(sec_byte_matches(rel_cal_out.regs[i], spec_callee_param_env(*callee, s2_m), s2_cal_ret.regs[i]));
                 match callee.exit_core.regs@[i] {
                     AbsByte::Secret | AbsByte::Const(_) => {}
+                    AbsByte::CallerXmm(_) => {
+                        assert(false);
+                    }
                     AbsByte::Param(slot) => {
                         assert(sec_byte_matches(
                             spec_instantiate_byte(caller_nodes@, post_push_core.regs@[slot as int], env_ret),
@@ -1281,6 +1358,9 @@ fn apply_m3_callee_return_state_exec(
                         || spec_addr_in_pub_ranges(
                             callee.func_nodes@, callee.regions@, spec_eff_m3_func_exit_prs(spec_m3_func_opt_of_ref(m3_callee)), exit_cal_env, a,
                         )
+                        || spec_addr_in_pub_unknown_exit_region(
+                            callee.func_nodes@, callee.regions@, callee.exit_overrides@, env_cal, a,
+                        )
                     );
                     assert(spec_addr_in_pub_ranges(caller_nodes@, caller_regions@, post_push_prs, env_ret, a));
                     assert(spec_addr_in_pub_ranges(caller_nodes@, caller_regions@, post_push_prs, env_pp, a));
@@ -1291,7 +1371,7 @@ fn apply_m3_callee_return_state_exec(
                     *post_push_core, post_push_ovs, post_wipe_ovs, res_core, final_ovs,
                     post_push_prs, post_wipe_prs, final_prs,
                     env_pp, env_ret, exit_cal_env, param_env1, param_env2,
-                    s1_m, s2_m, s1_cal_ret, s2_cal_ret, a,
+                    s1_m, s2_m, s1_cal_ret, s2_cal_ret, a, single_trace,
                 );
             };
         };
@@ -2247,8 +2327,10 @@ fn check_m3_term_call_return_exec(
     untouched_callee_regions: u64,
     cc: &CallCert<'_>,
     m3_cc: &M3CallCert<'_>,
+    single_trace: bool,
 ) -> (ok: bool)
     requires
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         spec_m3_func_opt_wf(*func, spec_m3_func_opt_of_ref(m3_func)),
         spec_untouched_mask_wf(post_push_untouched, func.regions@),
@@ -2299,7 +2381,7 @@ fn check_m3_term_call_return_exec(
                     old(overrides)@.subrange(0, *old(ov_len) as int),
                     pub_ranges@.subrange(0, pr_len as int),
                     callee.func_nodes@, cc.callee_var_subst@,
-                    callee.regions@[cr], cc.region_binds@[cr], env,
+                    callee.regions@[cr], cc.region_binds@[cr], env, single_trace,
                 )
             ),
         spec_caller_invs_preserved_across_callee(
@@ -2357,8 +2439,8 @@ fn check_m3_term_call_return_exec(
                         && exit_cal_env.vars.len() >= (callee.num_exit_vars as nat)
                         && spec_env_agrees_func_prefix(callee.num_func_vars as nat, exit_cal_env, env_cal)
                         && spec_all_constraints_hold(callee.func_nodes@, callee.postconditions@, exit_cal_env)
-                        && rel_matches(spec_eff_m3_func_exit_rel_k(*callee, spec_m3_func_opt_of_ref(m3_callee), false, exit_cal_env), s1_m.regs, s1_cal_ret)
-                        && rel_matches(spec_eff_m3_func_exit_rel_k(*callee, spec_m3_func_opt_of_ref(m3_callee), false, exit_cal_env), s2_m.regs, s2_cal_ret)
+                        && rel_matches(spec_eff_m3_func_exit_rel_k(*callee, spec_m3_func_opt_of_ref(m3_callee), false, exit_cal_env), spec_callee_param_env(*callee, s1_m), s1_cal_ret)
+                        && rel_matches(spec_eff_m3_func_exit_rel_k(*callee, spec_m3_func_opt_of_ref(m3_callee), false, exit_cal_env), spec_callee_param_env(*callee, s2_m), s2_cal_ret)
                         && spec_func_region_invs_hold(*callee, exit_cal_env, s1_cal_ret)
                         && spec_func_region_invs_hold(*callee, exit_cal_env, s2_cal_ret)
                         && (forall|a: u64| !#[trigger] rel_cal_in.mem_writable[a] && !s1_m.mem_dma[a] ==>
@@ -2370,6 +2452,7 @@ fn check_m3_term_call_return_exec(
                                 && s1_m.mem_dma[a] == s2_m.mem_dma[a]
                                 && s1_m.mem[a] == s2_m.mem[a]
                             ==> s1_cal_ret.mem[a] == s2_cal_ret.mem[a])
+                        && (single_trace ==> s1_m == s2_m && param_env1 == param_env2 && s1_cal_ret == s2_cal_ret)
                         && spec_untouched_mem_holds(
                             callee.func_nodes@, callee.regions@, untouched_callee_regions, exit_cal_env, s1_m, s1_cal_ret,
                         )
@@ -2438,7 +2521,7 @@ fn check_m3_term_call_return_exec(
                     nodes@, func.regions@, post_push_ovs, post_push_prs,
                     callee.func_nodes@,
                     full_cal_vs@.subrange(0, callee.num_func_vars as int),
-                    callee.regions@[cr_b], cc.region_binds@[cr_b], env,
+                    callee.regions@[cr_b], cc.region_binds@[cr_b], env, single_trace,
                 )
             )
         by {
@@ -2455,7 +2538,7 @@ fn check_m3_term_call_return_exec(
         nodes, num_vars, func.regions, steps, &mapped_post, rdata_base, rdata,
         callee, m3_callee, untouched_callee_regions, &full_cal_vs, &full_cal_nm,
         cc.region_binds, cc.exit_mem_transfers, m3_cc.exit_range_transfers,
-        fallthrough, &post_push_core, overrides, ov_len, pub_ranges, pr_len,
+        fallthrough, &post_push_core, overrides, ov_len, pub_ranges, pr_len, single_trace,
     ) else {
         return false;
     };
@@ -2568,8 +2651,8 @@ fn check_m3_term_call_return_exec(
                         && exit_cal_env.vars.len() >= (callee.num_exit_vars as nat)
                         && spec_env_agrees_func_prefix(callee.num_func_vars as nat, exit_cal_env, env_cal)
                         && spec_all_constraints_hold(callee.func_nodes@, callee.postconditions@, exit_cal_env)
-                        && rel_matches(spec_eff_m3_func_exit_rel_k(*callee, spec_m3_func_opt_of_ref(m3_callee), false, exit_cal_env), s1_m.regs, s1_cal_ret)
-                        && rel_matches(spec_eff_m3_func_exit_rel_k(*callee, spec_m3_func_opt_of_ref(m3_callee), false, exit_cal_env), s2_m.regs, s2_cal_ret)
+                        && rel_matches(spec_eff_m3_func_exit_rel_k(*callee, spec_m3_func_opt_of_ref(m3_callee), false, exit_cal_env), spec_callee_param_env(*callee, s1_m), s1_cal_ret)
+                        && rel_matches(spec_eff_m3_func_exit_rel_k(*callee, spec_m3_func_opt_of_ref(m3_callee), false, exit_cal_env), spec_callee_param_env(*callee, s2_m), s2_cal_ret)
                         && spec_func_region_invs_hold(*callee, exit_cal_env, s1_cal_ret)
                         && spec_func_region_invs_hold(*callee, exit_cal_env, s2_cal_ret)
                         && (forall|a: u64| !#[trigger] rel_cal_in.mem_writable[a] && !s1_m.mem_dma[a] ==>
@@ -2581,6 +2664,7 @@ fn check_m3_term_call_return_exec(
                                 && s1_m.mem_dma[a] == s2_m.mem_dma[a]
                                 && s1_m.mem[a] == s2_m.mem[a]
                             ==> s1_cal_ret.mem[a] == s2_cal_ret.mem[a])
+                        && (single_trace ==> s1_m == s2_m && param_env1 == param_env2 && s1_cal_ret == s2_cal_ret)
                         && spec_untouched_mem_holds(
                             callee.func_nodes@, callee.regions@, untouched_callee_regions, exit_cal_env, s1_m, s1_cal_ret,
                         )
@@ -2680,7 +2764,7 @@ fn check_m3_term_call_return_exec(
 
 /// Checks an interprocedural M3 `Call` terminator (`CallCert` + `M3CallCert`).
 #[verifier::spinoff_prover]
-#[verifier::rlimit(80)]
+#[verifier::rlimit(140)]
 pub(crate) fn check_m3_term_call(
     funcs: &[FuncCert<'_>],
     m3_funcs: Option<&[M3FuncCert<'_>]>,
@@ -2700,9 +2784,11 @@ pub(crate) fn check_m3_term_call(
     inst_len: u64,
     cc: &CallCert<'_>,
     m3_cc_opt: Option<&M3CallCert<'_>>,
+    single_trace: bool,
 ) -> (ok: bool)
     requires
         fn_idx < funcs@.len(),
+        !funcs@[fn_idx as int].uses_simd,
         spec_m3_funcs_opt_len_eq(funcs@, spec_m3_funcs_opt_of_ref(m3_funcs)),
         forall|fi: int| 0 <= fi < funcs@.len() ==> (
             spec_func_wf(#[trigger] funcs@[fi], rdata_base, rdata@)
@@ -2839,6 +2925,7 @@ pub(crate) fn check_m3_term_call(
                                 == Some((s2_m, spec_step_obs_ct(inst, inst_len, rel_pre_w)))
                             && rel_matches(rel_step_w, param_env1, s1_m)
                             && rel_matches(rel_step_w, param_env2, s2_m)
+                            && (single_trace ==> s1_pre == s2_pre && param_env1 == param_env2)
                     })
                 ==> exists|pre_call_untouched: u64, env_cal: PubEnv|
                     spec_mask_subset(pre_call_untouched, cur_untouched)
@@ -2884,6 +2971,11 @@ pub(crate) fn check_m3_term_call(
     if callee.entry_rip != target
         || func.isr_frame_region.is_some()
         || callee.isr_frame_region.is_some()
+        || (callee.uses_simd && (callee.alt_exit.is_some()
+            || match m3_callee {
+                Some(mc) => mc.entry_pub_ranges.len() > 0 || (mc.blocks.len() > 0 && mc.blocks[0].entry_pub_ranges.len() > 0),
+                None => false,
+            }))
     {
         return false;
     }
@@ -2934,7 +3026,7 @@ pub(crate) fn check_m3_term_call(
     if !check_m3_term_call_callee_entry_exec(
         func, callee, m3_callee, block, rdata_base, rdata,
         &post_push_core, overrides, post_push_ov_len, pub_ranges, pr_len,
-        fallthrough, cc, m3_cc,
+        fallthrough, cc, m3_cc, single_trace,
     ) {
         return false;
     }
@@ -2967,7 +3059,7 @@ pub(crate) fn check_m3_term_call(
     }
     if !check_m3_term_call_return_exec(
         func, m3_func, callee, m3_callee, block, rdata_base, rdata, var_bounds,
-        cur_var, core, overrides, ov_len, pub_ranges, pr_len, fallthrough, post_push_untouched, 0u64, cc, m3_cc,
+        cur_var, core, overrides, ov_len, pub_ranges, pr_len, fallthrough, post_push_untouched, 0u64, cc, m3_cc, single_trace,
     ) {
         return false;
     }
@@ -3065,7 +3157,7 @@ pub(crate) fn check_m3_term_call(
         if !check_m3_term_call_return_exec(
             func, m3_func, &alt_callee, alt_m3_callee, block, rdata_base, rdata, var_bounds,
             &mut alt_cur_var, &mut alt_core, &mut alt_ovs, &mut alt_ov_len,
-            pub_ranges, pr_len, fallthrough, post_push_untouched, m3_func_or_empty(m3_callee).alt_exit_untouched_regions, &alt_cc, &alt_m3_cc,
+            pub_ranges, pr_len, fallthrough, post_push_untouched, m3_func_or_empty(m3_callee).alt_exit_untouched_regions, &alt_cc, &alt_m3_cc, single_trace,
         ) {
             return false;
         }
@@ -3136,6 +3228,7 @@ pub(crate) fn check_m3_term_call(
                             == Some((s2_m, spec_step_obs_ct(inst, inst_len, rel_pre_w)))
                         && rel_matches(rel_step_w, param_env1, s1_m)
                         && rel_matches(rel_step_w, param_env2, s2_m)
+                        && (single_trace ==> s1_pre == s2_pre && param_env1 == param_env2)
                 })
             implies exists|pre_call_untouched: u64, ec: PubEnv|
                 spec_mask_subset(pre_call_untouched, cur_untouched)
@@ -3180,8 +3273,8 @@ pub(crate) fn check_m3_term_call(
             assert(spec_isr_frame_inv_holds(*callee, env_cal, s2_cal_in));
             assert forall|use_alt: bool, s1_cal_ret: SpecConcreteState, s2_cal_ret: SpecConcreteState, exit_cal_env: PubEnv|
                 #![trigger
-                    rel_matches(spec_eff_m3_func_exit_rel_k(*callee, spec_m3_func_opt_of_ref(m3_callee), use_alt, exit_cal_env), s1_m.regs, s1_cal_ret),
-                    rel_matches(spec_eff_m3_func_exit_rel_k(*callee, spec_m3_func_opt_of_ref(m3_callee), use_alt, exit_cal_env), s2_m.regs, s2_cal_ret)
+                    rel_matches(spec_eff_m3_func_exit_rel_k(*callee, spec_m3_func_opt_of_ref(m3_callee), use_alt, exit_cal_env), spec_callee_param_env(*callee, s1_m), s1_cal_ret),
+                    rel_matches(spec_eff_m3_func_exit_rel_k(*callee, spec_m3_func_opt_of_ref(m3_callee), use_alt, exit_cal_env), spec_callee_param_env(*callee, s2_m), s2_cal_ret)
                 ]
                 spec_func_exit_ok(*callee, use_alt)
                     && s1_cal_ret.rip == fallthrough
@@ -3191,8 +3284,8 @@ pub(crate) fn check_m3_term_call(
                     && exit_cal_env.vars.len() >= (callee.num_exit_vars as nat)
                     && spec_env_agrees_func_prefix(callee.num_func_vars as nat, exit_cal_env, env_cal)
                     && spec_all_constraints_hold(callee.func_nodes@, spec_func_exit_postconditions(*callee, use_alt), exit_cal_env)
-                    && rel_matches(spec_eff_m3_func_exit_rel_k(*callee, spec_m3_func_opt_of_ref(m3_callee), use_alt, exit_cal_env), s1_m.regs, s1_cal_ret)
-                    && rel_matches(spec_eff_m3_func_exit_rel_k(*callee, spec_m3_func_opt_of_ref(m3_callee), use_alt, exit_cal_env), s2_m.regs, s2_cal_ret)
+                    && rel_matches(spec_eff_m3_func_exit_rel_k(*callee, spec_m3_func_opt_of_ref(m3_callee), use_alt, exit_cal_env), spec_callee_param_env(*callee, s1_m), s1_cal_ret)
+                    && rel_matches(spec_eff_m3_func_exit_rel_k(*callee, spec_m3_func_opt_of_ref(m3_callee), use_alt, exit_cal_env), spec_callee_param_env(*callee, s2_m), s2_cal_ret)
                     && spec_func_region_invs_hold(*callee, exit_cal_env, s1_cal_ret)
                     && spec_func_region_invs_hold(*callee, exit_cal_env, s2_cal_ret)
                     && (forall|a: u64| !#[trigger] rel_cal_in.mem_writable[a] && !s1_m.mem_dma[a] ==>
@@ -3204,6 +3297,7 @@ pub(crate) fn check_m3_term_call(
                             && s1_m.mem_dma[a] == s2_m.mem_dma[a]
                             && s1_m.mem[a] == s2_m.mem[a]
                         ==> s1_cal_ret.mem[a] == s2_cal_ret.mem[a])
+                    && (s1_m == s2_m ==> s1_cal_ret == s2_cal_ret)
                     && (use_alt ==> (
                         spec_untouched_mem_holds(
                             callee.func_nodes@, callee.regions@, spec_eff_m3_func_alt_exit_untouched(spec_m3_func_opt_of_ref(m3_callee)), exit_cal_env, s1_cal_in, s1_cal_ret,
@@ -3288,6 +3382,8 @@ pub(crate) fn check_m3_term_call(
                     spec_region_len(block.nodes@, func.regions@[r], env_pp),
                     a,
                 ));
+                let _ = s1_pre.mem[a];
+                let _ = func.regions@[r];
             };
             assert(spec_untouched_mem_holds(block.nodes@, func.regions@, post_push_untouched, env, s1_pre, s1_m));
             assert(spec_untouched_mem_holds(block.nodes@, func.regions@, post_push_untouched, env, s2_pre, s2_m));

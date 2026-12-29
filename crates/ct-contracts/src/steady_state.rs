@@ -544,6 +544,9 @@ pub fn build_uws_irq_eoi_isr_cert(
         exit_overrides: Vec::new(),
         alt_exit: None,
         blocks: vec![blk],
+        uses_simd: false,
+        block_entry_ymms: Vec::new(),
+        exit_ymm: None,
     })
 }
 
@@ -571,8 +574,10 @@ pub fn collect_steady_state_globals(
     let bufs_base = find_module_static_vma(symbols, "virtio_net", "BUFFERS")?;
     let (last_unix_base, _) = find_static_symbol_span(symbols, "LAST_UNIX_SECS", 8)?;
     let (cpu_rng_caps_base, _) = find_static_symbol_span(symbols, "CPU_RNG_CAPS", 8)?;
+    let cpu_simd_caps_opt = find_static_symbol_span(symbols, "CPU_SIMD_CAPS", 8).ok();
+    let tls_simd_caps_opt = find_static_symbol_span(symbols, "TLS_SIMD_CAPS", 8).ok();
 
-    Ok(vec![
+    let mut globals = vec![
         StaticGlobalRegion {
             name: "EPHEMERAL_RNG_COUNTER",
             base: ephem_base,
@@ -611,21 +616,21 @@ pub fn collect_steady_state_globals(
         StaticGlobalRegion {
             name: "LIVE_NET.tls",
             base: live_net_base,
-            len: 0x516c68,
+            len: 0x517468,
             is_dma: false,
             is_sink: false,
         },
         StaticGlobalRegion {
             name: "LIVE_NET.tcp",
-            base: live_net_base + 0x516c68,
-            len: 0x51f068 - 0x516c68,
+            base: live_net_base + 0x517468,
+            len: 0x51f868 - 0x517468,
             is_dma: false,
             is_sink: false,
         },
         StaticGlobalRegion {
             name: "LIVE_NET.meta",
-            base: live_net_base + 0x51f068,
-            len: live_net_len.saturating_sub(0x51f068),
+            base: live_net_base + 0x51f868,
+            len: live_net_len.saturating_sub(0x51f868),
             is_dma: false,
             is_sink: false,
         },
@@ -671,7 +676,26 @@ pub fn collect_steady_state_globals(
             is_dma: false,
             is_sink: false,
         },
-    ])
+    ];
+    if let Some((cpu_simd_caps_base, _)) = cpu_simd_caps_opt {
+        globals.push(StaticGlobalRegion {
+            name: "CPU_SIMD_CAPS",
+            base: cpu_simd_caps_base,
+            len: 8,
+            is_dma: false,
+            is_sink: false,
+        });
+    }
+    if let Some((tls_simd_caps_base, _)) = tls_simd_caps_opt {
+        globals.push(StaticGlobalRegion {
+            name: "TLS_SIMD_CAPS",
+            base: tls_simd_caps_base,
+            len: 8,
+            is_dma: false,
+            is_sink: false,
+        });
+    }
+    Ok(globals)
 }
 
 /// Return `true` iff the instruction bytes at `rip` encode an x86-64 `0xFF /2../5`
@@ -1437,6 +1461,9 @@ pub fn verify_isr_standalone(pe: &PeSections, symbols: &[(u64, String)]) -> Resu
         exit_overrides: &isr.exit_overrides,
         alt_exit: None,
         blocks: &blks,
+        uses_simd: isr.uses_simd,
+        block_entry_ymms: &isr.block_entry_ymms,
+        exit_ymm: isr.exit_ymm,
     };
     if !check_func_wf_exec(&fref, pe.rdata_base, &pe.rdata) {
         return Err("uws_irq_eoi_isr: check_func_wf_exec failed".to_string());

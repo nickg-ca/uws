@@ -206,7 +206,7 @@ pub fn zeroize_32(buf: &mut [u8; 32])
 }
 
 /// DCE-resistant constant-time 64-byte block zeroization.
-/// @ct_contract(m3, layer = L0, nonvol = param)
+/// @ct_contract(m3, layer = L0, nonvol = param, m2_secret(buf))
 #[inline(never)]
 pub fn zeroize_64(buf: &mut [u8; 64])
     ensures

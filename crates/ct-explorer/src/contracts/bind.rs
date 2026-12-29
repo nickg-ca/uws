@@ -442,6 +442,13 @@ fn try_bind_declared_spec(
         {
             return false;
         }
+        if is_m3
+            && region_is_writable_exec(c_reg.kind)
+            && matches!(c_reg.default_class, RegionDefault::Secret)
+            && matches!(h_reg.default_class, RegionDefault::PubUnknown)
+        {
+            return false;
+        }
         true
     };
 

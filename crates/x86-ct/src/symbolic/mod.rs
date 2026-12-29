@@ -8,6 +8,8 @@ pub mod domain;
 pub mod edge;
 pub mod exec;
 pub mod release;
+pub mod simd;
+pub mod simd_block;
 pub mod step;
 pub mod step_precise;
 pub mod term;

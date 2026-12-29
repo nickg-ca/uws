@@ -1050,7 +1050,7 @@ proof fn lemma_fe_mul_poly(
 /// Unrolled 25-multiply 5-limb radix-`2^51` field multiplication modulo `2^255 - 19`.
 #[verifier::rlimit(30)]
 #[inline(never)]
-pub fn fe_mul(a: &Fe51, b: &Fe51) -> (out: Fe51)
+pub(crate) fn fe_mul_scalar(a: &Fe51, b: &Fe51) -> (out: Fe51)
     requires
         fe_bounded(a, FE_LIMB_MAX),
         fe_bounded(b, FE_LIMB_MAX),
@@ -1120,6 +1120,23 @@ pub fn fe_mul(a: &Fe51, b: &Fe51) -> (out: Fe51)
         lemma_fe_mul_poly(ia0, ia1, ia2, ia3, ia4, ib0, ib1, ib2, ib3, ib4);
     }
     out
+}
+
+/// 5-limb radix-`2^51` field multiplication modulo `2^255 - 19` (`BMI2`/`ADX` accelerated when enabled).
+#[inline(never)]
+pub fn fe_mul(a: &Fe51, b: &Fe51) -> (out: Fe51)
+    requires
+        fe_bounded(a, FE_LIMB_MAX),
+        fe_bounded(b, FE_LIMB_MAX),
+    ensures
+        fe_bounded(&out, FE_RED_MAX),
+        spec_fe_val(&out) % prime_25519() == (spec_fe_val(a) * spec_fe_val(b)) % prime_25519(),
+{
+    if (crate::simd_hs::hs_simd_caps() & crate::simd_hs::SIMD_CAP_BMI2_ADX) != 0 {
+        crate::simd_hs::x25519_fe_mul_bmi2_adx(a, b)
+    } else {
+        fe_mul_scalar(a, b)
+    }
 }
 
 #[inline(always)]
@@ -1233,7 +1250,7 @@ fn mul64_2(x2: u64, y: u64, Ghost(orig_x): Ghost<u64>) -> (p: u128)
 
 /// Dedicated 15-multiply 5-limb radix-`2^51` field squaring modulo `2^255 - 19`.
 #[inline(never)]
-pub fn fe_sq(a: &Fe51) -> (out: Fe51)
+pub(crate) fn fe_sq_scalar(a: &Fe51) -> (out: Fe51)
     requires
         fe_bounded(a, FE_LIMB_MAX),
     ensures
@@ -1291,6 +1308,22 @@ pub fn fe_sq(a: &Fe51) -> (out: Fe51)
         lemma_fe_sq_poly(ia0, ia1, ia2, ia3, ia4);
     }
     out
+}
+
+/// 5-limb radix-`2^51` field squaring modulo `2^255 - 19` (`BMI2`/`ADX` accelerated when enabled).
+#[inline(never)]
+pub fn fe_sq(a: &Fe51) -> (out: Fe51)
+    requires
+        fe_bounded(a, FE_LIMB_MAX),
+    ensures
+        fe_bounded(&out, FE_RED_MAX),
+        spec_fe_val(&out) % prime_25519() == (spec_fe_val(a) * spec_fe_val(a)) % prime_25519(),
+{
+    if (crate::simd_hs::hs_simd_caps() & crate::simd_hs::SIMD_CAP_BMI2_ADX) != 0 {
+        crate::simd_hs::x25519_fe_sq_bmi2_adx(a)
+    } else {
+        fe_sq_scalar(a)
+    }
 }
 
 /// Dedicated 5-multiply scalar multiplication by `a24 = 121665 = (486662 - 2) / 4`.

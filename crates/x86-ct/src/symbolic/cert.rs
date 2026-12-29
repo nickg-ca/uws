@@ -598,6 +598,7 @@ pub proof fn lemma_with_pub_ranges_subsumes_base(
 )
     requires
         rel.regs.len() == 128,
+        match rel.ymm { None => true, Some(ry) => ry.len() == 512 },
     ensures
         rel_subsumes(rel, spec_with_pub_ranges(nodes, regions, prs, env, rel)),
 {
@@ -625,7 +626,7 @@ pub proof fn lemma_with_pub_ranges_in_range_is_pub(
         rel_matches(spec_with_pub_ranges(nodes, regions, prs, env, rel), param_env, s),
         rel.mem_readable[a],
         match rel.mem[a] {
-            SecByte::Param(_) => false,
+            SecByte::Param(_) | SecByte::CallerXmm(_) => false,
             _ => true,
         },
     ensures
@@ -648,7 +649,7 @@ pub proof fn lemma_with_pub_ranges_in_range_is_pub(
         SecByte::Public(v) => {
             assert(rel_w.mem[a] == SecByte::Public(v));
         }
-        SecByte::Param(_) => {
+        SecByte::Param(_) | SecByte::CallerXmm(_) => {
             assert(false);
         }
     }
@@ -1637,6 +1638,12 @@ pub struct FuncCert<'a> {
     pub exit_overrides: &'a [TrackedMemByte],
     pub alt_exit: Option<AltExitSpec<'a>>,
     pub blocks: &'a [BlockCert<'a>],
+    /// `true` strictly for leaf functions that execute VEX/SSE SIMD instructions.
+    /// Scalar functions keep `uses_simd = false`, `block_entry_ymms = &[]`, `exit_ymm = None`
+    /// so `SymCoreState` and `BlockCert` incur zero vector-state bloat.
+    pub uses_simd: bool,
+    pub block_entry_ymms: &'a [crate::symbolic::simd::SymYmmState],
+    pub exit_ymm: Option<crate::symbolic::simd::SymYmmState>,
 }
 
 /// Interprocedural certificate bundle (`funcs[0]` is the root entry point; callees satisfy `callee_idx > caller_idx`).
@@ -1781,6 +1788,20 @@ pub open spec fn spec_eff_m3_func_alt_exit_untouched(
     }
 }
 
+pub open spec fn spec_with_func_ymm(func: FuncCert<'_>, nodes: Seq<SymNode>, ymm_opt: Option<crate::symbolic::simd::SymYmmState>, env: PubEnv, rel: SpecRelState) -> SpecRelState {
+    if func.uses_simd {
+        match ymm_opt {
+            Some(y) => SpecRelState {
+                ymm: Some(crate::symbolic::simd::spec_instantiate_ymm(nodes, y.bytes@, env)),
+                ..rel
+            },
+            None => rel,
+        }
+    } else {
+        rel
+    }
+}
+
 pub open spec fn spec_eff_m3_block_entry_rel(
     func: FuncCert<'_>,
     block: BlockCert<'_>,
@@ -1788,9 +1809,21 @@ pub open spec fn spec_eff_m3_block_entry_rel(
     bi: int,
     env: PubEnv,
 ) -> SpecRelState {
-    match m3_func_opt {
+    let base = match m3_func_opt {
         Some(mf) => spec_m3_block_entry_rel(func, block, mf.blocks@[bi], env),
         None => spec_block_entry_rel(func, block, env),
+    };
+    if func.uses_simd {
+        SpecRelState {
+            ymm: Some(crate::symbolic::simd::spec_instantiate_ymm(
+                block.nodes@,
+                func.block_entry_ymms@[bi].bytes@,
+                env,
+            )),
+            ..base
+        }
+    } else {
+        base
     }
 }
 
@@ -2157,7 +2190,7 @@ pub open spec fn spec_with_irq_rip(rel: SpecRelState, irq_rip: Option<u64>) -> S
 }
 
 pub open spec fn spec_func_entry_rel(func: FuncCert<'_>, env: PubEnv) -> SpecRelState {
-    spec_with_irq_rip(
+    let base = spec_with_irq_rip(
         spec_instantiate_rel(
             func.func_nodes@,
             func.regions@,
@@ -2168,7 +2201,19 @@ pub open spec fn spec_func_entry_rel(func: FuncCert<'_>, env: PubEnv) -> SpecRel
             env,
         ),
         func.expected_irq_rip,
-    )
+    );
+    if func.uses_simd {
+        SpecRelState {
+            ymm: Some(crate::symbolic::simd::spec_instantiate_ymm(
+                func.func_nodes@,
+                func.block_entry_ymms@[0].bytes@,
+                env,
+            )),
+            ..base
+        }
+    } else {
+        base
+    }
 }
 
 pub open spec fn spec_expected_irq_matches(func: FuncCert<'_>, s: SpecConcreteState) -> bool {
@@ -2196,7 +2241,7 @@ pub open spec fn spec_isr_frame_inv_holds(
 }
 
 pub open spec fn spec_func_exit_rel(func: FuncCert<'_>, env: PubEnv) -> SpecRelState {
-    spec_instantiate_rel(
+    let base = spec_instantiate_rel(
         func.func_nodes@,
         func.regions@,
         func.exit_core.regs@,
@@ -2204,7 +2249,8 @@ pub open spec fn spec_func_exit_rel(func: FuncCert<'_>, env: PubEnv) -> SpecRelS
         spec_eval_node(func.func_nodes@, func.ret_addr_node as nat, env),
         func.exit_overrides@,
         env,
-    )
+    );
+    spec_with_func_ymm(func, func.func_nodes@, func.exit_ymm, env, base)
 }
 
 pub open spec fn spec_func_exit_ok(func: FuncCert<'_>, use_alt: bool) -> bool {
@@ -2245,7 +2291,7 @@ pub open spec fn spec_func_exit_postconditions(func: FuncCert<'_>, use_alt: bool
 }
 
 pub open spec fn spec_func_exit_rel_k(func: FuncCert<'_>, use_alt: bool, env: PubEnv) -> SpecRelState {
-    spec_instantiate_rel(
+    let base = spec_instantiate_rel(
         func.func_nodes@,
         func.regions@,
         spec_func_exit_core(func, use_alt).regs@,
@@ -2253,7 +2299,8 @@ pub open spec fn spec_func_exit_rel_k(func: FuncCert<'_>, use_alt: bool, env: Pu
         spec_eval_node(func.func_nodes@, func.ret_addr_node as nat, env),
         spec_func_exit_overrides(func, use_alt),
         env,
-    )
+    );
+    spec_with_func_ymm(func, func.func_nodes@, func.exit_ymm, env, base)
 }
 
 pub open spec fn spec_func_region_invs_hold(
@@ -3965,6 +4012,19 @@ pub open spec fn spec_func_wf(
             spec_all_constraints_hold(func.func_nodes@, func.preconditions@, env)
                 && spec_pub_mem_matches_rdata(rdata_base, rdata, env.pub_mem)
             ==> #[trigger] spec_regions_env_valid(func.func_nodes@, func.regions@, rdata_base, rdata, env))
+        && (if !func.uses_simd {
+            func.block_entry_ymms@.len() == 0 && func.exit_ymm.is_none()
+        } else {
+            func.block_entry_ymms@.len() == func.blocks@.len()
+                && func.exit_ymm.is_some()
+                && crate::symbolic::simd::spec_simd_entry_ymm_ok(func.block_entry_ymms@[0].bytes@)
+                && crate::symbolic::simd::spec_simd_exit_ymm_ok(func.exit_ymm.unwrap().bytes@)
+                && (forall|bi: int| 0 <= bi < func.blocks@.len() ==>
+                    #[trigger] crate::symbolic::simd::spec_abs_ymm_wf(
+                        func.block_entry_ymms@[bi].bytes@,
+                        func.blocks@[bi].entry_node_len as int,
+                    ))
+        })
 }
 
 pub(crate) proof fn lemma_fresh_vars_assumptions_alt_func_eq(
@@ -4107,8 +4167,8 @@ pub open spec fn spec_call_witness_valid(
     && spec_regions_env_valid(callee.blocks@[0].nodes@, callee.regions@, rdata_base, rdata, env_cal)
     && spec_perm_substate(s1_cal_in, s1_m)
     && spec_perm_substate(s2_cal_in, s2_m)
-    && rel_matches(rel_cal_in, s1_m.regs, s1_cal_in)
-    && rel_matches(rel_cal_in, s2_m.regs, s2_cal_in)
+    && rel_matches(rel_cal_in, spec_callee_param_env(callee, s1_m), s1_cal_in)
+    && rel_matches(rel_cal_in, spec_callee_param_env(callee, s2_m), s2_cal_in)
     && spec_region_invs_hold(callee.blocks@[0].nodes@, callee.regions@, callee.region_invs@, env_cal, s1_cal_in)
     && spec_region_invs_hold(callee.blocks@[0].nodes@, callee.regions@, callee.region_invs@, env_cal, s2_cal_in)
     && spec_expected_irq_matches(callee, s1_cal_in)
@@ -4365,8 +4425,19 @@ pub proof fn lemma_func_entry_eq_block0_entry(
             env,
         ) == spec_all_constraints_hold(func.func_nodes@, func.preconditions@, env),
         spec_regions_env_valid(func.blocks@[0].nodes@, func.regions@, rdata_base, rdata, env),
-        spec_block_entry_rel(func, func.blocks@[0], env)
+        !func.uses_simd ==> spec_block_entry_rel(func, func.blocks@[0], env)
             == (SpecRelState { irq_handler_rip: None, ..spec_func_entry_rel(func, env) }),
+        spec_block_entry_rel(func, func.blocks@[0], env).regs == spec_func_entry_rel(func, env).regs,
+        spec_block_entry_rel(func, func.blocks@[0], env).flags == spec_func_entry_rel(func, env).flags,
+        spec_block_entry_rel(func, func.blocks@[0], env).if_flag == spec_func_entry_rel(func, env).if_flag,
+        spec_block_entry_rel(func, func.blocks@[0], env).rip == spec_func_entry_rel(func, env).rip,
+        spec_block_entry_rel(func, func.blocks@[0], env).irq_handler_rip.is_none(),
+        spec_block_entry_rel(func, func.blocks@[0], env).mem_readable == spec_func_entry_rel(func, env).mem_readable,
+        spec_block_entry_rel(func, func.blocks@[0], env).mem_writable == spec_func_entry_rel(func, env).mem_writable,
+        spec_block_entry_rel(func, func.blocks@[0], env).mem_sink == spec_func_entry_rel(func, env).mem_sink,
+        spec_block_entry_rel(func, func.blocks@[0], env).mem_dma == spec_func_entry_rel(func, env).mem_dma,
+        spec_block_entry_rel(func, func.blocks@[0], env).mem == spec_func_entry_rel(func, env).mem,
+        spec_block_entry_rel(func, func.blocks@[0], env).ymm.is_none(),
         forall|pe: Seq<u8>, s: SpecConcreteState|
             #[trigger] rel_matches(spec_func_entry_rel(func, env), pe, s)
             ==> rel_matches(spec_block_entry_rel(func, func.blocks@[0], env), pe, s)
@@ -4553,7 +4624,8 @@ pub(crate) proof fn lemma_lookup_override_wrong_region_none(
 
 #[verifier::opaque]
 pub open spec fn spec_isr_func_shape_ok(isr: FuncCert<'_>, isr_scratch_bytes: u32) -> bool {
-    isr.expected_irq_rip.is_none()
+    !isr.uses_simd
+        && isr.expected_irq_rip.is_none()
         && isr.isr_frame_region == Some(1u8)
         && isr.num_func_vars == 3u16
         && isr.num_exit_vars == 3u16
@@ -4922,7 +4994,8 @@ pub(crate) fn check_isr_func_shape_exec(isr: &FuncCert<'_>, isr_scratch_bytes: u
     ensures
         ok ==> spec_isr_func_shape_ok(*isr, isr_scratch_bytes),
 {
-    if !check_isr_header_and_regions_exec(isr, isr_scratch_bytes)
+    if isr.uses_simd
+        || !check_isr_header_and_regions_exec(isr, isr_scratch_bytes)
         || !check_isr_cores_exec(isr)
         || !check_isr_entry_overrides_exec(isr.entry_overrides)
     {
@@ -5036,6 +5109,44 @@ pub fn check_func_wf_exec(
         }
         if !check_overrides_default_compat(func.regions, alt.exit_overrides, alt.exit_overrides.len()) {
             return false;
+        }
+    }
+
+    if !func.uses_simd {
+        if func.block_entry_ymms.len() != 0 || func.exit_ymm.is_some() {
+            return false;
+        }
+    } else {
+        if func.block_entry_ymms.len() != func.blocks.len() {
+            return false;
+        }
+        let Some(ref ex_y) = func.exit_ymm else {
+            return false;
+        };
+        if !crate::symbolic::simd::check_simd_entry_ymm(&func.block_entry_ymms[0])
+            || !crate::symbolic::simd::check_simd_ret_zero_residue(ex_y)
+        {
+            return false;
+        }
+        let mut yi: usize = 0;
+        while yi < func.blocks.len()
+            invariant
+                0 <= yi <= func.blocks@.len(),
+                func.block_entry_ymms@.len() == func.blocks@.len(),
+                forall|k: int| 0 <= k < yi ==>
+                    #[trigger] crate::symbolic::simd::spec_abs_ymm_wf(
+                        func.block_entry_ymms@[k].bytes@,
+                        func.blocks@[k].entry_node_len as int,
+                    ),
+            decreases func.blocks@.len() - yi,
+        {
+            if !crate::symbolic::simd::check_abs_ymm_wf(
+                &func.block_entry_ymms[yi],
+                func.blocks[yi].entry_node_len as usize,
+            ) {
+                return false;
+            }
+            yi += 1;
         }
     }
 
@@ -5176,7 +5287,7 @@ pub open spec fn spec_no_param_ov_on_pub_ranges(
             && 0 <= pj < prs.len()
             && (#[trigger] overrides[oi]).region_idx == (#[trigger] prs[pj]).region_idx
         ==> (match overrides[oi].val {
-            AbsByte::Param(_) => false,
+            AbsByte::Param(_) | AbsByte::CallerXmm(_) => false,
             _ => true,
         })
 }
@@ -5207,13 +5318,13 @@ pub(crate) fn check_no_param_ov_on_pub_range_slice_exec(
                     && 0 <= pj < prs@.len()
                     && (#[trigger] ov_sub[k]).region_idx == (#[trigger] prs@[pj]).region_idx
                 ==> (match ov_sub[k].val {
-                    AbsByte::Param(_) => false,
+                    AbsByte::Param(_) | AbsByte::CallerXmm(_) => false,
                     _ => true,
                 }),
         decreases ov_len - oi,
     {
         let ov = overrides[oi];
-        if matches!(ov.val, AbsByte::Param(_)) {
+        if matches!(ov.val, AbsByte::Param(_) | AbsByte::CallerXmm(_)) {
             let mut pj: usize = 0;
             while pj < prs.len()
                 invariant
@@ -5531,7 +5642,7 @@ pub proof fn lemma_m3_func_entry_eq_block0_entry(
             env,
         ) == spec_all_constraints_hold(func.func_nodes@, func.preconditions@, env),
         spec_regions_env_valid(func.blocks@[0].nodes@, func.regions@, rdata_base, rdata, env),
-        spec_m3_block_entry_rel(func, func.blocks@[0], m3_func.blocks@[0], env)
+        !func.uses_simd ==> spec_m3_block_entry_rel(func, func.blocks@[0], m3_func.blocks@[0], env)
             == (SpecRelState { irq_handler_rip: None, ..spec_m3_func_entry_rel(func, m3_func, env) }),
         forall|pe: Seq<u8>, s: SpecConcreteState|
             #[trigger] rel_matches(spec_m3_func_entry_rel(func, m3_func, env), pe, s)
@@ -5552,7 +5663,21 @@ pub proof fn lemma_m3_func_entry_eq_block0_entry(
     let r_b0 = spec_block_entry_rel(func, b0, env);
     let mr_fn = spec_m3_func_entry_rel(func, m3_func, env);
     let mr_b0 = spec_m3_block_entry_rel(func, b0, mb0, env);
-    assert(r_b0 == (SpecRelState { irq_handler_rip: None, ..r_fn }));
+    if !func.uses_simd {
+        assert(r_b0 == (SpecRelState { irq_handler_rip: None, ..r_fn }));
+    } else {
+        assert(r_b0.regs == r_fn.regs);
+        assert(r_b0.flags == r_fn.flags);
+        assert(r_b0.if_flag == r_fn.if_flag);
+        assert(r_b0.rip == r_fn.rip);
+        assert(r_b0.irq_handler_rip.is_none());
+        assert(r_b0.mem_readable == r_fn.mem_readable);
+        assert(r_b0.mem_writable == r_fn.mem_writable);
+        assert(r_b0.mem_sink == r_fn.mem_sink);
+        assert(r_b0.mem_dma == r_fn.mem_dma);
+        assert(r_b0.mem == r_fn.mem);
+        assert(r_b0.ymm.is_none());
+    }
     assert(mb0.entry_pub_ranges@ == m3_func.entry_pub_ranges@);
     assert forall|a: u64| #[trigger] mr_b0.mem[a] == mr_fn.mem[a] by {
         lemma_all_u64_contains(a);
@@ -5569,7 +5694,20 @@ pub proof fn lemma_m3_func_entry_eq_block0_entry(
         );
     };
     assert(mr_b0.mem =~= mr_fn.mem);
-    assert(mr_b0 == (SpecRelState { irq_handler_rip: None, ..mr_fn }));
+    if !func.uses_simd {
+        assert(mr_b0 == (SpecRelState { irq_handler_rip: None, ..mr_fn }));
+    } else {
+        assert(mr_b0.regs == mr_fn.regs);
+        assert(mr_b0.flags == mr_fn.flags);
+        assert(mr_b0.if_flag == mr_fn.if_flag);
+        assert(mr_b0.rip == mr_fn.rip);
+        assert(mr_b0.irq_handler_rip.is_none());
+        assert(mr_b0.mem_readable == mr_fn.mem_readable);
+        assert(mr_b0.mem_writable == mr_fn.mem_writable);
+        assert(mr_b0.mem_sink == mr_fn.mem_sink);
+        assert(mr_b0.mem_dma == mr_fn.mem_dma);
+        assert(mr_b0.ymm.is_none());
+    }
     assert forall|pe: Seq<u8>, s: SpecConcreteState|
         #[trigger] rel_matches(mr_fn, pe, s)
         implies rel_matches(mr_b0, pe, s) && spec_expected_irq_matches(func, s)
@@ -5646,6 +5784,17 @@ pub open spec fn spec_m3_call_return_continues(
         && spec_region_invs_hold(func.blocks@[next_b].nodes@, func.regions@, func.region_invs@, next_env, s2_res)
 }
 
+/// Caller parameter environment passed to `callee`: for scalar callees, strictly `s.regs`
+/// (`128` bytes); for `uses_simd == true` leaves, `s.regs` concatenated with `XMM6..XMM15[127:0]`
+/// (`288` bytes) so `SecByte::CallerXmm(slot)` binds to the caller's preserved vector state.
+pub open spec fn spec_callee_param_env(callee: FuncCert<'_>, s: SpecConcreteState) -> Seq<u8> {
+    if callee.uses_simd {
+        s.regs.add(crate::isa::simd::spec_xmm6_15_bytes(s.ymm))
+    } else {
+        s.regs
+    }
+}
+
 /// M3 relational call-entry + return-continuation contract for witness environment `env_cal`.
 pub open spec fn spec_m3_call_witness_valid(
     func: FuncCert<'_>,
@@ -5689,8 +5838,8 @@ pub open spec fn spec_m3_call_witness_valid(
     && spec_regions_env_valid(callee.blocks@[0].nodes@, callee.regions@, rdata_base, rdata, env_cal)
     && spec_perm_substate(s1_cal_in, s1_m)
     && spec_perm_substate(s2_cal_in, s2_m)
-    && rel_matches(rel_cal_in, s1_m.regs, s1_cal_in)
-    && rel_matches(rel_cal_in, s2_m.regs, s2_cal_in)
+    && rel_matches(rel_cal_in, spec_callee_param_env(callee, s1_m), s1_cal_in)
+    && rel_matches(rel_cal_in, spec_callee_param_env(callee, s2_m), s2_cal_in)
     && spec_region_invs_hold(callee.blocks@[0].nodes@, callee.regions@, callee.region_invs@, env_cal, s1_cal_in)
     && spec_region_invs_hold(callee.blocks@[0].nodes@, callee.regions@, callee.region_invs@, env_cal, s2_cal_in)
     && spec_expected_irq_matches(callee, s1_cal_in)
@@ -5699,8 +5848,8 @@ pub open spec fn spec_m3_call_witness_valid(
     && spec_isr_frame_inv_holds(callee, env_cal, s2_cal_in)
     && (forall|use_alt: bool, s1_cal_ret: SpecConcreteState, s2_cal_ret: SpecConcreteState, exit_cal_env: PubEnv|
         #![trigger
-            rel_matches(spec_eff_m3_func_exit_rel_k(callee, m3_callee_opt, use_alt, exit_cal_env), s1_m.regs, s1_cal_ret),
-            rel_matches(spec_eff_m3_func_exit_rel_k(callee, m3_callee_opt, use_alt, exit_cal_env), s2_m.regs, s2_cal_ret)
+            rel_matches(spec_eff_m3_func_exit_rel_k(callee, m3_callee_opt, use_alt, exit_cal_env), spec_callee_param_env(callee, s1_m), s1_cal_ret),
+            rel_matches(spec_eff_m3_func_exit_rel_k(callee, m3_callee_opt, use_alt, exit_cal_env), spec_callee_param_env(callee, s2_m), s2_cal_ret)
         ]
         spec_func_exit_ok(callee, use_alt)
             && s1_cal_ret.rip == fallthrough
@@ -5710,8 +5859,8 @@ pub open spec fn spec_m3_call_witness_valid(
             && exit_cal_env.vars.len() >= (callee.num_exit_vars as nat)
             && spec_env_agrees_func_prefix(callee.num_func_vars as nat, exit_cal_env, env_cal)
             && spec_all_constraints_hold(callee.func_nodes@, spec_func_exit_postconditions(callee, use_alt), exit_cal_env)
-            && rel_matches(spec_eff_m3_func_exit_rel_k(callee, m3_callee_opt, use_alt, exit_cal_env), s1_m.regs, s1_cal_ret)
-            && rel_matches(spec_eff_m3_func_exit_rel_k(callee, m3_callee_opt, use_alt, exit_cal_env), s2_m.regs, s2_cal_ret)
+            && rel_matches(spec_eff_m3_func_exit_rel_k(callee, m3_callee_opt, use_alt, exit_cal_env), spec_callee_param_env(callee, s1_m), s1_cal_ret)
+            && rel_matches(spec_eff_m3_func_exit_rel_k(callee, m3_callee_opt, use_alt, exit_cal_env), spec_callee_param_env(callee, s2_m), s2_cal_ret)
             && spec_func_region_invs_hold(callee, exit_cal_env, s1_cal_ret)
             && spec_func_region_invs_hold(callee, exit_cal_env, s2_cal_ret)
             && (forall|a: u64| !#[trigger] rel_cal_in.mem_writable[a] && !s1_m.mem_dma[a] ==>

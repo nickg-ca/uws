@@ -687,7 +687,7 @@ fn test_tcp_close_last_ack_flags_syn_icmp_dhcp_hardening() {
             0x9f08
         );
         assert_eq!(core::mem::offset_of!(TlsTcpConn, keys), 0x9f48);
-        assert_eq!(core::mem::size_of::<TlsTcpConn>(), 0xa2d8);
+        assert_eq!(core::mem::size_of::<TlsTcpConn>(), 0xa2e8);
     });
 }
 

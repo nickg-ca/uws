@@ -1,14 +1,17 @@
 //! Consolidated TCB primitive wrappers for `uws-tls`.
 //!
-//! All 19 `#[verifier::external_body]` items in `crates/tls` live in this
+//! All 20 core `#[verifier::external_body]` primitive wrappers in `uws-tls` live in this
 //! single auditable module:
 //! - 6 `core::hint::black_box` compiler barriers (`ct_barrier_*`, `ct_release_*`).
 //! - 13 `core::ptr::write_volatile` zeroization barriers (`observe_zeroized_*`,
 //!   `zeroize_opt_secret_*`).
+//! - 1 boot-probed public SIMD capability read (`tls_simd_caps`).
 //!
-//! Every other module in `crates/tls` has zero `external_body` items and zero
-//! `unsafe` code; `#[allow(unsafe_code)]` is scoped strictly to the volatile
-//! zeroization loops below while the crate root enforces `#![deny(unsafe_code)]`.
+//! Hardware SIMD/wide-MUL `#[verifier::external_body]` leaf kernels live strictly in
+//! `crates/tls/src/simd_aead.rs` (5) and `crates/tls/src/simd_hs.rs` (7). Every other
+//! module in `crates/tls` has zero `external_body` items and zero `unsafe` code;
+//! `#[allow(unsafe_code)]` is scoped strictly to the volatile zeroization loops below
+//! while the crate root enforces `#![deny(unsafe_code)]`.
 
 use crate::secret::Secret;
 use vstd::prelude::*;
@@ -350,4 +353,28 @@ pub fn zeroize_opt_secret_64(opt: &mut Option<Secret<[u8; 64]>>)
     *opt = None;
 }
 
+/// Shared CPU SIMD/ISA capability bitmask flags (must match `uws-kernel::arch` and `simd_hs`).
+pub const SIMD_CAP_PROBED: u64 = 1 << 0;
+pub const SIMD_CAP_BMI2_ADX: u64 = 1 << 1;
+pub const SIMD_CAP_AESNI_PCLMUL: u64 = 1 << 2;
+pub const SIMD_CAP_AVX2: u64 = 1 << 3;
+
+/// Read the boot-probed public CPU SIMD capability bitmask (`TLS_SIMD_CAPS`).
+#[verifier::external_body]
+#[inline(always)]
+pub fn tls_simd_caps() -> (c: u64) {
+    TLS_SIMD_CAPS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 } // verus!
+
+/// Cached boot-probed public CPU SIMD capability bitmask mirrored from `uws-kernel::arch`.
+/// Defaults to `0` (pure Verus-proved scalar crypto) until boot initialization runs.
+#[used]
+pub static TLS_SIMD_CAPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Install the boot-probed public CPU SIMD capability bitmask.
+#[inline]
+pub fn set_tls_simd_caps(caps: u64) {
+    TLS_SIMD_CAPS.store(caps, core::sync::atomic::Ordering::Relaxed);
+}

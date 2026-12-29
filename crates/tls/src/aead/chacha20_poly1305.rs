@@ -111,6 +111,285 @@ pub fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize)
 }
 
 pub use crate::primitives::observe_zeroized_u32_16;
+use crate::primitives::{SIMD_CAP_AVX2, SIMD_CAP_BMI2_ADX, tls_simd_caps};
+use crate::simd_aead::{chacha20_xor_avx2, poly1305_blocks_fast_x86};
+
+proof fn lemma_zero_xor_u8_cc(x: u8)
+    ensures
+        (0u8 ^ x) == x,
+{
+    assert((0u8 ^ x) == x) by (bit_vector);
+}
+
+proof fn lemma_poly1305_blocks_mod_step(
+    h_old: Seq<u64>,
+    h_new: Seq<u64>,
+    r: Seq<u64>,
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+    r4: u64,
+    data: Seq<u8>,
+    prev_acc: nat,
+)
+    requires
+        h_old.len() == 5,
+        h_new.len() == 5,
+        r.len() == 5,
+        r0 == ((r[0] as int) % 0x0400_0000) as u64,
+        r1 == ((r[1] as int) % 0x0400_0000) as u64,
+        r2 == ((r[2] as int) % 0x0400_0000) as u64,
+        r3 == ((r[3] as int) % 0x0400_0000) as u64,
+        r4 == ((r[4] as int) % 0x0400_0000) as u64,
+        h_old[0] < 0x0800_0000u64 && h_old[1] < 0x0800_0000u64 && h_old[2] < 0x0800_0000u64
+            && h_old[3] < 0x0800_0000u64 && h_old[4] < 0x0800_0000u64,
+        h_new[0] < 0x0800_0000u64 && h_new[1] < 0x0800_0000u64 && h_new[2] < 0x0800_0000u64
+            && h_new[3] < 0x0800_0000u64 && h_new[4] < 0x0800_0000u64,
+        (spec_poly1305_eval5(
+            h_old[0] as int, h_old[1] as int, h_old[2] as int, h_old[3] as int, h_old[4] as int,
+        ) % (spec_poly1305_p() as int)) as nat == prev_acc,
+        ({
+            let spec_h = spec_poly1305_blocks(h_old, r, data, 0x0100_0000u64);
+            spec_poly1305_eval5(
+                h_new[0] as int, h_new[1] as int, h_new[2] as int, h_new[3] as int, h_new[4] as int,
+            ) % (spec_poly1305_p() as int)
+                == spec_poly1305_eval5(
+                    spec_h[0] as int, spec_h[1] as int, spec_h[2] as int,
+                    spec_h[3] as int, spec_h[4] as int,
+                ) % (spec_poly1305_p() as int)
+        }),
+    ensures
+        ({
+            let r_val = spec_poly1305_eval5(r0 as int, r1 as int, r2 as int, r3 as int, r4 as int) as nat;
+            (spec_poly1305_eval5(
+                h_new[0] as int, h_new[1] as int, h_new[2] as int, h_new[3] as int, h_new[4] as int,
+            ) % (spec_poly1305_p() as int)) as nat
+                == spec_rfc8439_poly1305_acc_from(prev_acc, r_val, data + spec_pad16(data.len()), 0)
+        }),
+{
+    let h_t = (h_old[0], h_old[1], h_old[2], h_old[3], h_old[4]);
+    assert(spec_poly1305_blocks(h_old, r, data, 0x0100_0000u64) == {
+        let fin = spec_poly1305_blocks_from(h_t, r0, r1, r2, r3, r4, data, 0x0100_0000u64, 0);
+        seq![fin.0, fin.1, fin.2, fin.3, fin.4]
+    }) by {
+        reveal(spec_poly1305_blocks);
+        lemma_mod_small_int(h_old[0] as int, 0x0800_0000);
+        lemma_mod_small_int(h_old[1] as int, 0x0800_0000);
+        lemma_mod_small_int(h_old[2] as int, 0x0800_0000);
+        lemma_mod_small_int(h_old[3] as int, 0x0800_0000);
+        lemma_mod_small_int(h_old[4] as int, 0x0800_0000);
+    };
+    lemma_poly1305_blocks_from_full_mod(h_t, r0, r1, r2, r3, r4, data, 0);
+    assert(data.subrange(0, data.len() as int) =~= data);
+}
+
+proof fn lemma_poly1305_fast_3step_acc(
+    aad: Seq<u8>,
+    ciphertext: Seq<u8>,
+    otk_view: Seq<u8>,
+    r: Seq<u64>,
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+    r4: u64,
+    h_init: Seq<u64>,
+    h_after_aad: Seq<u64>,
+    h_after_ct: Seq<u64>,
+    h_final: Seq<u64>,
+    lens: Seq<u8>,
+    al: u64,
+    cl: u64,
+)
+    requires
+        otk_view.len() == 32,
+        r.len() == 5,
+        r0 == (spec_read_u32_le(otk_view, 0) as u64) & 0x03ff_ffffu64,
+        r1 == (((spec_read_u32_le(otk_view, 0) as u64) >> 26u64) | ((spec_read_u32_le(otk_view, 4) as u64) << 6u64)) & 0x03ff_ff03u64,
+        r2 == (((spec_read_u32_le(otk_view, 4) as u64) >> 20u64) | ((spec_read_u32_le(otk_view, 8) as u64) << 12u64)) & 0x03ff_c0ffu64,
+        r3 == (((spec_read_u32_le(otk_view, 8) as u64) >> 14u64) | ((spec_read_u32_le(otk_view, 12) as u64) << 18u64)) & 0x03f0_3fffu64,
+        r4 == ((spec_read_u32_le(otk_view, 12) as u64) >> 8u64) & 0x000f_ffffu64,
+        r == seq![r0, r1, r2, r3, r4],
+        h_init == seq![0u64, 0u64, 0u64, 0u64, 0u64],
+        h_after_aad.len() == 5,
+        h_after_ct.len() == 5,
+        h_final.len() == 5,
+        h_after_aad[0] < 0x0400_0000u64 && h_after_aad[1] < 0x0400_0000u64 && h_after_aad[2] < 0x0400_0000u64
+            && h_after_aad[3] < 0x0400_0000u64 && h_after_aad[4] < 0x0400_0000u64,
+        h_after_ct[0] < 0x0400_0000u64 && h_after_ct[1] < 0x0400_0000u64 && h_after_ct[2] < 0x0400_0000u64
+            && h_after_ct[3] < 0x0400_0000u64 && h_after_ct[4] < 0x0400_0000u64,
+        h_final[0] < 0x0400_0000u64 && h_final[1] < 0x0400_0000u64 && h_final[2] < 0x0400_0000u64
+            && h_final[3] < 0x0400_0000u64 && h_final[4] < 0x0400_0000u64,
+        ({
+            let spec_h = spec_poly1305_blocks(h_init, r, aad, 0x0100_0000u64);
+            spec_poly1305_eval5(h_after_aad[0] as int, h_after_aad[1] as int, h_after_aad[2] as int, h_after_aad[3] as int, h_after_aad[4] as int) % (spec_poly1305_p() as int)
+                == spec_poly1305_eval5(spec_h[0] as int, spec_h[1] as int, spec_h[2] as int, spec_h[3] as int, spec_h[4] as int) % (spec_poly1305_p() as int)
+        }),
+        ({
+            let spec_h = spec_poly1305_blocks(h_after_aad, r, ciphertext, 0x0100_0000u64);
+            spec_poly1305_eval5(h_after_ct[0] as int, h_after_ct[1] as int, h_after_ct[2] as int, h_after_ct[3] as int, h_after_ct[4] as int) % (spec_poly1305_p() as int)
+                == spec_poly1305_eval5(spec_h[0] as int, spec_h[1] as int, spec_h[2] as int, spec_h[3] as int, spec_h[4] as int) % (spec_poly1305_p() as int)
+        }),
+        ({
+            let spec_h = spec_poly1305_blocks(h_after_ct, r, lens, 0x0100_0000u64);
+            spec_poly1305_eval5(h_final[0] as int, h_final[1] as int, h_final[2] as int, h_final[3] as int, h_final[4] as int) % (spec_poly1305_p() as int)
+                == spec_poly1305_eval5(spec_h[0] as int, spec_h[1] as int, spec_h[2] as int, spec_h[3] as int, spec_h[4] as int) % (spec_poly1305_p() as int)
+        }),
+        al == aad.len() as u64,
+        cl == ciphertext.len() as u64,
+        lens == Seq::new(16, |k: int|
+            if k < 4 {
+                spec_u32_le_byte(((al as int) % 0x1_0000_0000) as u32, k)
+            } else if k < 8 {
+                spec_u32_le_byte(((al as int) / 0x1_0000_0000) as u32, k - 4)
+            } else if k < 12 {
+                spec_u32_le_byte(((cl as int) % 0x1_0000_0000) as u32, k - 8)
+            } else {
+                spec_u32_le_byte(((cl as int) / 0x1_0000_0000) as u32, k - 12)
+            }
+        ),
+    ensures
+        ({
+            let r_nat = spec_rfc8439_clamp_r(otk_view);
+            let mac_data = spec_rfc8439_chacha20_poly1305_mac_data(aad, ciphertext);
+            (spec_poly1305_eval5(
+                h_final[0] as int, h_final[1] as int, h_final[2] as int, h_final[3] as int, h_final[4] as int,
+            ) % (spec_poly1305_p() as int)) as nat
+                == spec_rfc8439_poly1305_acc_from(0, r_nat, mac_data, 0)
+        }),
+{
+    lemma_poly1305_constants();
+    lemma_poly1305_clamp_r_equiv(otk_view);
+    let r_nat = spec_rfc8439_clamp_r(otk_view);
+    let p = spec_poly1305_p() as int;
+    assert((r0 as int) % 0x0400_0000 == r0 as int) by { lemma_mod_small_int(r0 as int, 0x0400_0000); };
+    assert((r1 as int) % 0x0400_0000 == r1 as int) by { lemma_mod_small_int(r1 as int, 0x0400_0000); };
+    assert((r2 as int) % 0x0400_0000 == r2 as int) by { lemma_mod_small_int(r2 as int, 0x0400_0000); };
+    assert((r3 as int) % 0x0400_0000 == r3 as int) by { lemma_mod_small_int(r3 as int, 0x0400_0000); };
+    assert((r4 as int) % 0x0400_0000 == r4 as int) by { lemma_mod_small_int(r4 as int, 0x0400_0000); };
+    assert(0int % p == 0) by { lemma_mod_small_int(0, p); };
+    lemma_poly1305_blocks_mod_step(h_init, h_after_aad, r, r0, r1, r2, r3, r4, aad, 0);
+    let aad_p = aad + spec_pad16(aad.len());
+    let a2 = spec_rfc8439_poly1305_acc_from(0, r_nat, aad_p, 0);
+    lemma_poly1305_blocks_mod_step(h_after_aad, h_after_ct, r, r0, r1, r2, r3, r4, ciphertext, a2);
+    let ct_p = ciphertext + spec_pad16(ciphertext.len());
+    let a4 = spec_rfc8439_poly1305_acc_from(a2, r_nat, ct_p, 0);
+    lemma_poly1305_blocks_mod_step(h_after_ct, h_final, r, r0, r1, r2, r3, r4, lens, a4);
+    lemma_u64_to_le8_eq_words(al);
+    lemma_u64_to_le8_eq_words(cl);
+    assert(lens =~= spec_u64_to_le8(al) + spec_u64_to_le8(cl));
+    assert(spec_pad16(lens.len()) =~= Seq::<u8>::empty());
+    assert(lens + spec_pad16(lens.len()) =~= lens);
+    let a5 = spec_rfc8439_poly1305_acc_from(a4, r_nat, lens, 0);
+    let mac_data = spec_rfc8439_chacha20_poly1305_mac_data(aad, ciphertext);
+    assert(mac_data =~= aad_p + (ct_p + lens));
+    lemma_rfc8439_acc_concat(0, r_nat, aad_p, ct_p + lens);
+    lemma_rfc8439_acc_concat(a2, r_nat, ct_p, lens);
+    assert(spec_rfc8439_poly1305_acc_from(0, r_nat, mac_data, 0) == a5);
+}
+
+proof fn lemma_chacha20_poly1305_fast_tag_equiv(
+    key: Seq<u8>,
+    nonce: Seq<u8>,
+    aad: Seq<u8>,
+    ciphertext: Seq<u8>,
+    otk_view: Seq<u8>,
+    r: Seq<u64>,
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+    r4: u64,
+    h_init: Seq<u64>,
+    h_after_aad: Seq<u64>,
+    h_after_ct: Seq<u64>,
+    h_final: Seq<u64>,
+    lens: Seq<u8>,
+    al: u64,
+    cl: u64,
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+)
+    requires
+        key.len() == 32,
+        nonce.len() == 12,
+        otk_view == spec_chacha20_block(key, 0, nonce).subrange(0, 32),
+        r.len() == 5,
+        r0 == (spec_read_u32_le(otk_view, 0) as u64) & 0x03ff_ffffu64,
+        r1 == (((spec_read_u32_le(otk_view, 0) as u64) >> 26u64) | ((spec_read_u32_le(otk_view, 4) as u64) << 6u64)) & 0x03ff_ff03u64,
+        r2 == (((spec_read_u32_le(otk_view, 4) as u64) >> 20u64) | ((spec_read_u32_le(otk_view, 8) as u64) << 12u64)) & 0x03ff_c0ffu64,
+        r3 == (((spec_read_u32_le(otk_view, 8) as u64) >> 14u64) | ((spec_read_u32_le(otk_view, 12) as u64) << 18u64)) & 0x03f0_3fffu64,
+        r4 == ((spec_read_u32_le(otk_view, 12) as u64) >> 8u64) & 0x000f_ffffu64,
+        r == seq![r0, r1, r2, r3, r4],
+        h_init == seq![0u64, 0u64, 0u64, 0u64, 0u64],
+        h_after_aad.len() == 5,
+        h_after_ct.len() == 5,
+        h_final.len() == 5,
+        h_after_aad[0] < 0x0400_0000u64 && h_after_aad[1] < 0x0400_0000u64 && h_after_aad[2] < 0x0400_0000u64
+            && h_after_aad[3] < 0x0400_0000u64 && h_after_aad[4] < 0x0400_0000u64,
+        h_after_ct[0] < 0x0400_0000u64 && h_after_ct[1] < 0x0400_0000u64 && h_after_ct[2] < 0x0400_0000u64
+            && h_after_ct[3] < 0x0400_0000u64 && h_after_ct[4] < 0x0400_0000u64,
+        h_final[0] < 0x0400_0000u64 && h_final[1] < 0x0400_0000u64 && h_final[2] < 0x0400_0000u64
+            && h_final[3] < 0x0400_0000u64 && h_final[4] < 0x0400_0000u64,
+        ({
+            let spec_h = spec_poly1305_blocks(h_init, r, aad, 0x0100_0000u64);
+            spec_poly1305_eval5(h_after_aad[0] as int, h_after_aad[1] as int, h_after_aad[2] as int, h_after_aad[3] as int, h_after_aad[4] as int) % (spec_poly1305_p() as int)
+                == spec_poly1305_eval5(spec_h[0] as int, spec_h[1] as int, spec_h[2] as int, spec_h[3] as int, spec_h[4] as int) % (spec_poly1305_p() as int)
+        }),
+        ({
+            let spec_h = spec_poly1305_blocks(h_after_aad, r, ciphertext, 0x0100_0000u64);
+            spec_poly1305_eval5(h_after_ct[0] as int, h_after_ct[1] as int, h_after_ct[2] as int, h_after_ct[3] as int, h_after_ct[4] as int) % (spec_poly1305_p() as int)
+                == spec_poly1305_eval5(spec_h[0] as int, spec_h[1] as int, spec_h[2] as int, spec_h[3] as int, spec_h[4] as int) % (spec_poly1305_p() as int)
+        }),
+        ({
+            let spec_h = spec_poly1305_blocks(h_after_ct, r, lens, 0x0100_0000u64);
+            spec_poly1305_eval5(h_final[0] as int, h_final[1] as int, h_final[2] as int, h_final[3] as int, h_final[4] as int) % (spec_poly1305_p() as int)
+                == spec_poly1305_eval5(spec_h[0] as int, spec_h[1] as int, spec_h[2] as int, spec_h[3] as int, spec_h[4] as int) % (spec_poly1305_p() as int)
+        }),
+        al == aad.len() as u64,
+        cl == ciphertext.len() as u64,
+        lens == Seq::new(16, |k: int|
+            if k < 4 {
+                spec_u32_le_byte(((al as int) % 0x1_0000_0000) as u32, k)
+            } else if k < 8 {
+                spec_u32_le_byte(((al as int) / 0x1_0000_0000) as u32, k - 4)
+            } else if k < 12 {
+                spec_u32_le_byte(((cl as int) % 0x1_0000_0000) as u32, k - 8)
+            } else {
+                spec_u32_le_byte(((cl as int) / 0x1_0000_0000) as u32, k - 12)
+            }
+        ),
+        s0 == spec_read_u32_le(otk_view, 16) as u64,
+        s1 == spec_read_u32_le(otk_view, 20) as u64,
+        s2 == spec_read_u32_le(otk_view, 24) as u64,
+        s3 == spec_read_u32_le(otk_view, 28) as u64,
+    ensures
+        spec_poly1305_finalize(h_final, s0, s1, s2, s3)
+            == spec_rfc8439_chacha20_poly1305_tag(key, nonce, aad, ciphertext),
+        spec_poly1305_finalize(h_final, s0, s1, s2, s3)
+            == spec_chacha20_poly1305_tag(key, nonce, aad, ciphertext),
+{
+    lemma_poly1305_fast_3step_acc(
+        aad, ciphertext, otk_view, r, r0, r1, r2, r3, r4,
+        h_init, h_after_aad, h_after_ct, h_final, lens, al, cl,
+    );
+    lemma_mod_small_int(h_final[0] as int, 0x1000_0000);
+    lemma_mod_small_int(h_final[1] as int, 0x1000_0000);
+    lemma_mod_small_int(h_final[2] as int, 0x1000_0000);
+    lemma_mod_small_int(h_final[3] as int, 0x1000_0000);
+    lemma_mod_small_int(h_final[4] as int, 0x1000_0000);
+    let s_sub = otk_view.subrange(16, 32);
+    lemma_le_bytes_to_nat_16(s_sub);
+    assert(spec_read_u32_le(s_sub, 0) == spec_read_u32_le(otk_view, 16));
+    assert(spec_read_u32_le(s_sub, 4) == spec_read_u32_le(otk_view, 20));
+    assert(spec_read_u32_le(s_sub, 8) == spec_read_u32_le(otk_view, 24));
+    assert(spec_read_u32_le(s_sub, 12) == spec_read_u32_le(otk_view, 28));
+    lemma_poly1305_finalize_correct(h_final, s0, s1, s2, s3);
+    lemma_chacha20_poly1305_tag_rfc8439_equiv(key, nonce, aad, ciphertext);
+}
 
 #[inline(always)]
 fn zeroize_u32_16(buf: &mut [u32; 16])
@@ -1051,18 +1330,33 @@ pub fn chacha20_poly1305_compute_tag(
         tag@ == spec_chacha20_poly1305_tag(key@, nonce@, aad@, ciphertext@),
         tag@ == spec_rfc8439_chacha20_poly1305_tag(key@, nonce@, aad@, ciphertext@),
 {
-    let mut otk_block = chacha20_block(key, 0, nonce);
     let mut otk = [0u8; 32];
-    let mut i: usize = 0;
-    while i < 32
-        invariant
-            0 <= i <= 32,
-            otk_block@ == spec_chacha20_block(key@, 0, nonce@),
-            forall|k: int| 0 <= k < i ==> otk@[k] == otk_block@[k],
-        decreases 32 - i,
-    {
-        otk[i] = otk_block[i];
-        i += 1;
+    let mut otk_block = [0u8; 64];
+    if (tls_simd_caps() & SIMD_CAP_AVX2) != 0 {
+        let zero32 = [0u8; 32];
+        chacha20_xor_avx2(key, 0, nonce, &zero32, &mut otk);
+        proof {
+            let exp_blk = spec_chacha20_block(key@, 0, nonce@);
+            assert forall|k: int| 0 <= k < 32 implies #[trigger] otk@[k] == exp_blk[k] by {
+                lemma_zero_xor_u8_cc(spec_chacha20_stream_byte(key@, 0, nonce@, k));
+                assert(k / 64 == 0 && k % 64 == k);
+                assert(spec_u32_wrapping_add(0u32, 0) == 0u32);
+            };
+            assert(otk@ =~= exp_blk.subrange(0, 32));
+        }
+    } else {
+        otk_block = chacha20_block(key, 0, nonce);
+        let mut i: usize = 0;
+        while i < 32
+            invariant
+                0 <= i <= 32,
+                otk_block@ == spec_chacha20_block(key@, 0, nonce@),
+                forall|k: int| 0 <= k < i ==> otk@[k] == otk_block@[k],
+            decreases 32 - i,
+        {
+            otk[i] = otk_block[i];
+            i += 1;
+        }
     }
     let ghost otk_view = otk@;
     proof {
@@ -1073,13 +1367,12 @@ pub fn chacha20_poly1305_compute_tag(
     let t1 = read_u32_le(&otk, 4) as u64;
     let t2 = read_u32_le(&otk, 8) as u64;
     let t3 = read_u32_le(&otk, 12) as u64;
-    let r: [u64; 5] = [
-        t0 & 0x03ff_ffffu64,
-        ((t0 >> 26) | (t1 << 6)) & 0x03ff_ff03u64,
-        ((t1 >> 20) | (t2 << 12)) & 0x03ff_c0ffu64,
-        ((t2 >> 14) | (t3 << 18)) & 0x03f0_3fffu64,
-        (t3 >> 8) & 0x000f_ffffu64,
-    ];
+    let r0 = t0 & 0x03ff_ffffu64;
+    let r1 = ((t0 >> 26) | (t1 << 6)) & 0x03ff_ff03u64;
+    let r2 = ((t1 >> 20) | (t2 << 12)) & 0x03ff_c0ffu64;
+    let r3 = ((t2 >> 14) | (t3 << 18)) & 0x03f0_3fffu64;
+    let r4 = (t3 >> 8) & 0x000f_ffffu64;
+    let r: [u64; 5] = [r0, r1, r2, r3, r4];
     let mut h: [u64; 5] = [0, 0, 0, 0, 0];
     proof {
         assert(r@ =~= seq![
@@ -1092,15 +1385,9 @@ pub fn chacha20_poly1305_compute_tag(
         assert(h@ =~= seq![0u64, 0u64, 0u64, 0u64, 0u64]);
     }
 
-    // 1. Padded AAD
-    let aad_len = aad.len();
-    poly1305_blocks(&mut h, &r, aad, 0x0100_0000u64);
-
-    // 2. Padded Ciphertext
-    let ct_len = ciphertext.len();
-    poly1305_blocks(&mut h, &r, ciphertext, 0x0100_0000u64);
-
     // 3. 16-byte length footer: u64_le(aad.len()) || u64_le(ciphertext.len())
+    let aad_len = aad.len();
+    let ct_len = ciphertext.len();
     let mut lens = [0u8; 16];
     let al = aad_len as u64;
     let cl = ct_len as u64;
@@ -1125,12 +1412,42 @@ pub fn chacha20_poly1305_compute_tag(
             }
         ));
     }
-    poly1305_blocks(&mut h, &r, &lens, 0x0100_0000u64);
 
     let s0 = read_u32_le(&otk, 16) as u64;
     let s1 = read_u32_le(&otk, 20) as u64;
     let s2 = read_u32_le(&otk, 24) as u64;
     let s3 = read_u32_le(&otk, 28) as u64;
+
+    if (tls_simd_caps() & SIMD_CAP_BMI2_ADX) != 0 {
+        let ghost h_init = h@;
+        poly1305_blocks_fast_x86(&mut h, &r, aad, 0x0100_0000u64);
+        let ghost h_after_aad = h@;
+        poly1305_blocks_fast_x86(&mut h, &r, ciphertext, 0x0100_0000u64);
+        let ghost h_after_ct = h@;
+        poly1305_blocks_fast_x86(&mut h, &r, &lens, 0x0100_0000u64);
+        let tag = poly1305_finalize(&h, s0, s1, s2, s3);
+        zeroize_64(&mut otk_block);
+        zeroize_32(&mut otk);
+        proof {
+            lemma_chacha20_poly1305_fast_tag_equiv(
+                key@, nonce@, aad@, ciphertext@, otk_view,
+                r@, r0, r1, r2, r3, r4,
+                h_init, h_after_aad, h_after_ct, h@,
+                lens@, al, cl, s0, s1, s2, s3,
+            );
+        }
+        return tag;
+    }
+
+    // 1. Padded AAD
+    poly1305_blocks(&mut h, &r, aad, 0x0100_0000u64);
+
+    // 2. Padded Ciphertext
+    poly1305_blocks(&mut h, &r, ciphertext, 0x0100_0000u64);
+
+    // 3. Length footer
+    poly1305_blocks(&mut h, &r, &lens, 0x0100_0000u64);
+
     let tag = poly1305_finalize(&h, s0, s1, s2, s3);
     zeroize_64(&mut otk_block);
     zeroize_32(&mut otk);
@@ -1182,7 +1499,11 @@ pub fn chacha20_poly1305_encrypt(
 {
     let plen = plaintext.len();
     let _out_len = out.len();
-    chacha20_xor(key, 1, nonce, plaintext, out);
+    if (tls_simd_caps() & SIMD_CAP_AVX2) != 0 {
+        chacha20_xor_avx2(key, 1, nonce, plaintext, out);
+    } else {
+        chacha20_xor(key, 1, nonce, plaintext, out);
+    }
     let ghost ct_seq = out@.subrange(0, plen as int);
     let ct_slice = &out[..plen];
     proof {
@@ -1304,7 +1625,11 @@ pub fn chacha20_poly1305_decrypt(
     if !ct_release_bool(ct_eq_16(&got_tag, &expected_tag)) {
         return None;
     }
-    chacha20_xor(key, 1, nonce, ct, out);
+    if (tls_simd_caps() & SIMD_CAP_AVX2) != 0 {
+        chacha20_xor_avx2(key, 1, nonce, ct, out);
+    } else {
+        chacha20_xor(key, 1, nonce, ct, out);
+    }
     Some(plen)
 }
 

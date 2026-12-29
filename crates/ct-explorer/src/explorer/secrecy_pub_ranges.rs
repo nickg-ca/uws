@@ -47,10 +47,9 @@ fn mem_access_needs_branch_b(
     if !cur_prs.iter().any(|pr| pr.region_idx == r_idx) {
         return false;
     }
-    if overrides
-        .iter()
-        .any(|ov| ov.region_idx == r_idx && matches!(ov.val, AbsByte::Param(_)))
-    {
+    if overrides.iter().any(|ov| {
+        ov.region_idx == r_idx && matches!(ov.val, AbsByte::Param(_) | AbsByte::CallerXmm(_))
+    }) {
         return false;
     }
     if let Some(c_off) = mc.const_off {
@@ -283,10 +282,9 @@ pub(super) fn try_step_secrecy_branch_b(
         {
             continue;
         }
-        if ov_buf[..ov_len]
-            .iter()
-            .any(|ov| ov.region_idx == r_idx && matches!(ov.val, AbsByte::Param(_)))
-        {
+        if ov_buf[..ov_len].iter().any(|ov| {
+            ov.region_idx == r_idx && matches!(ov.val, AbsByte::Param(_) | AbsByte::CallerXmm(_))
+        }) {
             continue;
         }
         let mut step_regions = regions.to_vec();
@@ -295,7 +293,10 @@ pub(super) fn try_step_secrecy_branch_b(
         let mut step_ov_len = 0usize;
         for &ov in &ov_buf[..ov_len] {
             if ov.region_idx == r_idx {
-                if matches!(ov.val, AbsByte::Param(_) | AbsByte::Secret) {
+                if matches!(
+                    ov.val,
+                    AbsByte::Param(_) | AbsByte::CallerXmm(_) | AbsByte::Secret
+                ) {
                     continue;
                 }
                 if !matches!(
@@ -681,10 +682,9 @@ pub(super) fn try_synthesize_pub_range_write_for_mc(
     {
         return None;
     }
-    if pre_ovs
-        .iter()
-        .any(|ov| ov.region_idx == ridx && matches!(ov.val, AbsByte::Param(_)))
-    {
+    if pre_ovs.iter().any(|ov| {
+        ov.region_idx == ridx && matches!(ov.val, AbsByte::Param(_) | AbsByte::CallerXmm(_))
+    }) {
         return None;
     }
 
@@ -1381,10 +1381,9 @@ fn try_synthesize_b4b_promote_ovs_impl(
     if !region_uses_overrides_exec(reg.kind) || reg.is_dma {
         return false;
     }
-    if ovs
-        .iter()
-        .any(|ov| ov.region_idx == ridx && matches!(ov.val, AbsByte::Param(_)))
-    {
+    if ovs.iter().any(|ov| {
+        ov.region_idx == ridx && matches!(ov.val, AbsByte::Param(_) | AbsByte::CallerXmm(_))
+    }) {
         return false;
     }
     let mut byte_map = std::collections::BTreeMap::<u32, bool>::new();
@@ -1566,10 +1565,9 @@ pub(super) fn try_synthesize_b4b_promote_from_off(
     if !region_uses_overrides_exec(reg.kind) || reg.is_dma {
         return false;
     }
-    if ovs
-        .iter()
-        .any(|ov| ov.region_idx == ridx && matches!(ov.val, AbsByte::Param(_)))
-    {
+    if ovs.iter().any(|ov| {
+        ov.region_idx == ridx && matches!(ov.val, AbsByte::Param(_) | AbsByte::CallerXmm(_))
+    }) {
         return false;
     }
     let mut byte_map = std::collections::BTreeMap::<u32, bool>::new();
@@ -2157,9 +2155,10 @@ pub fn probe_declared_entry_pub_ok(
                 && (c_off as u64)
                     .checked_add(const_len)
                     .is_some_and(|hi| hi <= (u32::MAX as u64))
-                && !post_push_ovs
-                    .iter()
-                    .any(|ov| ov.region_idx == hr_idx && matches!(ov.val, AbsByte::Param(_)))
+                && !post_push_ovs.iter().any(|ov| {
+                    ov.region_idx == hr_idx
+                        && matches!(ov.val, AbsByte::Param(_) | AbsByte::CallerXmm(_))
+                })
             {
                 let all_covered = (0..const_len as usize).all(|k| {
                     let byte_off = c_off as u64 + (k as u64);

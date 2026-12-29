@@ -378,6 +378,7 @@ impl<'a> BundleBuilder<'a> {
             ancestors,
             slots,
             ret_sites,
+            None,
         );
         let ps_done = self.prejoin_state.take();
 

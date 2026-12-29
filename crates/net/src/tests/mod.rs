@@ -7,6 +7,7 @@ mod sm_install;
 mod tcp_http;
 mod tls_pool;
 mod virtio;
+mod wscale_cc;
 
 pub(super) fn test_build_server_handshake_flight(
     client_hello_hs: &[u8],

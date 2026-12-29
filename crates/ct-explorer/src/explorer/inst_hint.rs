@@ -542,10 +542,11 @@ fn attach_mem_load_pub_and_inv(
     w: Width,
     allow_const_off_fresh_var: bool,
     skip_large_global_cap: bool,
+    allow_pub_fresh: bool,
     force_rmw: bool,
     mc: &mut MemAccessCert,
 ) {
-    if mc.load_pub_node.is_some() {
+    if !allow_pub_fresh || mc.load_pub_node.is_some() {
         return;
     }
     let r = regions[mc.region_idx as usize];
@@ -1024,6 +1025,45 @@ pub fn build_inst_hint(
         single_trace_pub_rng,
         allow_const_off_fresh_var,
         skip_large_global_cap,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_inst_hint_in_simd(
+    dag: &mut SymDag,
+    ctx: &mut ProofCtx,
+    fresh_vars: &mut Vec<FreshVarDecl>,
+    block_assumptions: &mut Vec<Constraint>,
+    regions: &[MemRegionSpec],
+    region_invs: &[RegionValInv],
+    rdata_base: u64,
+    rdata: &[u8],
+    core: &SymCoreState,
+    overrides: &[TrackedMemByte],
+    inst: X86Inst,
+    inst_len: usize,
+    single_trace_pub_rng: bool,
+    allow_const_off_fresh_var: bool,
+    skip_large_global_cap: bool,
+) -> Result<InstCertHint, String> {
+    build_inst_hint_internal(
+        dag,
+        ctx,
+        fresh_vars,
+        block_assumptions,
+        regions,
+        region_invs,
+        rdata_base,
+        rdata,
+        core,
+        overrides,
+        inst,
+        inst_len,
+        single_trace_pub_rng,
+        allow_const_off_fresh_var,
+        skip_large_global_cap,
+        false,
     )
 }
 
@@ -1058,6 +1098,7 @@ pub(super) fn build_inst_hint_secrecy_branch_b(
         false,
         true,
         true,
+        true,
     )
 }
 
@@ -1078,6 +1119,7 @@ fn build_inst_hint_internal(
     single_trace_pub_rng: bool,
     allow_const_off_fresh_var: bool,
     skip_large_global_cap: bool,
+    allow_pub_fresh: bool,
 ) -> Result<InstCertHint, String> {
     let mut hint = empty_hint();
     let fallthrough = core.rip.wrapping_add(inst_len as u64);
@@ -1227,6 +1269,7 @@ fn build_inst_hint_internal(
                     width,
                     allow_const_off_fresh_var,
                     skip_large_global_cap,
+                    allow_pub_fresh,
                     false,
                     &mut mc,
                 );
@@ -1285,6 +1328,7 @@ fn build_inst_hint_internal(
                     src_width,
                     allow_const_off_fresh_var,
                     skip_large_global_cap,
+                    allow_pub_fresh,
                     false,
                     &mut mc,
                 );
@@ -1324,6 +1368,7 @@ fn build_inst_hint_internal(
                     src_width,
                     allow_const_off_fresh_var,
                     skip_large_global_cap,
+                    allow_pub_fresh,
                     false,
                     &mut mc,
                 );
@@ -1485,6 +1530,7 @@ fn build_inst_hint_internal(
                     width,
                     allow_const_off_fresh_var,
                     skip_large_global_cap,
+                    allow_pub_fresh,
                     !dst_is_load,
                     &mut mc,
                 );
@@ -1526,6 +1572,7 @@ fn build_inst_hint_internal(
                     width,
                     allow_const_off_fresh_var,
                     skip_large_global_cap,
+                    allow_pub_fresh,
                     false,
                     &mut mc,
                 );
@@ -1627,6 +1674,7 @@ fn build_inst_hint_internal(
                     width,
                     allow_const_off_fresh_var,
                     skip_large_global_cap,
+                    allow_pub_fresh,
                     true,
                     &mut mc,
                 );
@@ -1696,6 +1744,7 @@ fn build_inst_hint_internal(
                     width,
                     allow_const_off_fresh_var,
                     skip_large_global_cap,
+                    allow_pub_fresh,
                     true,
                     &mut mc,
                 );
@@ -1768,6 +1817,7 @@ fn build_inst_hint_internal(
                     width,
                     allow_const_off_fresh_var,
                     skip_large_global_cap,
+                    allow_pub_fresh,
                     true,
                     &mut mc,
                 );
@@ -1985,6 +2035,29 @@ fn build_inst_hint_internal(
                 }
             }
         },
+
+        X86Inst::Mulx { width, src, .. }
+        | X86Inst::Adcx { width, src, .. }
+        | X86Inst::Adox { width, src, .. } => {
+            if let RegOrMem::Mem(addr) = src {
+                let mc = ctx
+                    .prove_mem_access(
+                        dag,
+                        regions,
+                        rdata_base,
+                        rdata,
+                        &core.regs,
+                        addr,
+                        fallthrough,
+                        width,
+                        true,
+                    )
+                    .ok_or_else(|| {
+                        format!("BMI2/ADX mem OOB/secret at 0x{:x}: {inst:?}", core.rip)
+                    })?;
+                hint.mem_src = Some(mc);
+            }
+        }
 
         X86Inst::Div { signed, width, src } => {
             if let RegOrMem::Mem(addr) = src {
@@ -2338,6 +2411,7 @@ fn build_inst_hint_internal(
                     width,
                     allow_const_off_fresh_var,
                     skip_large_global_cap,
+                    allow_pub_fresh,
                     true,
                     &mut mc,
                 );
@@ -2376,6 +2450,7 @@ fn build_inst_hint_internal(
                     width,
                     allow_const_off_fresh_var,
                     skip_large_global_cap,
+                    allow_pub_fresh,
                     true,
                     &mut mc,
                 );
@@ -2443,6 +2518,7 @@ fn build_inst_hint_internal(
                     width,
                     allow_const_off_fresh_var,
                     skip_large_global_cap,
+                    allow_pub_fresh,
                     true,
                     &mut mc,
                 );
@@ -2488,6 +2564,120 @@ fn build_inst_hint_internal(
                         f_val: hd.node,
                     }));
                 }
+            }
+        }
+
+        X86Inst::Simd(si) => {
+            use uws_x86_ct::isa::simd::{SimdBinImmOp, SimdElemWidth, SimdInst};
+            let (mem_src_req, mem_dst_req): (Option<(MemAddr, u64)>, Option<(MemAddr, u64)>) =
+                match si {
+                    SimdInst::VmovdquLoad { is_256, src, .. }
+                    | SimdInst::VmovdqaLoad { is_256, src, .. } => {
+                        (Some((src, if is_256 { 32 } else { 16 })), None)
+                    }
+                    SimdInst::VmovdquStore { is_256, dst, .. }
+                    | SimdInst::VmovdqaStore { is_256, dst, .. } => {
+                        (None, Some((dst, if is_256 { 32 } else { 16 })))
+                    }
+                    SimdInst::VmovdToXmm {
+                        src: RegOrMem::Mem(a),
+                        ..
+                    } => (Some((a, 4)), None),
+                    SimdInst::VmovqToXmm {
+                        src: RegOrMem::Mem(a),
+                        ..
+                    } => (Some((a, 8)), None),
+                    SimdInst::VmovdFromXmm {
+                        dst: RegOrMem::Mem(a),
+                        ..
+                    } => (None, Some((a, 4))),
+                    SimdInst::VmovqFromXmm {
+                        dst: RegOrMem::Mem(a),
+                        ..
+                    } => (None, Some((a, 8))),
+                    SimdInst::Vpbroadcast {
+                        elem,
+                        src_is_mem: true,
+                        src_mem,
+                        ..
+                    } => {
+                        let eb = match elem {
+                            SimdElemWidth::B8 => 1,
+                            SimdElemWidth::W16 => 2,
+                            SimdElemWidth::D32 => 4,
+                            SimdElemWidth::Q64 => 8,
+                        };
+                        (Some((src_mem, eb)), None)
+                    }
+                    SimdInst::Vbroadcasti128 { src, .. } => (Some((src, 16)), None),
+                    SimdInst::Vextracti128 {
+                        dst_is_mem: true,
+                        dst_mem,
+                        ..
+                    } => (None, Some((dst_mem, 16))),
+                    SimdInst::SimdBin {
+                        is_256,
+                        src2_is_mem: true,
+                        src2_mem,
+                        ..
+                    }
+                    | SimdInst::SimdShuffleImm {
+                        is_256,
+                        src_is_mem: true,
+                        src_mem: src2_mem,
+                        ..
+                    } => (Some((src2_mem, if is_256 { 32 } else { 16 })), None),
+                    SimdInst::SimdBinImm {
+                        op,
+                        is_256,
+                        src2_is_mem: true,
+                        src2_mem,
+                        ..
+                    } => {
+                        let nb = if matches!(op, SimdBinImmOp::Vinserti128) || !is_256 {
+                            16
+                        } else {
+                            32
+                        };
+                        (Some((src2_mem, nb)), None)
+                    }
+                    _ => (None, None),
+                };
+            if let Some((addr, n)) = mem_src_req {
+                hint.mem_src = Some(
+                    ctx.prove_vec_mem_access(
+                        dag,
+                        regions,
+                        rdata_base,
+                        rdata,
+                        &core.regs,
+                        addr,
+                        fallthrough,
+                        n,
+                        true,
+                    )
+                    .ok_or_else(|| {
+                        format!("SIMD load OOB/secret addr at 0x{:x}: {si:?}", core.rip)
+                    })?,
+                );
+            }
+            if let Some((addr, n)) = mem_dst_req {
+                hint.mem_dst = Some(
+                    ctx.prove_vec_mem_access(
+                        dag,
+                        regions,
+                        rdata_base,
+                        rdata,
+                        &core.regs,
+                        addr,
+                        fallthrough,
+                        n,
+                        false,
+                    )
+                    .ok_or_else(|| {
+                        format!("SIMD store OOB/secret addr at 0x{:x}: {si:?}", core.rip)
+                    })?,
+                );
             }
         }
 

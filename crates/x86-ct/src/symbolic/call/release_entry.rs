@@ -256,7 +256,7 @@ proof fn lemma_m3_call_push_rel_pp_w_matches(
                     && (pre_ovs[oi].off as int) == off
                     && pre_ovs[oi].val == ab;
                 assert(pre_ovs[oi].region_idx == prs[pj].region_idx);
-                assert(match ab { AbsByte::Param(_) => false, _ => true });
+                assert(match ab { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true });
             }
             match rel_step_b.mem[a] {
                 SecByte::Public(v) => {
@@ -272,7 +272,7 @@ proof fn lemma_m3_call_push_rel_pp_w_matches(
                     assert(env_pp.rw_pub_mem[a] == env.rw_pub_mem[a]);
                     assert(rel_pp_w.mem[a] == SecByte::Public(env.rw_pub_mem[a]));
                 }
-                SecByte::Param(_) => {
+                SecByte::Param(_) | SecByte::CallerXmm(_) => {
                     assert(!((new_rsp as int) <= (a as int) && (a as int) < (new_rsp as int) + 8));
                     assert(rel_pre_b.mem[a] == rel_step_b.mem[a]);
                     assert(false);
@@ -821,6 +821,7 @@ pub open spec fn spec_m3_callee_bind_default_ok(
     c_reg: MemRegionSpec,
     bind: CalleeRegionBind,
     env: PubEnv,
+    single_trace: bool,
 ) -> bool {
     let env_cal = spec_subst_env(caller_nodes, callee_var_subst, env);
     let cb = spec_region_base(callee_nodes, c_reg, env_cal);
@@ -845,7 +846,7 @@ pub open spec fn spec_m3_callee_bind_default_ok(
                         None => false,
                     }))
         ))
-        && (spec_region_is_writable(c_reg.kind) && spec_region_default_is_pub(h_reg.default_class, h_off)
+        && (!single_trace && spec_region_is_writable(c_reg.kind) && spec_region_default_is_pub(h_reg.default_class, h_off)
             ==> spec_region_default_is_pub(c_reg.default_class, c_off))
     })
 }
@@ -1207,6 +1208,7 @@ fn check_m3_single_callee_region_bind_exec(
     caller_ov_len: usize,
     pub_ranges: &[PubMemRange; MAX_PUB_RANGES],
     pr_len: usize,
+    single_trace: bool,
 ) -> (ok: bool)
     requires
         spec_nodes_wf(caller_nodes@, caller_num_vars as int),
@@ -1262,12 +1264,64 @@ fn check_m3_single_callee_region_bind_exec(
                         c_reg,
                         bind,
                         env,
+                        single_trace,
                     )
                 ))
         ),
 {
     match rb_opt {
         None => {
+            if single_trace
+                && region_uses_overrides_exec(c_reg.kind)
+                && region_is_writable_exec(c_reg.kind)
+                && matches!(c_reg.default_class, RegionDefault::Secret)
+            {
+                let hr = bind.caller_region_idx as usize;
+                if hr >= caller_regions.len() {
+                    return false;
+                }
+                let h_reg = caller_regions[hr];
+                if !region_uses_overrides_exec(h_reg.kind) || c_reg.is_dma || h_reg.is_dma {
+                    return false;
+                }
+                let h_reg_sec = MemRegionSpec { default_class: RegionDefault::Secret, ..h_reg };
+                let single_h: [MemRegionSpec; 1] = [h_reg_sec];
+                let bind_0 = CalleeRegionBind { caller_region_idx: 0, ..bind };
+                let empty_ovs: &[TrackedMemByte] = &[];
+                proof {
+                    assert(spec_region_wf(caller_regions@[hr as int], caller_nodes@.len() as int));
+                    assert(spec_regions_wf(single_h@, caller_nodes@.len() as int));
+                    assert(spec_overrides_wf(empty_ovs@, 1, caller_nodes@.len() as int));
+                }
+                if !check_single_callee_region_bind(
+                    caller_nodes, caller_num_vars, &single_h, caller_steps, rdata_base, rdata,
+                    callee_nodes, callee_len, callee_num_vars, callee_var_subst, callee_node_map,
+                    c_reg, bind_0, fallthrough, empty_ovs, 0,
+                ) {
+                    return false;
+                }
+                proof {
+                    let vs = callee_var_subst@.subrange(0, callee_num_vars as int);
+                    let ov_sub = caller_ovs@.subrange(0, caller_ov_len as int);
+                    let prs = pub_ranges@.subrange(0, pr_len as int);
+                    assert(spec_callee_region_kind_ok(c_reg, h_reg, bind, fallthrough, ov_sub));
+                    assert forall|env: PubEnv|
+                        spec_steps_hold_prefix(caller_nodes@, caller_steps@, caller_steps@.len() as int, env)
+                            && #[trigger] spec_regions_env_valid(caller_nodes@, caller_regions@, rdata_base, rdata@, env)
+                        implies (
+                            spec_callee_bind_geom_ok(caller_nodes@, caller_regions@, callee_nodes@, vs, c_reg, bind, env)
+                            && spec_m3_callee_bind_default_ok(
+                                caller_nodes@, caller_regions@, ov_sub, prs, callee_nodes@, vs, c_reg, bind, env, single_trace,
+                            )
+                        )
+                    by {
+                        assert(single_h@[0] == h_reg_sec);
+                        assert(spec_regions_env_valid(caller_nodes@, single_h@, rdata_base, rdata@, env));
+                        assert(spec_callee_bind_geom_ok(caller_nodes@, single_h@, callee_nodes@, vs, c_reg, bind_0, env));
+                    };
+                }
+                return true;
+            }
             if !check_single_callee_region_bind(
                 caller_nodes, caller_num_vars, caller_regions, caller_steps, rdata_base, rdata,
                 callee_nodes, callee_len, callee_num_vars, callee_var_subst, callee_node_map,
@@ -1283,7 +1337,7 @@ fn check_m3_single_callee_region_bind_exec(
                     spec_steps_hold_prefix(caller_nodes@, caller_steps@, caller_steps@.len() as int, env)
                         && #[trigger] spec_regions_env_valid(caller_nodes@, caller_regions@, rdata_base, rdata@, env)
                     implies spec_m3_callee_bind_default_ok(
-                        caller_nodes@, caller_regions@, ov_sub, prs, callee_nodes@, vs, c_reg, bind, env,
+                        caller_nodes@, caller_regions@, ov_sub, prs, callee_nodes@, vs, c_reg, bind, env, single_trace,
                     )
                 by {
                     assert(spec_callee_bind_default_ok(caller_nodes@, caller_regions@, ov_sub, callee_nodes@, vs, c_reg, bind, env));
@@ -1349,7 +1403,7 @@ fn check_m3_single_callee_region_bind_exec(
                         implies (
                             spec_callee_bind_geom_ok(caller_nodes@, caller_regions@, callee_nodes@, vs, c_reg, bind, env)
                             && spec_m3_callee_bind_default_ok(
-                                caller_nodes@, caller_regions@, ov_sub, prs, callee_nodes@, vs, c_reg, bind, env,
+                                caller_nodes@, caller_regions@, ov_sub, prs, callee_nodes@, vs, c_reg, bind, env, single_trace,
                             )
                         )
                     by {
@@ -1466,7 +1520,7 @@ fn check_m3_single_callee_region_bind_exec(
                     implies (
                         spec_callee_bind_geom_ok(caller_nodes@, caller_regions@, callee_nodes@, vs, c_reg, bind, env)
                         && spec_m3_callee_bind_default_ok(
-                            caller_nodes@, caller_regions@, ov_sub, prs, callee_nodes@, vs, c_reg, bind, env,
+                            caller_nodes@, caller_regions@, ov_sub, prs, callee_nodes@, vs, c_reg, bind, env, single_trace,
                         )
                     )
                 by {
@@ -1556,6 +1610,7 @@ fn check_m3_all_callee_region_binds_exec(
     caller_ov_len: usize,
     pub_ranges: &[PubMemRange; MAX_PUB_RANGES],
     pr_len: usize,
+    single_trace: bool,
 ) -> (ok: bool)
     requires
         spec_nodes_wf(caller_nodes@, caller_num_vars as int),
@@ -1615,6 +1670,7 @@ fn check_m3_all_callee_region_binds_exec(
                         callee_regions@[cr],
                         binds@[cr],
                         env,
+                        single_trace,
                     )
                 ))
         ),
@@ -1685,6 +1741,7 @@ fn check_m3_all_callee_region_binds_exec(
                         callee_regions@[k],
                         binds@[k],
                         env,
+                        single_trace,
                     )
                 ),
         decreases callee_regions@.len() - cr,
@@ -1697,7 +1754,7 @@ fn check_m3_all_callee_region_binds_exec(
             caller_nodes, caller_num_vars, caller_regions, caller_steps, rdata_base, rdata,
             callee_nodes, callee_len, callee_num_vars, callee_var_subst, callee_node_map,
             callee_regions[cr], binds[cr], rb_opt, fallthrough, caller_ovs, caller_ov_len,
-            pub_ranges, pr_len,
+            pub_ranges, pr_len, single_trace,
         ) {
             return false;
         }
@@ -1790,6 +1847,13 @@ fn check_m3_entry_range_binds_exec(
         return false;
     }
     let cal_efn = callee.entry_func_node_len as usize;
+    if callee.uses_simd {
+        if m3_callee.entry_pub_ranges.len() > 0
+            || (m3_callee.blocks.len() > 0 && m3_callee.blocks[0].entry_pub_ranges.len() > 0)
+        {
+            return false;
+        }
+    }
     let ghost csub = callee.func_nodes@.subrange(0, cal_efn as int);
     let ghost nm = cc.callee_node_map@.subrange(0, cal_efn as int);
     let ghost post_push_ovs = caller_ovs@.subrange(0, post_push_ov_len as int);
@@ -2037,6 +2101,7 @@ proof fn lemma_m3_term_call_entry_single_addr_matches(
     s1_m: SpecConcreteState,
     s2_m: SpecConcreteState,
     a: u64,
+    single_trace: bool,
 )
     requires
         spec_func_wf(callee, rdata_base, rdata),
@@ -2067,7 +2132,7 @@ proof fn lemma_m3_term_call_entry_single_addr_matches(
             )
             && spec_m3_callee_bind_default_ok(
                 caller_nodes, caller_regions, post_push_ovs, caller_prs,
-                callee.func_nodes@, vs_entry, callee.regions@[cr], binds[cr], env_pp,
+                callee.func_nodes@, vs_entry, callee.regions@[cr], binds[cr], env_pp, single_trace,
             )
         ),
         forall|cr: u8, off: int|
@@ -2123,8 +2188,8 @@ proof fn lemma_m3_term_call_entry_single_addr_matches(
             let rel_cal_in_w = spec_with_pub_ranges(callee.func_nodes@, callee.regions@, callee_entry_prs, env_cal, spec_func_entry_rel(callee, env_cal));
             s1_m.mem_dma[a] == rel_cal_in_w.mem_dma[a]
                 && s2_m.mem_dma[a] == rel_cal_in_w.mem_dma[a]
-                && sec_byte_matches(rel_cal_in_w.mem[a], s1_m.regs, s1_m.mem[a])
-                && sec_byte_matches(rel_cal_in_w.mem[a], s2_m.regs, s2_m.mem[a])
+                && sec_byte_matches(rel_cal_in_w.mem[a], spec_callee_param_env(callee, s1_m), s1_m.mem[a])
+                && sec_byte_matches(rel_cal_in_w.mem[a], spec_callee_param_env(callee, s2_m), s2_m.mem[a])
         }),
 {
     let cal_efn = callee.entry_func_node_len as usize;
@@ -2159,7 +2224,7 @@ proof fn lemma_m3_term_call_entry_single_addr_matches(
     let h_reg = caller_regions[hr];
     assert(spec_callee_bind_geom_ok(caller_nodes, caller_regions, callee.func_nodes@, vs_entry, c_reg, bind, env_pp));
     assert(spec_m3_callee_bind_default_ok(
-        caller_nodes, caller_regions, post_push_ovs, caller_prs, callee.func_nodes@, vs_entry, c_reg, bind, env_pp,
+        caller_nodes, caller_regions, post_push_ovs, caller_prs, callee.func_nodes@, vs_entry, c_reg, bind, env_pp, single_trace,
     ));
     assert(spec_callee_region_kind_ok(c_reg, h_reg, bind, fallthrough, post_push_ovs));
     let hb = spec_region_base(caller_nodes, h_reg, env_pp);
@@ -2435,10 +2500,105 @@ pub(crate) open spec fn spec_m3_term_call_entry_ok(
         && spec_func_entry_rel(callee, env_cal_base).mem_writable == rel_cal_in.mem_writable
         && spec_perm_substate(s1_cal_in, s1_m)
         && spec_perm_substate(s2_cal_in, s2_m)
-        && rel_matches(rel_cal_in, s1_m.regs, s1_cal_in)
-        && rel_matches(rel_cal_in, s2_m.regs, s2_cal_in)
+        && rel_matches(rel_cal_in, spec_callee_param_env(callee, s1_m), s1_cal_in)
+        && rel_matches(rel_cal_in, spec_callee_param_env(callee, s2_m), s2_cal_in)
         && spec_region_invs_hold(callee.blocks@[0].nodes@, callee.regions@, callee.region_invs@, env_cal, s1_cal_in)
         && spec_region_invs_hold(callee.blocks@[0].nodes@, callee.regions@, callee.region_invs@, env_cal, s2_cal_in)
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_simd_callee_entry_rel_eq(
+    callee: FuncCert<'_>,
+    m3_callee: Option<M3FuncCert<'_>>,
+    rdata_base: u64,
+    rdata: Seq<u8>,
+    env_cal: PubEnv,
+)
+    requires
+        callee.uses_simd,
+        spec_func_wf(callee, rdata_base, rdata),
+        spec_m3_func_opt_wf(callee, m3_callee),
+        env_cal.vars.len() >= (callee.num_func_vars as nat),
+        spec_regions_env_valid(callee.func_nodes@, callee.regions@, rdata_base, rdata, env_cal),
+        match m3_callee {
+            Some(mc) => mc.entry_pub_ranges@.len() == 0 && mc.blocks@[0].entry_pub_ranges@.len() == 0,
+            None => true,
+        },
+    ensures
+        spec_eff_m3_block_entry_rel(callee, callee.blocks@[0], m3_callee, 0, env_cal)
+            == (SpecRelState { irq_handler_rip: None, ..spec_eff_m3_func_entry_rel(callee, m3_callee, env_cal) }),
+{
+    let rel_cal_in = spec_eff_m3_block_entry_rel(callee, callee.blocks@[0], m3_callee, 0, env_cal);
+    let y0 = callee.block_entry_ymms@[0].bytes@;
+    assert(crate::symbolic::simd::spec_simd_entry_ymm_ok(y0));
+    assert(crate::symbolic::simd::spec_instantiate_ymm(callee.blocks@[0].nodes@, y0, env_cal)
+        =~= crate::symbolic::simd::spec_instantiate_ymm(callee.func_nodes@, y0, env_cal)) by {
+        assert forall|i: int| 0 <= i < 512 implies
+            #[trigger] crate::symbolic::simd::spec_instantiate_ymm(callee.blocks@[0].nodes@, y0, env_cal)[i]
+                == crate::symbolic::simd::spec_instantiate_ymm(callee.func_nodes@, y0, env_cal)[i]
+        by {
+            match y0[i] {
+                AbsByte::Const(_) | AbsByte::Secret | AbsByte::Param(_) | AbsByte::CallerXmm(_) => {}
+                AbsByte::PubExpr { .. } => { assert(false); }
+            }
+        };
+    };
+    if let Some(mc) = m3_callee {
+        assert(spec_m3_block_entry_rel(callee, callee.blocks@[0], mc.blocks@[0], env_cal)
+            == spec_block_entry_rel(callee, callee.blocks@[0], env_cal));
+        assert(spec_m3_func_entry_rel(callee, mc, env_cal) == spec_func_entry_rel(callee, env_cal));
+    }
+    lemma_func_entry_eq_block0_entry(callee, rdata_base, rdata, env_cal);
+    let r_b0 = spec_block_entry_rel(callee, callee.blocks@[0], env_cal);
+    let r_fn = spec_func_entry_rel(callee, env_cal);
+    let r_eff = spec_eff_m3_func_entry_rel(callee, m3_callee, env_cal);
+    assert(rel_cal_in.ymm == r_eff.ymm);
+    assert(rel_cal_in.regs == r_b0.regs && r_b0.regs == r_fn.regs);
+    assert(rel_cal_in.flags == r_b0.flags && r_b0.flags == r_fn.flags);
+    assert(rel_cal_in.if_flag == r_b0.if_flag && r_b0.if_flag == r_fn.if_flag);
+    assert(rel_cal_in.rip == r_b0.rip && r_b0.rip == r_fn.rip);
+    assert(rel_cal_in.irq_handler_rip.is_none());
+    assert(rel_cal_in.mem_readable == r_b0.mem_readable && r_b0.mem_readable == r_fn.mem_readable);
+    assert(rel_cal_in.mem_writable == r_b0.mem_writable && r_b0.mem_writable == r_fn.mem_writable);
+    assert(rel_cal_in.mem_sink == r_b0.mem_sink && r_b0.mem_sink == r_fn.mem_sink);
+    assert(rel_cal_in.mem_dma == r_b0.mem_dma && r_b0.mem_dma == r_fn.mem_dma);
+    assert(rel_cal_in.mem == r_b0.mem && r_b0.mem == r_fn.mem);
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_simd_callee_entry_matches_ymm(
+    callee: FuncCert<'_>,
+    m3_callee: Option<M3FuncCert<'_>>,
+    env_cal: PubEnv,
+    s_m: SpecConcreteState,
+)
+    requires
+        callee.uses_simd,
+        callee.blocks@.len() > 0,
+        callee.block_entry_ymms@.len() == callee.blocks@.len(),
+        crate::symbolic::simd::spec_simd_entry_ymm_ok(callee.block_entry_ymms@[0].bytes@),
+        s_m.regs.len() == 128,
+        s_m.ymm.len() == 512,
+    ensures
+        crate::isa::simd::spec_rel_matches_ymm(
+            spec_eff_m3_block_entry_rel(callee, callee.blocks@[0], m3_callee, 0, env_cal).ymm,
+            s_m.ymm,
+            spec_callee_param_env(callee, s_m),
+        ),
+{
+    let y0 = callee.block_entry_ymms@[0].bytes@;
+    let ry = crate::symbolic::simd::spec_instantiate_ymm(callee.blocks@[0].nodes@, y0, env_cal);
+    let pe = spec_callee_param_env(callee, s_m);
+    assert(spec_eff_m3_block_entry_rel(callee, callee.blocks@[0], m3_callee, 0, env_cal).ymm == Some(ry));
+    assert forall|i: int| 0 <= i < 512 implies sec_byte_matches(#[trigger] ry[i], pe, s_m.ymm[i]) by {
+        if 192 <= i && i < 512 && (i % 32) < 16 {
+            let xs: int = ((i / 32) - 6) * 16 + (i % 32);
+            assert(y0[i] == AbsByte::CallerXmm(xs as u8));
+            assert(pe[128 + xs] == s_m.ymm[i]);
+        } else {
+            assert(y0[i] == AbsByte::Secret);
+        }
+    };
 }
 
 #[verifier::spinoff_prover]
@@ -2458,6 +2618,7 @@ pub(crate) fn check_m3_term_call_callee_entry_exec(
     fallthrough: u64,
     cc: &CallCert<'_>,
     m3_cc: &M3CallCert<'_>,
+    single_trace: bool,
 ) -> (ok: bool)
     requires
         spec_func_wf(*func, rdata_base, rdata@),
@@ -2501,7 +2662,7 @@ pub(crate) fn check_m3_term_call_callee_entry_exec(
                         block.nodes@, func.regions@, caller_ovs@.subrange(0, post_push_ov_len as int),
                         pub_ranges@.subrange(0, pr_len as int),
                         callee.func_nodes@, cc.callee_var_subst@,
-                        callee.regions@[cr], cc.region_binds@[cr], env,
+                        callee.regions@[cr], cc.region_binds@[cr], env, single_trace,
                     )
                 ))
             && spec_caller_invs_preserved_across_callee(
@@ -2544,6 +2705,15 @@ pub(crate) fn check_m3_term_call_callee_entry_exec(
     let num_vars = block.num_vars;
     let steps = block.steps;
     let cal_efn = callee.entry_func_node_len as usize;
+    if callee.uses_simd {
+        if let Some(mc) = m3_callee {
+            if mc.entry_pub_ranges.len() > 0
+                || (mc.blocks.len() > 0 && mc.blocks[0].entry_pub_ranges.len() > 0)
+            {
+                return false;
+            }
+        }
+    }
     proof {
         lemma_regions_wf_monotone(func.regions@, func.entry_func_node_len as int, nodes@.len() as int);
     }
@@ -2585,7 +2755,7 @@ pub(crate) fn check_m3_term_call_callee_entry_exec(
         nodes, num_vars, func.regions, steps, rdata_base, rdata,
         callee.func_nodes, cal_efn, callee.num_func_vars, callee.regions,
         cc.callee_var_subst, cc.callee_node_map, cc.region_binds, m3_cc.region_pub_binds,
-        fallthrough, caller_ovs, post_push_ov_len, pub_ranges, pr_len,
+        fallthrough, caller_ovs, post_push_ov_len, pub_ranges, pr_len, single_trace,
     ) {
         return false;
     }
@@ -2752,6 +2922,9 @@ pub(crate) fn check_m3_term_call_callee_entry_exec(
             assert(rel_cal_base_b.mem_writable =~= rel_cal_in_b.mem_writable);
 
             let rel_cal_in = spec_eff_m3_block_entry_rel(*callee, callee.blocks@[0], spec_m3_func_opt_of_ref(m3_callee), 0, env_cal);
+            if callee.uses_simd {
+                lemma_simd_callee_entry_rel_eq(*callee, spec_m3_func_opt_of_ref(m3_callee), rdata_base, rdata@, env_cal);
+            }
             assert(rel_cal_in == (SpecRelState { irq_handler_rip: None, ..spec_eff_m3_func_entry_rel(*callee, spec_m3_func_opt_of_ref(m3_callee), env_cal) }));
             let c1_in = SpecConcreteState {
                 mem_readable: rel_cal_in.mem_readable,
@@ -2854,8 +3027,8 @@ pub(crate) fn check_m3_term_call_callee_entry_exec(
             assert forall|a: u64| #[trigger] rel_cal_in.mem_readable[a] implies (
                 c1_in.mem_dma[a] == rel_cal_in.mem_dma[a]
                 && c2_in.mem_dma[a] == rel_cal_in.mem_dma[a]
-                && sec_byte_matches(rel_cal_in.mem[a], s1_m.regs, c1_in.mem[a])
-                && sec_byte_matches(rel_cal_in.mem[a], s2_m.regs, c2_in.mem[a])
+                && sec_byte_matches(rel_cal_in.mem[a], spec_callee_param_env(*callee, s1_m), c1_in.mem[a])
+                && sec_byte_matches(rel_cal_in.mem[a], spec_callee_param_env(*callee, s2_m), c2_in.mem[a])
             ) by {
                 if m3_callee.is_none() {
                     reveal(spec_addr_in_pub_ranges);
@@ -2867,23 +3040,29 @@ pub(crate) fn check_m3_term_call_callee_entry_exec(
                 lemma_m3_term_call_entry_single_addr_matches(
                     nodes@, func.regions@, rdata_base, rdata@, *callee, spec_eff_m3_func_entry_prs(spec_m3_func_opt_of_ref(m3_callee)), vs_entry, cc.region_binds@,
                     fallthrough, *post_push_core, post_push_ovs, prs, env_pp, env_cal_base, env_cal,
-                    param_env1, param_env2, s1_m, s2_m, a,
+                    param_env1, param_env2, s1_m, s2_m, a, single_trace,
                 );
             };
 
+            let pe_cal1 = spec_callee_param_env(*callee, s1_m);
+            let pe_cal2 = spec_callee_param_env(*callee, s2_m);
             assert forall|i: int| 0 <= i < 128 implies (
-                sec_byte_matches(#[trigger] rel_cal_in.regs[i], s1_m.regs, c1_in.regs[i])
-                && sec_byte_matches(rel_cal_in.regs[i], s2_m.regs, c2_in.regs[i])
+                sec_byte_matches(#[trigger] rel_cal_in.regs[i], pe_cal1, c1_in.regs[i])
+                && sec_byte_matches(rel_cal_in.regs[i], pe_cal2, c2_in.regs[i])
             ) by {
                 assert(rel_cal_in.regs[i] == rel_cal_base_b.regs[i]);
                 assert(sec_byte_matches(rel_pp_b.regs[i], param_env1, s1_m.regs[i]));
                 assert(sec_byte_matches(rel_pp_b.regs[i], param_env2, s2_m.regs[i]));
             };
+            if callee.uses_simd {
+                lemma_simd_callee_entry_matches_ymm(*callee, spec_m3_func_opt_of_ref(m3_callee), env_cal, s1_m);
+                lemma_simd_callee_entry_matches_ymm(*callee, spec_m3_func_opt_of_ref(m3_callee), env_cal, s2_m);
+            }
             assert(rel_flags_subsumes(rel_cal_base_b.flags, rel_pp_b.flags));
             assert(sec_bit_subsumes(rel_cal_base_b.if_flag, rel_pp_b.if_flag));
             assert(rel_cal_in.flags == rel_cal_base_b.flags && rel_cal_in.if_flag == rel_cal_base_b.if_flag);
-            assert(rel_matches(rel_cal_in, s1_m.regs, c1_in));
-            assert(rel_matches(rel_cal_in, s2_m.regs, c2_in));
+            assert(rel_matches(rel_cal_in, pe_cal1, c1_in));
+            assert(rel_matches(rel_cal_in, pe_cal2, c2_in));
 
             assert(spec_func_region_invs_hold(*callee, env_cal_base, s1_m));
             assert(spec_func_region_invs_hold(*callee, env_cal_base, s2_m));

@@ -70,9 +70,15 @@ pub(crate) fn qemu(opts: &Opts) -> Result {
     } else {
         "virtio-net-pci,netdev=n0"
     };
+    let cpu_model = if opts.scalar_cpu {
+        "qemu64,+rdrand,+rdseed,+smep,+smap"
+    } else {
+        "Broadwell,+rdrand,+rdseed,+smep,+smap"
+    };
     if !opts.test {
-        let mut c = qemu_base_command_with_net_device(
+        let mut c = qemu_base_command_with_cpu_and_net_device(
             &disk_raw,
+            cpu_model,
             "user,id=n0,hostfwd=tcp:127.0.0.1:18080-:80,hostfwd=tcp:127.0.0.1:18443-:443",
             virtio_dev,
         )?;
@@ -97,7 +103,8 @@ pub(crate) fn qemu(opts: &Opts) -> Result {
             "xtask: QEMU boot test passed",
         )
     };
-    let kernel_output = run_qemu_test_disk_with_device(&disk_raw, &log, virtio_dev)?;
+    let kernel_output =
+        run_qemu_test_disk_with_cpu_and_device(&disk_raw, cpu_model, &log, virtio_dev)?;
     assert_qemu_selftest_markers(&kernel_output, expected_marker, &log)?;
     eprint!("{kernel_output}");
     eprintln!("{pass_msg}");
@@ -113,19 +120,24 @@ pub(crate) fn qemu_base_command_with_net_device(
     netdev: &str,
     virtio_net_device: &str,
 ) -> Result<Command> {
+    qemu_base_command_with_cpu_and_net_device(
+        disk_raw,
+        "Broadwell,+rdrand,+rdseed,+smep,+smap",
+        netdev,
+        virtio_net_device,
+    )
+}
+
+pub(crate) fn qemu_base_command_with_cpu_and_net_device(
+    disk_raw: &Path,
+    cpu_model: &str,
+    netdev: &str,
+    virtio_net_device: &str,
+) -> Result<Command> {
     let ovmf = find_ovmf()?;
     let mut c = Command::new("qemu-system-x86_64");
     c.args([
-        "-machine",
-        "q35",
-        "-cpu",
-        "qemu64,+rdrand,+rdseed,+smep,+smap",
-        "-m",
-        "256M",
-        "-display",
-        "none",
-        "-serial",
-        "stdio",
+        "-machine", "q35", "-cpu", cpu_model, "-m", "256M", "-display", "none", "-serial", "stdio",
     ])
     .args(["-no-reboot"])
     .args(["-netdev", netdev, "-device", virtio_net_device])
@@ -151,7 +163,26 @@ pub(crate) fn run_qemu_test_disk_with_device(
     log: &Path,
     virtio_net_device: &str,
 ) -> Result<String> {
-    let mut c = qemu_base_command_with_net_device(disk_raw, "user,id=n0", virtio_net_device)?;
+    run_qemu_test_disk_with_cpu_and_device(
+        disk_raw,
+        "Broadwell,+rdrand,+rdseed,+smep,+smap",
+        log,
+        virtio_net_device,
+    )
+}
+
+pub(crate) fn run_qemu_test_disk_with_cpu_and_device(
+    disk_raw: &Path,
+    cpu_model: &str,
+    log: &Path,
+    virtio_net_device: &str,
+) -> Result<String> {
+    let mut c = qemu_base_command_with_cpu_and_net_device(
+        disk_raw,
+        cpu_model,
+        "user,id=n0",
+        virtio_net_device,
+    )?;
     eprintln!("xtask: $ {}", format_command_redacted(&c));
     let log_file = fs::File::create(log).map_err(|e| e.to_string())?;
     let mut child = c

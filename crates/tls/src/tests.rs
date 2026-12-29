@@ -4763,3 +4763,306 @@ fn fast_key_erasure_drbg_countdown_counter_carry_and_zeroize() {
     assert_eq!(d._pad, 0);
     assert!(!d.is_seeded());
 }
+
+#[test]
+fn simd_aead_kats_and_differential_lengths() {
+    use crate::aead::{
+        aes128_ctr_xor, aes128_expand_key, chacha20_xor, ghash_update_padded, poly1305_blocks,
+        poly1305_finalize, poly1305_mac, read_u64_be, write_u64_be,
+    };
+    use crate::primitives::{
+        SIMD_CAP_AESNI_PCLMUL, SIMD_CAP_AVX2, SIMD_CAP_BMI2_ADX, SIMD_CAP_PROBED,
+        set_tls_simd_caps, tls_simd_caps,
+    };
+    use crate::simd_aead::{
+        aes128_ctr_xor_aesni, aes128_expand_key_aesni, chacha20_xor_avx2,
+        ghash_update_padded_pclmul, poly1305_blocks_fast_x86,
+    };
+
+    let prev_caps = tls_simd_caps();
+    let all_caps = SIMD_CAP_PROBED | SIMD_CAP_BMI2_ADX | SIMD_CAP_AESNI_PCLMUL | SIMD_CAP_AVX2;
+
+    // 1. FIPS 197 AES-128 key expansion KAT (first & last round keys)
+    let fips_key: [u8; 16] = [
+        0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f,
+        0x3c,
+    ];
+    let rk_scalar = aes128_expand_key(&fips_key);
+    let mut rk_simd = [0u8; 176];
+    aes128_expand_key_aesni(&fips_key, &mut rk_simd);
+    assert_eq!(rk_simd, rk_scalar);
+    assert_eq!(
+        &rk_simd[160..176],
+        &[
+            0xd0, 0x14, 0xf9, 0xa8, 0xc9, 0xee, 0x25, 0x89, 0xe1, 0x3f, 0x0c, 0xc8, 0xb6, 0x63,
+            0x0c, 0xa6,
+        ]
+    );
+
+    // 2. NIST SP 800-38D AES-128-GCM Test Cases 1, 2, 3, and 4
+    let tc1_tag: [u8; 16] = [
+        0x58, 0xe2, 0xfc, 0xce, 0xfa, 0x7e, 0x30, 0x61, 0x36, 0x7f, 0x1d, 0x57, 0xa4, 0xe7, 0x45,
+        0x5a,
+    ];
+    let tc4_key: [u8; 16] = [
+        0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c, 0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83,
+        0x08,
+    ];
+    let tc4_iv: [u8; 12] = [
+        0xca, 0xfe, 0xba, 0xbe, 0xfa, 0xce, 0xdb, 0xad, 0xde, 0xca, 0xf8, 0x88,
+    ];
+    let tc4_aad: [u8; 20] = [
+        0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef, 0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe,
+        0xef, 0xab, 0xad, 0xda, 0xd2,
+    ];
+    let tc4_pt: [u8; 60] = [
+        0xd9, 0x31, 0x32, 0x25, 0xf8, 0x84, 0x06, 0xe5, 0xa5, 0x59, 0x09, 0xc5, 0xaf, 0xf5, 0x26,
+        0x9a, 0x86, 0xa7, 0xa9, 0x53, 0x15, 0x34, 0xf7, 0xda, 0x2e, 0x4c, 0x30, 0x3d, 0x8a, 0x31,
+        0x8a, 0x72, 0x1c, 0x3c, 0x0c, 0x95, 0x95, 0x68, 0x09, 0x53, 0x2f, 0xcf, 0x0e, 0x24, 0x49,
+        0xa6, 0xb5, 0x25, 0xb1, 0x6a, 0xed, 0xf5, 0xaa, 0x0d, 0xe6, 0x57, 0xba, 0x63, 0x7b, 0x39,
+    ];
+    let tc4_ct: [u8; 60] = [
+        0x42, 0x83, 0x1e, 0xc2, 0x21, 0x77, 0x74, 0x24, 0x4b, 0x72, 0x21, 0xb7, 0x84, 0xd0, 0xd4,
+        0x9c, 0xe3, 0xaa, 0x21, 0x2f, 0x2c, 0x02, 0xa4, 0xe0, 0x35, 0xc1, 0x7e, 0x23, 0x29, 0xac,
+        0xa1, 0x2e, 0x21, 0xd5, 0x14, 0xb2, 0x54, 0x66, 0x93, 0x1c, 0x7d, 0x8f, 0x6a, 0x5a, 0xac,
+        0x84, 0xaa, 0x05, 0x1b, 0xa3, 0x0b, 0x39, 0x6a, 0x0a, 0xac, 0x97, 0x3d, 0x58, 0xe0, 0x91,
+    ];
+    let tc4_tag: [u8; 16] = [
+        0x5b, 0xc9, 0x4f, 0xbc, 0x32, 0x21, 0xa5, 0xdb, 0x94, 0xfa, 0xe9, 0x5a, 0xe7, 0x12, 0x1a,
+        0x47,
+    ];
+    for &caps in &[0u64, all_caps] {
+        set_tls_simd_caps(caps);
+        let mut out1 = [0u8; 16];
+        assert_eq!(
+            aes128_gcm_encrypt(&[0u8; 16], &[0u8; 12], &[], &[], &mut out1),
+            16
+        );
+        assert_eq!(out1, tc1_tag);
+
+        let mut out4 = [0u8; 76];
+        assert_eq!(
+            aes128_gcm_encrypt(&tc4_key, &tc4_iv, &tc4_aad, &tc4_pt, &mut out4),
+            76
+        );
+        assert_eq!(&out4[..60], &tc4_ct);
+        assert_eq!(&out4[60..76], &tc4_tag);
+        let mut dec4 = [0u8; 60];
+        assert_eq!(
+            aes128_gcm_decrypt(&tc4_key, &tc4_iv, &tc4_aad, &out4, &mut dec4),
+            Some(60)
+        );
+        assert_eq!(dec4, tc4_pt);
+    }
+
+    // 3. RFC 8439 §2.5.2 Poly1305 test vector
+    let poly_key: [u8; 32] = [
+        0x85, 0xd6, 0xbe, 0x78, 0x57, 0x55, 0x6d, 0x33, 0x7f, 0x44, 0x52, 0xfe, 0x42, 0xd5, 0x06,
+        0xa8, 0x01, 0x03, 0x80, 0x8a, 0xfb, 0x0d, 0xb2, 0xfd, 0x4a, 0xbf, 0xf6, 0xaf, 0x41, 0x49,
+        0xf5, 0x1b,
+    ];
+    let poly_msg = b"Cryptographic Forum Research Group";
+    let poly_tag: [u8; 16] = [
+        0xa8, 0x06, 0x1d, 0xc1, 0x30, 0x51, 0x36, 0xc6, 0xc2, 0x2b, 0x8b, 0xaf, 0x0c, 0x01, 0x27,
+        0xa9,
+    ];
+    assert_eq!(poly1305_mac(poly_msg, &poly_key), poly_tag);
+
+    // 4. Differential sweep across block boundaries (0..=2048)
+    let lens = [
+        0usize, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 511, 512, 513, 1165, 1405, 2048,
+    ];
+    let mut pt = [0u8; 2048];
+    for (i, b) in pt.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(37).wrapping_add(13)) as u8;
+    }
+    let cc_key = [0x42u8; 32];
+    let iv = [0x24u8; 12];
+    let h = [0x81u8; 16];
+    let r = [0x03ff_ffffu64; 5];
+    let mut buf_a = [0xa5u8; 2064];
+    let mut buf_b = [0xa5u8; 2064];
+    for &len in &lens {
+        aes128_ctr_xor(&rk_scalar, &iv, 0xffff_fffe, &pt[..len], &mut buf_a);
+        aes128_ctr_xor_aesni(&rk_simd, &iv, 0xffff_fffe, &pt[..len], &mut buf_b);
+        assert_eq!(buf_a[..len], buf_b[..len]);
+
+        let mut yh = 0x1122_3344_5566_7788u64;
+        let mut yl = 0x99aa_bbcc_ddee_ff00u64;
+        let mut st = [0u8; 16];
+        write_u64_be(&mut st, 0, yh);
+        write_u64_be(&mut st, 8, yl);
+        ghash_update_padded(
+            &mut yh,
+            &mut yl,
+            read_u64_be(&h, 0),
+            read_u64_be(&h, 8),
+            &pt[..len],
+        );
+        ghash_update_padded_pclmul(&h, &mut st, &pt[..len]);
+        assert_eq!(read_u64_be(&st, 0), yh);
+        assert_eq!(read_u64_be(&st, 8), yl);
+
+        chacha20_xor(&cc_key, 0xffff_fff9, &iv, &pt[..len], &mut buf_a);
+        chacha20_xor_avx2(&cc_key, 0xffff_fff9, &iv, &pt[..len], &mut buf_b);
+        assert_eq!(buf_a[..len], buf_b[..len]);
+
+        let mut h_sc = [0x07ff_ffffu64; 5];
+        let mut h_fa = [0x07ff_ffffu64; 5];
+        poly1305_blocks(&mut h_sc, &r, &pt[..len], 0x0100_0000);
+        poly1305_blocks_fast_x86(&mut h_fa, &r, &pt[..len], 0x0100_0000);
+        assert!(h_fa.iter().all(|&x| x < 0x0400_0000));
+        assert_eq!(
+            poly1305_finalize(&h_sc, 11, 22, 33, 44),
+            poly1305_finalize(&h_fa, 11, 22, 33, 44)
+        );
+    }
+
+    set_tls_simd_caps(prev_caps);
+}
+
+#[test]
+fn test_hs_simd_kats_and_diff() {
+    use crate::keccak::{keccak_f1600, keccak_f1600_x4};
+    use crate::mlkem::ntt::{inv_ntt, multiply_ntts_acc, ntt};
+    use crate::p384::{p384_ecdsa_sign_raw, p384_keygen_from_seed, p384_public_key_uncompressed};
+    use crate::primitives::{
+        SIMD_CAP_AESNI_PCLMUL, SIMD_CAP_AVX2, SIMD_CAP_BMI2_ADX, SIMD_CAP_PROBED,
+        set_tls_simd_caps, tls_simd_caps,
+    };
+    use crate::x25519::{fe_mul, fe_sq, fe_to_bytes, x25519, x25519_basepoint};
+
+    let prev_caps = tls_simd_caps();
+    let test_caps = SIMD_CAP_PROBED | SIMD_CAP_BMI2_ADX | SIMD_CAP_AESNI_PCLMUL | SIMD_CAP_AVX2;
+
+    // 1. X25519 RFC 7748 KAT + carry-wrap maximal-limb differential stress
+    let alice_priv: [u8; 32] = [
+        0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d, 0x3c, 0x16, 0xc1, 0x72, 0x51, 0xb2, 0x66,
+        0x45, 0xdf, 0x4c, 0x2f, 0x87, 0xeb, 0xc0, 0x99, 0x2a, 0xb1, 0x77, 0xfb, 0xa5, 0x1d, 0xb9,
+        0x2c, 0x2a,
+    ];
+    let bob_priv: [u8; 32] = [
+        0x5d, 0xab, 0x08, 0x7e, 0x62, 0x4a, 0x8a, 0x4b, 0x79, 0xe1, 0x7f, 0x8b, 0x83, 0x80, 0x0e,
+        0xe6, 0x6f, 0x3b, 0xb1, 0x29, 0x26, 0x18, 0xb6, 0xfd, 0x1c, 0x2f, 0x8b, 0x27, 0xff, 0x88,
+        0xe0, 0xeb,
+    ];
+    let expected_shared: [u8; 32] = [
+        0x4a, 0x5d, 0x9d, 0x5b, 0xa4, 0xce, 0x2d, 0xe1, 0x72, 0x8e, 0x3b, 0xf4, 0x80, 0x35, 0x0f,
+        0x25, 0xe0, 0x7e, 0x21, 0xc9, 0x47, 0xd1, 0x9e, 0x33, 0x76, 0xf0, 0x9b, 0x3c, 0x1e, 0x16,
+        0x17, 0x42,
+    ];
+    set_tls_simd_caps(test_caps);
+    let ap = x25519_basepoint(&alice_priv);
+    let bp = x25519_basepoint(&bob_priv);
+    assert_eq!(x25519(&alice_priv, &bp), expected_shared);
+    assert_eq!(x25519(&bob_priv, &ap), expected_shared);
+
+    let mut st = 0x1234_5678_9abc_def0u64;
+    let mut next_u64 = || {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        st
+    };
+    let max_fe = [0x001f_ffff_ffff_ffffu64; 5];
+    for idx in 0..258 {
+        let (a, b) = if idx == 0 {
+            (max_fe, max_fe)
+        } else if idx == 1 {
+            (
+                max_fe,
+                [
+                    0x001f_ffff_ffff_ffedu64,
+                    0x001f_ffff_ffff_ffffu64,
+                    0x001f_ffff_ffff_ffffu64,
+                    0x001f_ffff_ffff_ffffu64,
+                    0x001f_ffff_ffff_ffffu64,
+                ],
+            )
+        } else {
+            (
+                [
+                    next_u64() & 0x001f_ffff_ffff_ffff,
+                    next_u64() & 0x001f_ffff_ffff_ffff,
+                    next_u64() & 0x001f_ffff_ffff_ffff,
+                    next_u64() & 0x001f_ffff_ffff_ffff,
+                    next_u64() & 0x001f_ffff_ffff_ffff,
+                ],
+                [
+                    next_u64() & 0x001f_ffff_ffff_ffff,
+                    next_u64() & 0x001f_ffff_ffff_ffff,
+                    next_u64() & 0x001f_ffff_ffff_ffff,
+                    next_u64() & 0x001f_ffff_ffff_ffff,
+                    next_u64() & 0x001f_ffff_ffff_ffff,
+                ],
+            )
+        };
+        set_tls_simd_caps(test_caps);
+        let m_simd = fe_to_bytes(&fe_mul(&a, &b));
+        let s_simd = fe_to_bytes(&fe_sq(&a));
+        set_tls_simd_caps(0);
+        let m_sc = fe_to_bytes(&fe_mul(&a, &b));
+        let s_sc = fe_to_bytes(&fe_sq(&a));
+        assert_eq!(m_simd, m_sc);
+        assert_eq!(s_simd, s_sc);
+    }
+
+    // 2. P-384 pubkey + ECDSA sign differential check
+    let p384_priv = p384_keygen_from_seed(&[0x5au8; 48]);
+    let p384_msg = [0xa5u8; 48];
+    set_tls_simd_caps(test_caps);
+    let p_simd = p384_public_key_uncompressed(&p384_priv);
+    let sig_simd = p384_ecdsa_sign_raw(&p384_priv, &p384_msg);
+    set_tls_simd_caps(0);
+    let p_sc = p384_public_key_uncompressed(&p384_priv);
+    let sig_sc = p384_ecdsa_sign_raw(&p384_priv, &p384_msg);
+    assert_eq!(p_simd, p_sc);
+    assert_eq!(sig_simd, sig_sc);
+
+    // 3. ML-KEM-768 NTT / InvNTT / BaseMul differential check
+    let mut f_simd = [0u16; 256];
+    let mut g_simd = [0u16; 256];
+    for i in 0..256 {
+        f_simd[i] = ((i * 73 + 19) % 3329) as u16;
+        g_simd[i] = ((i * 131 + 7) % 3329) as u16;
+    }
+    let mut f_sc = f_simd;
+    let mut g_sc = g_simd;
+    let mut acc_simd = [0u16; 256];
+    let mut acc_sc = [0u16; 256];
+    set_tls_simd_caps(test_caps);
+    ntt(&mut f_simd);
+    ntt(&mut g_simd);
+    multiply_ntts_acc(&mut acc_simd, &f_simd, &g_simd);
+    let mut inv_simd = acc_simd;
+    inv_ntt(&mut inv_simd);
+    set_tls_simd_caps(0);
+    ntt(&mut f_sc);
+    ntt(&mut g_sc);
+    multiply_ntts_acc(&mut acc_sc, &f_sc, &g_sc);
+    let mut inv_sc = acc_sc;
+    inv_ntt(&mut inv_sc);
+    assert_eq!(f_simd, f_sc);
+    assert_eq!(acc_simd, acc_sc);
+    assert_eq!(inv_simd, inv_sc);
+
+    // 4. 4-way Keccak-f[1600] differential check
+    let mut k_simd = [[0u64; 25]; 4];
+    for lane in 0..4 {
+        for j in 0..25 {
+            k_simd[lane][j] =
+                ((lane as u64 + 1) << 56) ^ ((j as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        }
+    }
+    let mut k_sc = k_simd;
+    let mut ws = [[0u64; 25]; 8];
+    set_tls_simd_caps(test_caps);
+    keccak_f1600_x4(&mut k_simd, &mut ws);
+    for st in &mut k_sc {
+        keccak_f1600(st);
+    }
+    assert_eq!(k_simd, k_sc);
+    assert_eq!(ws, [[0u64; 25]; 8]);
+
+    set_tls_simd_caps(prev_caps);
+}

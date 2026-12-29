@@ -68,6 +68,9 @@ pub fn check_owned_bundle(
             exit_overrides: &f.exit_overrides,
             alt_exit: f.alt_exit.as_ref().map(OwnedAltExitSpec::as_cert_ref),
             blocks: blks,
+            uses_simd: f.uses_simd,
+            block_entry_ymms: &f.block_entry_ymms,
+            exit_ymm: f.exit_ymm,
         })
         .collect();
     let bundle = CertBundle {
@@ -116,6 +119,9 @@ pub fn check_owned_safety_bundle(
             exit_overrides: &f.exit_overrides,
             alt_exit: f.alt_exit.as_ref().map(OwnedAltExitSpec::as_cert_ref),
             blocks: blks,
+            uses_simd: f.uses_simd,
+            block_entry_ymms: &f.block_entry_ymms,
+            exit_ymm: f.exit_ymm,
         })
         .collect();
     let bundle = CertBundle {
@@ -170,6 +176,9 @@ pub fn diagnose_owned_bundle(
             exit_overrides: &f.exit_overrides,
             alt_exit: f.alt_exit.as_ref().map(OwnedAltExitSpec::as_cert_ref),
             blocks: blks,
+            uses_simd: f.uses_simd,
+            block_entry_ymms: &f.block_entry_ymms,
+            exit_ymm: f.exit_ymm,
         })
         .collect();
 
@@ -273,6 +282,7 @@ pub fn diagnose_owned_bundle(
                 return format!("func[{fi}] `{fname}` block[{bi}]: check_proof_steps failed");
             }
             let mut core = b.entry_core;
+            let mut ymm_opt = f.uses_simd.then(|| f.block_entry_ymms[bi]);
             let mut overrides = alloc_override_buf();
             let mut ov_len = b.entry_overrides.len();
             overrides[..ov_len].copy_from_slice(b.entry_overrides);
@@ -291,7 +301,45 @@ pub fn diagnose_owned_bundle(
                     region_invs: f.region_invs,
                 };
                 let mut bound_load: Option<FreshLoadBind> = None;
-                let step_ok = if is_ext_nonterm_inst(inst) {
+                let step_ok = if let Some(ymm) = ymm_opt.as_mut() {
+                    if let X86Inst::Simd(si) = inst {
+                        uws_x86_ct::symbolic::simd::step_sym_simd_inst(
+                            b.nodes,
+                            b.num_vars,
+                            f.regions,
+                            b.steps,
+                            rdata_base,
+                            rdata,
+                            &mut core,
+                            ymm,
+                            &mut overrides,
+                            &mut ov_len,
+                            bctx,
+                            &mut cur_var,
+                            si,
+                            inst_len as u64,
+                            hint,
+                        )
+                    } else {
+                        step_sym_inst(
+                            b.nodes,
+                            b.num_vars,
+                            f.regions,
+                            b.steps,
+                            rdata_base,
+                            rdata,
+                            &mut core,
+                            &mut overrides,
+                            &mut ov_len,
+                            bctx,
+                            &mut cur_var,
+                            &mut bound_load,
+                            inst,
+                            inst_len as u64,
+                            hint,
+                        )
+                    }
+                } else if is_ext_nonterm_inst(inst) {
                     step_sym_ext_inst(
                         b.nodes,
                         b.num_vars,
@@ -360,18 +408,33 @@ pub fn diagnose_owned_bundle(
                 }
             };
             if check_func_wf_exec(f, rdata_base, rdata)
-                && !check_symbolic_block_cert(
-                    &func_refs,
-                    None,
-                    fi,
-                    bi,
-                    &[],
-                    code,
-                    code_base,
-                    rdata_base,
-                    rdata,
-                    uws_x86_ct::symbolic::cert::SymbolicPolicy::M1,
-                )
+                && !if f.uses_simd {
+                    uws_x86_ct::symbolic::simd_block::check_simd_leaf_block_cert(
+                        &func_refs,
+                        None,
+                        fi,
+                        bi,
+                        &[],
+                        code,
+                        code_base,
+                        rdata_base,
+                        rdata,
+                        uws_x86_ct::symbolic::cert::SymbolicPolicy::M1,
+                    )
+                } else {
+                    check_symbolic_block_cert(
+                        &func_refs,
+                        None,
+                        fi,
+                        bi,
+                        &[],
+                        code,
+                        code_base,
+                        rdata_base,
+                        rdata,
+                        uws_x86_ct::symbolic::cert::SymbolicPolicy::M1,
+                    )
+                }
             {
                 return format!(
                     "func[{fi}] `{fname}` block[{bi}] @0x{term_rip:x} check_block_cert failed on terminator ({term_inst:?} -> {term_desc})"
@@ -998,6 +1061,9 @@ impl<'a> BundleBuilder<'a> {
             Vec::new()
         };
         let mut slots: Vec<BlockSlot> = Vec::new();
+        let entry_ymm = self
+            .function_uses_simd(entry_core.rip)
+            .then(|| Box::new(uws_x86_ct::symbolic::simd::make_simd_entry_ymm()));
         slots.push(BlockSlot {
             num_vars: num_func_vars,
             outer_vars: num_func_vars,
@@ -1016,6 +1082,7 @@ impl<'a> BundleBuilder<'a> {
             failed_widens: Vec::new(),
             explored: false,
             entry_pub_ranges: func_entry_prs.clone(),
+            entry_ymm,
             final_block: None,
         });
 
@@ -1939,17 +2006,20 @@ impl<'a> BundleBuilder<'a> {
                             });
                             pri_pub && alt_sec
                         });
-                        let pr_diff = pri_idxs.iter().all(|&ri| {
-                            ret_sites[ri]
-                                .post_ret_pub_ranges
-                                .iter()
-                                .any(|pr| pr.region_idx == r)
-                        }) && alt_idxs.iter().any(|&ri| {
-                            !ret_sites[ri]
-                                .post_ret_pub_ranges
-                                .iter()
-                                .any(|pr| pr.region_idx == r)
-                        });
+                        let pr_diff =
+                            !matches!(regions[r_idx].default_class, RegionDefault::PubUnknown)
+                                && pri_idxs.iter().all(|&ri| {
+                                    ret_sites[ri]
+                                        .post_ret_pub_ranges
+                                        .iter()
+                                        .any(|pr| pr.region_idx == r)
+                                })
+                                && alt_idxs.iter().any(|&ri| {
+                                    !ret_sites[ri]
+                                        .post_ret_pub_ranges
+                                        .iter()
+                                        .any(|pr| pr.region_idx == r)
+                                });
                         ov_diff || pr_diff
                     });
                     if has_diff {
@@ -4159,6 +4229,21 @@ impl<'a> BundleBuilder<'a> {
             }
         }
 
+        let uses_simd = slots.iter().any(|s| s.entry_ymm.is_some());
+        let block_entry_ymms = if uses_simd {
+            slots
+                .iter()
+                .map(|s| {
+                    s.entry_ymm
+                        .as_deref()
+                        .copied()
+                        .unwrap_or_else(uws_x86_ct::symbolic::simd::make_simd_entry_ymm)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let exit_ymm = uses_simd.then(uws_x86_ct::symbolic::simd::make_simd_exit_ymm);
         let mut blocks = Vec::with_capacity(slots.len());
         let mut m3_blocks = if self.m3.is_some() {
             Vec::with_capacity(slots.len())
@@ -4212,6 +4297,9 @@ impl<'a> BundleBuilder<'a> {
             exit_overrides,
             alt_exit: alt_exit_spec,
             blocks,
+            uses_simd,
+            block_entry_ymms,
+            exit_ymm,
         };
         let release = if self.m3.is_some() {
             let mut m3_func = OwnedFuncReleaseCert {
@@ -4221,19 +4309,53 @@ impl<'a> BundleBuilder<'a> {
                 alt_exit_untouched_regions: 0,
                 blocks: m3_blocks,
             };
-            super::secrecy_calls::compute_secrecy_untouched_masks(
-                &func_cert,
-                &mut m3_func,
-                &self.postorder_callees,
-                None,
-                self.code_base,
-                self.code,
-            )?;
+            if !func_cert.uses_simd {
+                super::secrecy_calls::compute_secrecy_untouched_masks(
+                    &func_cert,
+                    &mut m3_func,
+                    &self.postorder_callees,
+                    None,
+                    self.code_base,
+                    self.code,
+                )?;
+            }
             Some(m3_func)
         } else {
             None
         };
         Ok(OwnedCertifiedFunc::new(func_cert, release))
+    }
+
+    pub(in crate::explorer) fn function_uses_simd(&self, entry_rip: u64) -> bool {
+        let mut stack = vec![entry_rip];
+        let mut visited = std::collections::HashSet::new();
+        let mut steps = 0usize;
+        while let Some(mut rip) = stack.pop() {
+            while steps < 8192 && visited.len() < 1024 {
+                if !visited.insert(rip) {
+                    break;
+                }
+                steps += 1;
+                let Ok((inst, len)) = decode_at_rip(self.code_base, self.code, rip) else {
+                    break;
+                };
+                match inst {
+                    X86Inst::Simd(_) => return true,
+                    X86Inst::Ret | X86Inst::Hlt | X86Inst::Ud2 | X86Inst::Iretq => break,
+                    X86Inst::Jmp { target } => {
+                        rip = target;
+                    }
+                    X86Inst::Jcc { target, .. } => {
+                        stack.push(target);
+                        rip = rip.wrapping_add(len as u64);
+                    }
+                    _ => {
+                        rip = rip.wrapping_add(len as u64);
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -4384,6 +4506,9 @@ impl<'a> BorrowedFuncStorage<'a> {
                 exit_overrides: &f.exit_overrides,
                 alt_exit: f.alt_exit.as_ref().map(OwnedAltExitSpec::as_cert_ref),
                 blocks: blks,
+                uses_simd: f.uses_simd,
+                block_entry_ymms: &f.block_entry_ymms,
+                exit_ymm: f.exit_ymm,
             })
             .collect();
 
@@ -4549,18 +4674,33 @@ pub fn diagnose_owned_secrecy_bundle(
                 super::OwnedTermCert::Ud2Unreachable(_) => "Ud2",
                 super::OwnedTermCert::Fallthrough { .. } => "Fallthrough",
             };
-            if !check_symbolic_block_cert(
-                &func_refs,
-                Some(&m3_func_refs),
-                fi,
-                bi,
-                rps,
-                code,
-                code_base,
-                rdata_base,
-                rdata,
-                SymbolicPolicy::M3,
-            ) {
+            if !if func_refs[fi].uses_simd {
+                uws_x86_ct::symbolic::simd_block::check_simd_leaf_block_cert(
+                    &func_refs,
+                    Some(&m3_func_refs),
+                    fi,
+                    bi,
+                    rps,
+                    code,
+                    code_base,
+                    rdata_base,
+                    rdata,
+                    SymbolicPolicy::M3,
+                )
+            } else {
+                check_symbolic_block_cert(
+                    &func_refs,
+                    Some(&m3_func_refs),
+                    fi,
+                    bi,
+                    rps,
+                    code,
+                    code_base,
+                    rdata_base,
+                    rdata,
+                    SymbolicPolicy::M3,
+                )
+            } {
                 return format!(
                     "func[{fi}] `{}` block[{bi}] @ 0x{:x} (term={term_tag}, entry_prs={}, ic={}) failed check_m3_block_cert",
                     owned_funcs[fi].name,
@@ -4672,8 +4812,11 @@ pub fn check_partial_secrecy_bundle(
             let find_param_ov = |ovs: &[uws_x86_ct::symbolic::domain::TrackedMemByte],
                                  prs: &[PubMemRange]| {
                 ovs.iter().find_map(|o| {
-                    (matches!(o.val, uws_x86_ct::symbolic::domain::AbsByte::Param(_))
-                        && prs.iter().any(|p| p.region_idx == o.region_idx))
+                    (matches!(
+                        o.val,
+                        uws_x86_ct::symbolic::domain::AbsByte::Param(_)
+                            | uws_x86_ct::symbolic::domain::AbsByte::CallerXmm(_)
+                    ) && prs.iter().any(|p| p.region_idx == o.region_idx))
                     .then_some((o.region_idx, o.off))
                 })
             };
@@ -4799,18 +4942,33 @@ pub fn check_partial_secrecy_bundle(
             continue;
         }
         for bi in 0..func_refs[fi].blocks.len() {
-            if !check_symbolic_block_cert(
-                &func_refs,
-                Some(&m3_func_refs),
-                fi,
-                bi,
-                rps,
-                code,
-                code_base,
-                rdata_base,
-                rdata,
-                SymbolicPolicy::M3,
-            ) {
+            if !if func_refs[fi].uses_simd {
+                uws_x86_ct::symbolic::simd_block::check_simd_leaf_block_cert(
+                    &func_refs,
+                    Some(&m3_func_refs),
+                    fi,
+                    bi,
+                    rps,
+                    code,
+                    code_base,
+                    rdata_base,
+                    rdata,
+                    SymbolicPolicy::M3,
+                )
+            } else {
+                check_symbolic_block_cert(
+                    &func_refs,
+                    Some(&m3_func_refs),
+                    fi,
+                    bi,
+                    rps,
+                    code,
+                    code_base,
+                    rdata_base,
+                    rdata,
+                    SymbolicPolicy::M3,
+                )
+            } {
                 let b = &check_owned[fi].blocks[bi];
                 let mb = &check_m3_owned[fi].blocks[bi];
                 let term_tag = match &b.term {

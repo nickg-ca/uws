@@ -308,6 +308,9 @@ fn p3_dynamic_subrange_store_preserves_outside_overrides_and_rejects_escape() {
             exit_core,
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &blocks,
         };
         let funcs = [func];
@@ -784,6 +787,9 @@ fn p3_pub_unknown_load_requires_explicit_bounds_check() {
         exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &ok_blocks,
     };
     let ok_funcs = [ok_func];
@@ -1164,6 +1170,9 @@ fn p3_region_val_inv_word_range_and_ptr_in_region_load_and_store() {
         exit_core: wr_exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &wr_blocks,
     };
     let wr_funcs = [wr_func];
@@ -1478,6 +1487,9 @@ fn p3_region_val_inv_word_range_and_ptr_in_region_load_and_store() {
         exit_core: wr_exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &ptr_blocks,
     };
     let ptr_funcs = [ptr_func];
@@ -1652,6 +1664,9 @@ fn p3_sink_region_rejects_secret_store_and_accepts_public_store() {
         exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &blocks,
     };
     let funcs = [func];
@@ -2122,6 +2137,9 @@ fn p4_1_port_io_cert_accepts_public_branch_and_rejects_secret_port_or_val() {
         exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &blocks,
     };
     let funcs = [func];
@@ -2473,6 +2491,9 @@ fn p4_2_rdrand_rdseed_decode_and_cert_public_cf_secret_output() {
         exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &blocks,
     };
     let funcs = [func];
@@ -2941,6 +2962,9 @@ fn p4_3_xchg_xadd_cmpxchg_and_lock_tests() {
         exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &blocks,
     };
     let funcs = [func];
@@ -3237,6 +3261,9 @@ fn p4_4_cpuid_and_rdtsc_decode_and_cert_tests() {
         exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &blocks,
     };
     let funcs = [func];
@@ -3433,6 +3460,9 @@ fn p4_5_hlt_sti_cli_pause_iretq_tests() {
         },
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &unint_blocks,
     };
     let unint_funcs = [unint_func];
@@ -3822,6 +3852,9 @@ fn p4_5_hlt_sti_cli_pause_iretq_tests() {
         exit_core: isr_exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &isr_blocks,
     };
 
@@ -4130,6 +4163,9 @@ fn p4_5_hlt_sti_cli_pause_iretq_tests() {
         exit_core: cal_exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &cal_blocks,
     };
     let ok_funcs = [cal_func, isr_func];
@@ -4554,6 +4590,9 @@ fn p4_6_ud2_unreachable_cert_tests() {
         exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &ok_blocks,
     };
     assert!(check_m1_cert_bundle(
@@ -4853,6 +4892,9 @@ fn test_m1_strided_secret_ranges_enforces_field_secrecy_and_sinks() {
                 exit_core,
                 exit_overrides: &[],
                 alt_exit: None,
+                uses_simd: false,
+                block_entry_ymms: &[],
+                exit_ymm: None,
                 blocks: &blocks,
             };
             let funcs = [func];
@@ -5289,6 +5331,9 @@ fn test_m1_strided_secret_ranges_enforces_field_secrecy_and_sinks() {
             exit_core: b1_core,
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &caller_blocks,
         };
 
@@ -5403,6 +5448,9 @@ fn test_m1_strided_secret_ranges_enforces_field_secrecy_and_sinks() {
             exit_core: cal_exit_core,
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &cal_blocks,
         };
         let funcs = [caller_func, cal_func];
@@ -5569,6 +5617,9 @@ fn cmpxchg_w32_reg_mismatch_zero_extends_dst_and_loads_eax() {
             exit_core,
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &blocks,
         };
         let funcs = [func];
@@ -5590,4 +5641,579 @@ fn cmpxchg_w32_reg_mismatch_zero_extends_dst_and_loads_eax() {
     assert!(check_exit_rcx(0x0000_0000_2222_2222));
     // Claiming RCX retained its old upper 32 bits (`0xdead_beef`) MUST be rejected!
     assert!(!check_exit_rcx(0xdead_beef_2222_2222));
+}
+
+#[test]
+fn simd_negative_gates_scalar_reject_zero_residue_xmm6_and_misaligned_vmovdqa() {
+    use crate::isa::model::MemAddr;
+    use crate::isa::simd::SimdInst;
+    use crate::symbolic::simd::{
+        check_node_aligned_exec, check_simd_ret_zero_residue, make_simd_entry_ymm,
+        make_simd_exit_ymm, step_sym_simd_inst,
+    };
+    use crate::symbolic::step::StepBlockCtx;
+
+    // (a) SIMD instruction inside a `uses_simd == false` scalar function is rejected fail-closed!
+    {
+        let rdata = [0u8; 16];
+        let code: &[u8] = &[0xc5, 0xf8, 0x77, 0xc3]; // vzeroupper; ret
+        let func_nodes = [
+            SymNode::Const(SENTINEL_RIP), // 0
+            SymNode::Var(0),              // 1: rsp
+            SymNode::Const(8),            // 2
+        ];
+        let regions = [MemRegionSpec {
+            kind: RegionKind::StackRetAddr { ret_node: 0 },
+            base_node: 1,
+            len_node: 2,
+            default_class: RegionDefault::Secret,
+            is_sink: false,
+            is_dma: false,
+        }];
+        let preconds = [Constraint::RegionValid { base: 1, len: 2 }];
+        let precond_steps = [VerifiedStep {
+            rule: ProofRule::Premise { idx: 0 },
+            out: preconds[0],
+        }];
+        let mut entry_regs = [AbsByte::Secret; 128];
+        set_reg_w64(&mut entry_regs, 4, 1);
+        let entry_core = SymCoreState {
+            regs: entry_regs,
+            flags: default_sym_flags(),
+            rip: CODE_BASE,
+        };
+        let exit_core = SymCoreState {
+            regs: entry_regs,
+            flags: default_sym_flags(),
+            rip: 0,
+        };
+        let hints = [empty_hint()];
+        let reg_eq = [None; 128];
+        let blk = BlockCert {
+            num_vars: 1,
+            num_entry_vars: 1,
+            num_entry_assumptions: 1,
+            fresh_vars: &[],
+            entry_node_len: func_nodes.len() as u16,
+            nodes: &func_nodes,
+            assumptions: &preconds,
+            entry_core,
+            entry_overrides: &[],
+            steps: &precond_steps,
+            inst_hints: &hints,
+            term: BlockTermCert::Ret {
+                use_alt_exit: false,
+                rsp_hint: PubOpHint {
+                    node: 1,
+                    eq_step: None,
+                },
+                ret_mem: ret_mem_cert(1),
+                ret_val_eq_step: None,
+                new_rsp_raw_node: 0,
+                new_rsp_node: 0,
+                new_rsp_eq_step: None,
+                exit_extra_var_subst: &[],
+                exit_extra_node_map: &[],
+                exit_postcond_proofs: &[],
+                exit_reg_eq_steps: &reg_eq,
+                exit_flag_eq_steps: [None; 8],
+                exit_ov_eq_steps: &[],
+            },
+        };
+        let blocks = [blk];
+        let func = FuncCert {
+            entry_rip: CODE_BASE,
+            expected_irq_rip: None,
+            isr_frame_region: None,
+            num_func_vars: 1,
+            num_exit_vars: 1,
+            entry_func_node_len: func_nodes.len() as u16,
+            ret_addr_node: 0,
+            func_nodes: &func_nodes,
+            preconditions: &preconds,
+            precond_steps: &precond_steps,
+            postconditions: &[],
+            regions: &regions,
+            region_invs: &[],
+            entry_core,
+            entry_overrides: &[],
+            exit_core,
+            exit_overrides: &[],
+            alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
+            blocks: &blocks,
+        };
+        let funcs = [func];
+        assert!(!check_m1_cert_bundle(
+            &CertBundle {
+                funcs: &funcs,
+                irq_cert_idx: None,
+                m3_funcs: None,
+            },
+            code,
+            CODE_BASE,
+            &rdata,
+            RDATA_BASE,
+            SENTINEL_RIP,
+        ));
+    }
+
+    // (b) `uses_simd == true` leaf returning without zeroing YMM0 or without VZEROUPPER rejected!
+    let clean = make_simd_exit_ymm();
+    assert!(check_simd_ret_zero_residue(&clean));
+
+    let mut dirty_ymm0 = clean;
+    dirty_ymm0.bytes[0] = AbsByte::Secret;
+    assert!(!check_simd_ret_zero_residue(&dirty_ymm0));
+
+    let mut dirty_upper_ymm6 = clean;
+    dirty_upper_ymm6.bytes[6 * 32 + 16] = AbsByte::Secret; // missing VZEROUPPER!
+    assert!(!check_simd_ret_zero_residue(&dirty_upper_ymm6));
+
+    // (c) `uses_simd == true` leaf clobbering XMM6[127:0] rejected!
+    let mut clobbered_xmm6 = clean;
+    clobbered_xmm6.bytes[6 * 32] = AbsByte::Const(0u8);
+    assert!(!check_simd_ret_zero_residue(&clobbered_xmm6));
+
+    // (d) Misaligned VMOVDQA (16 B & 32 B) rejected fail-closed while aligned accepted!
+    let nodes = [
+        SymNode::Const(0x1000_0000), // 0: 32-byte aligned
+        SymNode::Const(0x1000_0008), // 1: misaligned for 16 B & 32 B
+        SymNode::Const(0x1000_0010), // 2: 16-byte aligned, misaligned for 32 B
+        SymNode::Const(64),          // 3: region length
+    ];
+    assert!(check_node_aligned_exec(&nodes, 0, &[], 0, 16, 4));
+    assert!(check_node_aligned_exec(&nodes, 0, &[], 0, 32, 4));
+    assert!(!check_node_aligned_exec(&nodes, 0, &[], 1, 16, 4));
+    assert!(!check_node_aligned_exec(&nodes, 0, &[], 1, 32, 4));
+    assert!(check_node_aligned_exec(&nodes, 0, &[], 2, 16, 4));
+    assert!(!check_node_aligned_exec(&nodes, 0, &[], 2, 32, 4));
+
+    let regions = [MemRegionSpec {
+        kind: RegionKind::BufferRw,
+        base_node: 0,
+        len_node: 3,
+        default_class: RegionDefault::Secret,
+        is_sink: false,
+        is_dma: false,
+    }];
+    let bctx = StepBlockCtx {
+        num_entry_vars: 0,
+        fresh_vars: &[],
+        region_invs: &[],
+    };
+    let rdata = [0u8; 16];
+    let run_vmovdqa = |is_256: bool, disp: i64, off_node: u16, const_off: u32| -> bool {
+        let mut regs = [AbsByte::Secret; 128];
+        set_reg_w64(&mut regs, 0, 0); // rax = base
+        let mut core = SymCoreState {
+            regs,
+            flags: default_sym_flags(),
+            rip: CODE_BASE,
+        };
+        let mut ymm = make_simd_entry_ymm();
+        let mut ovs = [TrackedMemByte {
+            region_idx: 0,
+            off: 0,
+            val: AbsByte::Secret,
+        }; 8];
+        let mut ov_len = 0usize;
+        let mut h = empty_hint();
+        h.mem_src = Some(MemAccessCert {
+            base_node: Some(0),
+            index_node: None,
+            raw_addr_node: off_node,
+            addr_node: off_node,
+            addr_eq_step: None,
+            region_idx: 0,
+            const_off: Some(const_off),
+            off_node: 0,
+            off_add_node: 0,
+            off_eq_step: None,
+            wb_add_node: 0,
+            no_ovf_step: None,
+            bound_step: None,
+            load_pub_node: None,
+            sub_range: None,
+            stride_slot: None,
+            inv_val_cert: None,
+        });
+        let si = SimdInst::VmovdqaLoad {
+            is_256,
+            dst: 0,
+            src: MemAddr {
+                base: Some(0),
+                index: None,
+                disp,
+                rip_rel: false,
+            },
+        };
+        let mut cur_var: u16 = 0;
+        step_sym_simd_inst(
+            &nodes,
+            0,
+            &regions,
+            &[],
+            RDATA_BASE,
+            &rdata,
+            &mut core,
+            &mut ymm,
+            &mut ovs,
+            &mut ov_len,
+            bctx,
+            &mut cur_var,
+            si,
+            4,
+            &h,
+        )
+    };
+    // Misaligned 16 B (disp=8) and misaligned 32 B (disp=16) MUST be rejected!
+    assert!(!run_vmovdqa(false, 8, 1, 8));
+    assert!(!run_vmovdqa(true, 16, 2, 16));
+}
+
+#[test]
+fn test_simd_leaf_end_to_end_m1_bundle_and_negatives() {
+    use crate::symbolic::simd::{make_simd_entry_ymm, make_simd_exit_ymm};
+
+    // Valid AVX2 zero-residue leaf: `vpxor ymm0, ymm0, ymm0; vzeroupper; ret`
+    let code: [u8; 8] = [0xC5, 0xFD, 0xEF, 0xC0, 0xC5, 0xF8, 0x77, 0xC3];
+    let rdata = [0u8; 8];
+    let func_nodes = [
+        SymNode::Const(SENTINEL_RIP),
+        SymNode::Var(0), // stack base (RSP)
+        SymNode::Const(8),
+        SymNode::AddrVal {
+            base: Some(1),
+            index: None,
+            scale: 1,
+            disp: 8,
+            mask: u64::MAX,
+        }, // post-ret RSP = base + 8
+    ];
+    let regions = [MemRegionSpec {
+        kind: RegionKind::StackRetAddr { ret_node: 0 },
+        base_node: 1,
+        len_node: 2,
+        default_class: RegionDefault::Secret,
+        is_sink: false,
+        is_dma: false,
+    }];
+    let preconds = [Constraint::RegionValid { base: 1, len: 2 }];
+    let precond_steps = [VerifiedStep {
+        rule: ProofRule::Premise { idx: 0 },
+        out: preconds[0],
+    }];
+    let mut entry_regs = [AbsByte::Secret; 128];
+    set_reg_w64(&mut entry_regs, 4, 1);
+    let mut exit_regs = [AbsByte::Secret; 128];
+    set_reg_w64(&mut exit_regs, 4, 3);
+    let mut flags = default_sym_flags();
+    flags.if_flag = AbsFlag::Const(false);
+    let entry_core = SymCoreState {
+        regs: entry_regs,
+        flags,
+        rip: CODE_BASE,
+    };
+    let exit_core = SymCoreState {
+        regs: exit_regs,
+        flags,
+        rip: 0,
+    };
+    let entry_ymm = make_simd_entry_ymm();
+    let exit_ymm = make_simd_exit_ymm();
+    let entry_ymms = [entry_ymm];
+    let hints = [empty_hint(), empty_hint()];
+    let reg_eq = [None; 128];
+    let blk = BlockCert {
+        num_vars: 1,
+        num_entry_vars: 1,
+        num_entry_assumptions: 1,
+        fresh_vars: &[],
+        entry_node_len: func_nodes.len() as u16,
+        nodes: &func_nodes,
+        assumptions: &preconds,
+        entry_core,
+        entry_overrides: &[],
+        steps: &precond_steps,
+        inst_hints: &hints,
+        term: BlockTermCert::Ret {
+            use_alt_exit: false,
+            rsp_hint: PubOpHint {
+                node: 1,
+                eq_step: None,
+            },
+            ret_mem: ret_mem_cert(1),
+            ret_val_eq_step: None,
+            new_rsp_raw_node: 3,
+            new_rsp_node: 3,
+            new_rsp_eq_step: None,
+            exit_extra_var_subst: &[],
+            exit_extra_node_map: &[],
+            exit_postcond_proofs: &[],
+            exit_reg_eq_steps: &reg_eq,
+            exit_flag_eq_steps: [None; 8],
+            exit_ov_eq_steps: &[],
+        },
+    };
+    let blocks = [blk];
+    let func = FuncCert {
+        entry_rip: CODE_BASE,
+        expected_irq_rip: None,
+        isr_frame_region: None,
+        num_func_vars: 1,
+        num_exit_vars: 1,
+        entry_func_node_len: func_nodes.len() as u16,
+        ret_addr_node: 0,
+        func_nodes: &func_nodes,
+        preconditions: &preconds,
+        precond_steps: &precond_steps,
+        postconditions: &[],
+        regions: &regions,
+        region_invs: &[],
+        entry_core,
+        entry_overrides: &[],
+        exit_core,
+        exit_overrides: &[],
+        alt_exit: None,
+        uses_simd: true,
+        block_entry_ymms: &entry_ymms,
+        exit_ymm: Some(exit_ymm),
+        blocks: &blocks,
+    };
+    let funcs = [func];
+    let ok_bundle = CertBundle {
+        funcs: &funcs,
+        irq_cert_idx: None,
+        m3_funcs: None,
+    };
+
+    // Positive: wait — `vpxor ymm0, ymm0, ymm0` leaves `YMM1..5` dirty (`Secret`) unless zeroed!
+    // Verify that `check_m1_cert_bundle` REJECTS leaving `YMM1..5` unzeroed!
+    assert!(!check_m1_cert_bundle(
+        &ok_bundle,
+        &code,
+        CODE_BASE,
+        &rdata,
+        RDATA_BASE,
+        SENTINEL_RIP,
+    ));
+
+    // Full zero-residue AVX2 leaf: `vzeroall; ret` (`C5 FC 77 C3`) would clobber XMM6..15,
+    // so use `vpxor ymm0..5; vzeroupper; ret` — 6 x 4 B + 3 B + 1 B = 28 B!
+    let full_code: [u8; 28] = [
+        0xC5, 0xFD, 0xEF, 0xC0, // vpxor ymm0, ymm0, ymm0
+        0xC5, 0xF5, 0xEF, 0xC9, // vpxor ymm1, ymm1, ymm1
+        0xC5, 0xED, 0xEF, 0xD2, // vpxor ymm2, ymm2, ymm2
+        0xC5, 0xE5, 0xEF, 0xDB, // vpxor ymm3, ymm3, ymm3
+        0xC5, 0xDD, 0xEF, 0xE4, // vpxor ymm4, ymm4, ymm4
+        0xC5, 0xD5, 0xEF, 0xED, // vpxor ymm5, ymm5, ymm5
+        0xC5, 0xF8, 0x77, // vzeroupper
+        0xC3, // ret
+    ];
+    let full_hints = [empty_hint(); 7];
+    let full_blk = BlockCert {
+        inst_hints: &full_hints,
+        ..blk
+    };
+    let full_blocks = [full_blk];
+    let full_func = FuncCert {
+        blocks: &full_blocks,
+        ..func
+    };
+    let full_funcs = [full_func];
+    let full_bundle = CertBundle {
+        funcs: &full_funcs,
+        irq_cert_idx: None,
+        m3_funcs: None,
+    };
+    assert!(check_m1_cert_bundle(
+        &full_bundle,
+        &full_code,
+        CODE_BASE,
+        &rdata,
+        RDATA_BASE,
+        SENTINEL_RIP,
+    ));
+
+    // Negative 1: drop `vzeroupper` (replace with 3x `nop` 0x90) -> upper halves of YMM6..15 remain Secret -> REJECTED!
+    let mut no_vzu_code = full_code;
+    no_vzu_code[24] = 0x90;
+    no_vzu_code[25] = 0x90;
+    no_vzu_code[26] = 0x90;
+    assert!(!check_m1_cert_bundle(
+        &full_bundle,
+        &no_vzu_code,
+        CODE_BASE,
+        &rdata,
+        RDATA_BASE,
+        SENTINEL_RIP,
+    ));
+
+    // Negative 2: clobber XMM6[127:0] (replace `vpxor ymm5` with `vpxor ymm6, ymm6, ymm6`: `C5 CD EF F6`) -> REJECTED!
+    let mut clob_code = full_code;
+    clob_code[20] = 0xC5;
+    clob_code[21] = 0xCD;
+    clob_code[22] = 0xEF;
+    clob_code[23] = 0xF6;
+    assert!(!check_m1_cert_bundle(
+        &full_bundle,
+        &clob_code,
+        CODE_BASE,
+        &rdata,
+        RDATA_BASE,
+        SENTINEL_RIP,
+    ));
+
+    // Negative 3: mark SIMD leaf as `uses_simd: false` -> REJECTED!
+    let scalar_marked = FuncCert {
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
+        ..full_func
+    };
+    let scalar_funcs = [scalar_marked];
+    assert!(!check_m1_cert_bundle(
+        &CertBundle {
+            funcs: &scalar_funcs,
+            irq_cert_idx: None,
+            m3_funcs: None,
+        },
+        &full_code,
+        CODE_BASE,
+        &rdata,
+        RDATA_BASE,
+        SENTINEL_RIP,
+    ));
+
+    // Negative 4: dynamic OOB vector load `vmovdqu ymm0, [rcx]` with buffer len 16 < 32 -> REJECTED!
+    let oob_code: [u8; 32] = [
+        0xC5, 0xFE, 0x6F, 0x01, // vmovdqu ymm0, [rcx]
+        0xC5, 0xFD, 0xEF, 0xC0, 0xC5, 0xF5, 0xEF, 0xC9, 0xC5, 0xED, 0xEF, 0xD2, 0xC5, 0xE5, 0xEF,
+        0xDB, 0xC5, 0xDD, 0xEF, 0xE4, 0xC5, 0xD5, 0xEF, 0xED, 0xC5, 0xF8, 0x77, 0xC3,
+    ];
+    let oob_fn_nodes = [
+        SymNode::Const(SENTINEL_RIP),
+        SymNode::Var(0),
+        SymNode::Const(8),
+        SymNode::Var(1),
+        SymNode::Const(16), // only 16 B, smaller than 32 B vector load!
+    ];
+    let oob_regions = [
+        regions[0],
+        MemRegionSpec {
+            kind: RegionKind::BufferRw,
+            base_node: 3,
+            len_node: 4,
+            default_class: RegionDefault::PubUnknown,
+            is_sink: false,
+            is_dma: false,
+        },
+    ];
+    let oob_preconds = [
+        Constraint::RegionValid { base: 1, len: 2 },
+        Constraint::RegionValid { base: 3, len: 4 },
+        Constraint::Disjoint {
+            b1: 1,
+            l1: 2,
+            b2: 3,
+            l2: 4,
+        },
+    ];
+    let oob_steps = [
+        VerifiedStep {
+            rule: ProofRule::Premise { idx: 0 },
+            out: oob_preconds[0],
+        },
+        VerifiedStep {
+            rule: ProofRule::Premise { idx: 1 },
+            out: oob_preconds[1],
+        },
+        VerifiedStep {
+            rule: ProofRule::Premise { idx: 2 },
+            out: oob_preconds[2],
+        },
+    ];
+    let mut oob_entry_regs = entry_regs;
+    set_reg_w64(&mut oob_entry_regs, 1, 3); // RCX = buf base
+    let mut h_load = empty_hint();
+    h_load.mem_src = Some(MemAccessCert {
+        base_node: Some(3),
+        index_node: None,
+        raw_addr_node: 3,
+        addr_node: 3,
+        addr_eq_step: None,
+        region_idx: 1,
+        const_off: Some(0),
+        off_node: 0,
+        off_add_node: 3,
+        off_eq_step: None,
+        wb_add_node: 0,
+        no_ovf_step: None,
+        bound_step: None,
+        load_pub_node: None,
+        sub_range: None,
+        stride_slot: None,
+        inv_val_cert: None,
+    });
+    let oob_hints = [
+        h_load,
+        empty_hint(),
+        empty_hint(),
+        empty_hint(),
+        empty_hint(),
+        empty_hint(),
+        empty_hint(),
+        empty_hint(),
+    ];
+    let oob_blk = BlockCert {
+        num_vars: 2,
+        num_entry_vars: 2,
+        num_entry_assumptions: 3,
+        entry_node_len: oob_fn_nodes.len() as u16,
+        nodes: &oob_fn_nodes,
+        assumptions: &oob_preconds,
+        entry_core: SymCoreState {
+            regs: oob_entry_regs,
+            ..entry_core
+        },
+        steps: &oob_steps,
+        inst_hints: &oob_hints,
+        ..blk
+    };
+    let oob_blocks = [oob_blk];
+    let oob_func = FuncCert {
+        num_func_vars: 2,
+        num_exit_vars: 2,
+        entry_func_node_len: oob_fn_nodes.len() as u16,
+        func_nodes: &oob_fn_nodes,
+        preconditions: &oob_preconds,
+        precond_steps: &oob_steps,
+        regions: &oob_regions,
+        entry_core: SymCoreState {
+            regs: oob_entry_regs,
+            ..entry_core
+        },
+        exit_core: SymCoreState {
+            regs: oob_entry_regs,
+            ..exit_core
+        },
+        blocks: &oob_blocks,
+        ..func
+    };
+    let oob_funcs = [oob_func];
+    assert!(!check_m1_cert_bundle(
+        &CertBundle {
+            funcs: &oob_funcs,
+            irq_cert_idx: None,
+            m3_funcs: None,
+        },
+        &oob_code,
+        CODE_BASE,
+        &rdata,
+        RDATA_BASE,
+        SENTINEL_RIP,
+    ));
 }

@@ -355,13 +355,20 @@ pub fn collect_all_leaf_ct_specs(
 ) -> Result<Vec<LeafCtEntrySpec>, String> {
     let mut specs: Vec<LeafCtEntrySpec> = Vec::with_capacity(56);
     let tok_vma = find_origin_verify_token_vma(pe, symbols)?;
+    let tls_caps_vma = crate::steady_state::find_static_symbol_span(symbols, "TLS_SIMD_CAPS", 8)
+        .ok()
+        .map(|(vma, _)| vma);
     let mk_root = || {
-        RootEntryBuilder::new_with_secret_rdata(
+        let mut b = RootEntryBuilder::new_with_secret_rdata(
             pe.rdata_base,
             pe.rdata.len(),
             Some((tok_vma, ORIGIN_VERIFY_TOKEN_LEN)),
             sentinel_rip,
-        )
+        );
+        if let Some(caps_vma) = tls_caps_vma {
+            b.add_fixed_public_ro_region(caps_vma, 8);
+        }
+        b
     };
 
     // 1–2. `p256::u256_add_mod`, `p256::u256_sub_mod`

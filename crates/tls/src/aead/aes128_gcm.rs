@@ -14,6 +14,97 @@ verus! {
 // ---------------------------------------------------------------------------
 
 pub use crate::primitives::observe_zeroized_176;
+use crate::primitives::{SIMD_CAP_AESNI_PCLMUL, SIMD_CAP_AVX2, tls_simd_caps};
+use crate::simd_aead::{
+    aes128_ctr_xor_aesni, aes128_expand_key_aesni, ghash_update_padded_pclmul,
+};
+
+#[inline(always)]
+fn has_aes_gcm_vex() -> bool {
+    let req: u64 = SIMD_CAP_AESNI_PCLMUL | SIMD_CAP_AVX2;
+    (tls_simd_caps() & req) == req
+}
+
+proof fn lemma_zero_xor_u8(x: u8)
+    ensures
+        (0u8 ^ x) == x,
+{
+    assert((0u8 ^ x) == x) by (bit_vector);
+}
+
+proof fn lemma_u64_be_byte_zero()
+    ensures
+        forall|k: int| 0 <= k < 8 ==> spec_u64_be_byte(0u64, k) == 0u8,
+{
+    assert(
+        ((0u64 >> 56u64) & 0xffu64) == 0u64
+        && ((0u64 >> 48u64) & 0xffu64) == 0u64
+        && ((0u64 >> 40u64) & 0xffu64) == 0u64
+        && ((0u64 >> 32u64) & 0xffu64) == 0u64
+        && ((0u64 >> 24u64) & 0xffu64) == 0u64
+        && ((0u64 >> 16u64) & 0xffu64) == 0u64
+        && ((0u64 >> 8u64) & 0xffu64) == 0u64
+        && (0u64 & 0xffu64) == 0u64
+    ) by (bit_vector);
+}
+
+proof fn lemma_aes128_rounds_from_len(s: Seq<u8>, rk: Seq<u8>, round: nat)
+    requires
+        s.len() == 16,
+    ensures
+        spec_aes128_rounds_from(s, rk, round).len() == 16,
+    decreases 11 - round,
+{
+    if round <= 10 {
+        let next = spec_aes128_round(s, rk, round);
+        assert(next.len() == 16) by {
+            reveal(spec_aes128_round);
+        };
+        lemma_aes128_rounds_from_len(next, rk, round + 1);
+    }
+}
+
+proof fn lemma_aes128_encrypt_block_len(rk: Seq<u8>, block: Seq<u8>)
+    ensures
+        spec_aes128_encrypt_block(rk, block).len() == 16,
+{
+    let init = Seq::new(16, |i: int| block[i] ^ rk[i]);
+    lemma_aes128_rounds_from_len(init, rk, 1);
+}
+
+proof fn lemma_read_u64_be_write_u64_be(v0: u64, v1: u64)
+    ensures
+        ({
+            let b = Seq::new(16, |k: int|
+                if k < 8 { spec_u64_be_byte(v0, k) } else { spec_u64_be_byte(v1, k - 8) });
+            spec_read_u64_be(b, 0) == v0 && spec_read_u64_be(b, 8) == v1
+        }),
+{
+    let b = Seq::new(16, |k: int|
+        if k < 8 { spec_u64_be_byte(v0, k) } else { spec_u64_be_byte(v1, k - 8) });
+    assert(
+        ((((((v0 >> 56u64) & 0xffu64) as u8) as u64) << 56u64)
+        | (((((v0 >> 48u64) & 0xffu64) as u8) as u64) << 48u64)
+        | (((((v0 >> 40u64) & 0xffu64) as u8) as u64) << 40u64)
+        | (((((v0 >> 32u64) & 0xffu64) as u8) as u64) << 32u64)
+        | (((((v0 >> 24u64) & 0xffu64) as u8) as u64) << 24u64)
+        | (((((v0 >> 16u64) & 0xffu64) as u8) as u64) << 16u64)
+        | (((((v0 >> 8u64) & 0xffu64) as u8) as u64) << 8u64)
+        | (((v0 & 0xffu64) as u8) as u64)) == v0
+    ) by (bit_vector);
+    assert(
+        ((((((v1 >> 56u64) & 0xffu64) as u8) as u64) << 56u64)
+        | (((((v1 >> 48u64) & 0xffu64) as u8) as u64) << 48u64)
+        | (((((v1 >> 40u64) & 0xffu64) as u8) as u64) << 40u64)
+        | (((((v1 >> 32u64) & 0xffu64) as u8) as u64) << 32u64)
+        | (((((v1 >> 24u64) & 0xffu64) as u8) as u64) << 24u64)
+        | (((((v1 >> 16u64) & 0xffu64) as u8) as u64) << 16u64)
+        | (((((v1 >> 8u64) & 0xffu64) as u8) as u64) << 8u64)
+        | (((v1 & 0xffu64) as u8) as u64)) == v1
+    ) by (bit_vector);
+    assert(spec_read_u64_be(b, 0) == v0);
+    assert(spec_read_u64_be(b, 8) == v1);
+}
 
 #[inline]
 pub fn zeroize_176(buf: &mut [u8; 176])
@@ -2309,7 +2400,7 @@ pub open spec fn spec_aes128_gcm_tag(
     Seq::new(16, |k: int| if k < 8 { spec_u64_be_byte(t_hi, k) } else { spec_u64_be_byte(t_lo, k - 8) })
 }
 
-/// @ct_contract(id = AeadAes128GcmTag, secret(rk, nonce, aad, ciphertext), dae_len(aad = 5), len(ciphertext = 0..=16640))
+/// @ct_contract(id = AeadAes128GcmTag, secret(rk, nonce, aad, ciphertext), len(aad = 0..=64, ciphertext = 0..=16640))
 pub fn aes128_gcm_compute_tag(
     rk: &[u8; 176],
     nonce: &[u8; 12],
@@ -2323,6 +2414,108 @@ pub fn aes128_gcm_compute_tag(
     proof {
         assert(zero_block@ =~= Seq::new(16, |_k: int| 0u8));
     }
+    let aad_bits: u64 = ((aad.len() as u64) & 0x1fff_ffff_ffff_ffffu64) << 3;
+    let ct_bits: u64 = ((ciphertext.len() as u64) & 0x1fff_ffff_ffff_ffffu64) << 3;
+
+    if has_aes_gcm_vex() {
+        let zero_nonce = [0u8; 12];
+        let mut h_block = [0u8; 16];
+        aes128_ctr_xor_aesni(rk, &zero_nonce, 0, &zero_block, &mut h_block);
+        proof {
+            let exp_h = spec_aes128_encrypt_block(rk@, zero_block@);
+            lemma_aes128_encrypt_block_len(rk@, zero_block@);
+            assert(
+                ((0u32 >> 24u32) & 0xffu32) == 0u32
+                && ((0u32 >> 16u32) & 0xffu32) == 0u32
+                && ((0u32 >> 8u32) & 0xffu32) == 0u32
+                && (0u32 & 0xffu32) == 0u32
+            ) by (bit_vector);
+            assert(spec_aes128_ctr_block(zero_nonce@, 0) =~= zero_block@);
+            assert forall|k: int| 0 <= k < 16 implies #[trigger] h_block@[k] == exp_h[k] by {
+                lemma_zero_xor_u8(spec_aes128_ctr_stream_byte(rk@, zero_nonce@, 0, k));
+                assert(k / 16 == 0 && k % 16 == k);
+                assert(spec_u32_wrapping_add(0u32, 0) == 0u32);
+            };
+            assert(h_block@ =~= exp_h);
+        }
+        let ghost h_hi = spec_read_u64_be(h_block@, 0);
+        let ghost h_lo = spec_read_u64_be(h_block@, 8);
+
+        let mut y_bytes = [0u8; 16];
+        proof {
+            lemma_u64_be_byte_zero();
+            let zb = Seq::new(16, |k: int|
+                if k < 8 { spec_u64_be_byte(0u64, k) } else { spec_u64_be_byte(0u64, k - 8) });
+            assert(y_bytes@ =~= zb);
+            lemma_read_u64_be_write_u64_be(0u64, 0u64);
+            assert(spec_read_u64_be(y_bytes@, 0) == 0u64 && spec_read_u64_be(y_bytes@, 8) == 0u64);
+        }
+        ghash_update_padded_pclmul(&h_block, &mut y_bytes, aad);
+        let ghost y1_hi = spec_read_u64_be(y_bytes@, 0);
+        let ghost y1_lo = spec_read_u64_be(y_bytes@, 8);
+        ghash_update_padded_pclmul(&h_block, &mut y_bytes, ciphertext);
+        let ghost y2_hi = spec_read_u64_be(y_bytes@, 0);
+        let ghost y2_lo = spec_read_u64_be(y_bytes@, 8);
+
+        let mut lens = [0u8; 16];
+        write_u64_be(&mut lens, 0, aad_bits);
+        write_u64_be(&mut lens, 8, ct_bits);
+        proof {
+            assert(lens@ =~= Seq::new(16, |k: int|
+                if k < 8 { spec_u64_be_byte(aad_bits, k) } else { spec_u64_be_byte(ct_bits, k - 8) }));
+            lemma_read_u64_be_write_u64_be(aad_bits, ct_bits);
+            assert(spec_read_u64_be(lens@, 0) == aad_bits);
+            assert(spec_read_u64_be(lens@, 8) == ct_bits);
+        }
+        ghash_update_padded_pclmul(&h_block, &mut y_bytes, &lens);
+        zeroize_16(&mut h_block);
+        let nh = read_u64_be(&y_bytes, 0);
+        let nl = read_u64_be(&y_bytes, 8);
+        zeroize_16(&mut y_bytes);
+        proof {
+            assert(spec_ghash_update_padded(y2_hi, y2_lo, h_hi, h_lo, lens@)
+                == spec_ghash_mul(y2_hi ^ aad_bits, y2_lo ^ ct_bits, h_hi, h_lo)) by {
+                reveal_with_fuel(spec_ghash_update_from, 2);
+                assert(lens@.len() == 16);
+            };
+        }
+
+        let mut s_block = [0u8; 16];
+        aes128_ctr_xor_aesni(rk, nonce, 1, &zero_block, &mut s_block);
+        proof {
+            let j0 = Seq::new(16, |k: int| if k < 12 { nonce@[k] } else if k < 15 { 0u8 } else { 1u8 });
+            let exp_s = spec_aes128_encrypt_block(rk@, j0);
+            lemma_aes128_encrypt_block_len(rk@, j0);
+            assert(
+                ((1u32 >> 24u32) & 0xffu32) == 0u32
+                && ((1u32 >> 16u32) & 0xffu32) == 0u32
+                && ((1u32 >> 8u32) & 0xffu32) == 0u32
+                && (1u32 & 0xffu32) == 1u32
+            ) by (bit_vector);
+            assert(spec_aes128_ctr_block(nonce@, 1) =~= j0);
+            assert forall|k: int| 0 <= k < 16 implies #[trigger] s_block@[k] == exp_s[k] by {
+                lemma_zero_xor_u8(spec_aes128_ctr_stream_byte(rk@, nonce@, 1, k));
+                assert(k / 16 == 0 && k % 16 == k);
+                assert(spec_u32_wrapping_add(1u32, 0) == 1u32);
+            };
+            assert(s_block@ =~= exp_s);
+        }
+        let s_hi = read_u64_be(&s_block, 0);
+        let s_lo = read_u64_be(&s_block, 8);
+        zeroize_16(&mut s_block);
+
+        let mut tag = [0u8; 16];
+        write_u64_be(&mut tag, 0, nh ^ s_hi);
+        write_u64_be(&mut tag, 8, nl ^ s_lo);
+        proof {
+            reveal(spec_aes128_gcm_tag);
+            let t_hi = nh ^ s_hi;
+            let t_lo = nl ^ s_lo;
+            assert(tag@ =~= Seq::new(16, |k: int| if k < 8 { spec_u64_be_byte(t_hi, k) } else { spec_u64_be_byte(t_lo, k - 8) }));
+        }
+        return tag;
+    }
+
     let mut h_block = aes128_encrypt_block(rk, &zero_block);
     let h_hi = read_u64_be(&h_block, 0);
     let h_lo = read_u64_be(&h_block, 8);
@@ -2333,8 +2526,6 @@ pub fn aes128_gcm_compute_tag(
     ghash_update_padded(&mut y_hi, &mut y_lo, h_hi, h_lo, aad);
     ghash_update_padded(&mut y_hi, &mut y_lo, h_hi, h_lo, ciphertext);
 
-    let aad_bits: u64 = ((aad.len() as u64) & 0x1fff_ffff_ffff_ffffu64) << 3;
-    let ct_bits: u64 = ((ciphertext.len() as u64) & 0x1fff_ffff_ffff_ffffu64) << 3;
     let (nh, nl) = ghash_mul(y_hi ^ aad_bits, y_lo ^ ct_bits, h_hi, h_lo);
 
     let mut j0 = [0u8; 16];
@@ -2400,11 +2591,20 @@ pub fn aes128_gcm_encrypt(
                 )
         }),
 {
-    let mut rk = aes128_expand_key(key);
+    let mut rk = [0u8; 176];
+    if has_aes_gcm_vex() {
+        aes128_expand_key_aesni(key, &mut rk);
+    } else {
+        rk = aes128_expand_key(key);
+    }
     let ghost rk_view = rk@;
     let plen = plaintext.len();
     let _out_len = out.len();
-    aes128_ctr_xor(&rk, nonce, 2, plaintext, out);
+    if has_aes_gcm_vex() {
+        aes128_ctr_xor_aesni(&rk, nonce, 2, plaintext, out);
+    } else {
+        aes128_ctr_xor(&rk, nonce, 2, plaintext, out);
+    }
     let ghost ct_seq = out@.subrange(0, plen as int);
     let ct_slice = &out[..plen];
     proof {
@@ -2484,7 +2684,12 @@ pub fn aes128_gcm_decrypt(
     if total < 16 {
         return None;
     }
-    let mut rk = aes128_expand_key(key);
+    let mut rk = [0u8; 176];
+    if has_aes_gcm_vex() {
+        aes128_expand_key_aesni(key, &mut rk);
+    } else {
+        rk = aes128_expand_key(key);
+    }
     let plen = total - 16;
     let ct = &ciphertext_and_tag[..plen];
     proof {
@@ -2511,7 +2716,11 @@ pub fn aes128_gcm_decrypt(
         zeroize_176(&mut rk);
         return None;
     }
-    aes128_ctr_xor(&rk, nonce, 2, ct, out);
+    if has_aes_gcm_vex() {
+        aes128_ctr_xor_aesni(&rk, nonce, 2, ct, out);
+    } else {
+        aes128_ctr_xor(&rk, nonce, 2, ct, out);
+    }
     zeroize_176(&mut rk);
     Some(plen)
 }

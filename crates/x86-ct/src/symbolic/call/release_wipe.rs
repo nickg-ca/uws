@@ -495,8 +495,111 @@ fn pub_range_disjoint_from_callee_region_exec(
     false
 }
 
+pub(crate) open spec fn spec_no_secret_or_param_ov_in_region(
+    ovs: Seq<TrackedMemByte>,
+    cr: int,
+) -> bool {
+    forall|oi: int| 0 <= oi < ovs.len() ==>
+        (#[trigger] ovs[oi]).region_idx as int != cr
+        || match ovs[oi].val {
+            AbsByte::Const(_) | AbsByte::PubExpr { .. } => true,
+            _ => false,
+        }
+}
+
+pub(crate) proof fn lemma_lookup_override_no_secret_or_param(
+    ovs: Seq<TrackedMemByte>,
+    cr: int,
+    off: int,
+    ab: AbsByte,
+)
+    requires
+        0 <= cr <= 255,
+        spec_no_secret_or_param_ov_in_region(ovs, cr),
+        spec_lookup_override_opt(ovs, cr as u8, off) == Some(ab),
+    ensures
+        match ab {
+            AbsByte::Const(_) | AbsByte::PubExpr { .. } => true,
+            _ => false,
+        },
+    decreases ovs.len(),
+{
+    if ovs.len() > 0 {
+        let last_i = ovs.len() - 1;
+        let last = ovs[last_i];
+        if last.region_idx == (cr as u8) && (last.off as int) == off {
+            assert(ovs[last_i].region_idx as int == cr);
+            assert(ab == last.val);
+        } else {
+            let prefix = ovs.subrange(0, last_i);
+            assert forall|oi: int| 0 <= oi < prefix.len() implies
+                (#[trigger] prefix[oi]).region_idx as int != cr
+                || match prefix[oi].val {
+                    AbsByte::Const(_) | AbsByte::PubExpr { .. } => true,
+                    _ => false,
+                }
+            by {
+                assert(prefix[oi] == ovs[oi]);
+            };
+            lemma_lookup_override_no_secret_or_param(prefix, cr, off, ab);
+        }
+    }
+}
+
+pub(crate) open spec fn spec_addr_in_pub_unknown_exit_region(
+    callee_nodes: Seq<SymNode>,
+    callee_regions: Seq<MemRegionSpec>,
+    exit_ovs: Seq<TrackedMemByte>,
+    env_cal: PubEnv,
+    a: u64,
+) -> bool {
+    exists|cr: int|
+        0 <= cr < callee_regions.len()
+        && (#[trigger] callee_regions[cr]).default_class == RegionDefault::PubUnknown
+        && !callee_regions[cr].is_dma
+        && spec_region_uses_overrides(callee_regions[cr].kind)
+        && spec_region_is_writable(callee_regions[cr].kind)
+        && spec_no_secret_or_param_ov_in_region(exit_ovs, cr)
+        && spec_region_contains(
+            spec_region_base(callee_nodes, callee_regions[cr], env_cal),
+            spec_region_len(callee_nodes, callee_regions[cr], env_cal),
+            a,
+        )
+}
+
+fn check_no_secret_or_param_ov_in_region_exec(
+    ovs: &[TrackedMemByte],
+    cr: usize,
+) -> (ok: bool)
+    ensures
+        ok <==> spec_no_secret_or_param_ov_in_region(ovs@, cr as int),
+{
+    let mut i: usize = 0;
+    while i < ovs.len()
+        invariant
+            0 <= i <= ovs@.len(),
+            forall|oi: int| 0 <= oi < (i as int) ==>
+                (#[trigger] ovs@[oi]).region_idx as int != (cr as int)
+                || match ovs@[oi].val {
+                    AbsByte::Const(_) | AbsByte::PubExpr { .. } => true,
+                    _ => false,
+                },
+        decreases ovs@.len() - i,
+    {
+        if (ovs[i].region_idx as usize) == cr {
+            match ovs[i].val {
+                AbsByte::Const(_) | AbsByte::PubExpr { .. } => {}
+                _ => return false,
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
 /// **Rule B5b**: Checks whether every byte of callee region `cr` lies inside caller `PubMemRange`
-/// `pr` AND is covered by a full-region `PubMemRange` in `callee_exit_prs`.
+/// `pr` AND is covered by a full-region exit `PubMemRange` (or a non-DMA writable `PubUnknown`
+/// region with zero `Secret`/`Param` exit overrides).
 #[verifier::spinoff_prover]
 #[verifier::rlimit(120)]
 fn callee_writable_region_covered_by_pr_and_exit_prs_exec(
@@ -521,6 +624,7 @@ fn callee_writable_region_covered_by_pr_and_exit_prs_exec(
         spec_nodes_wf(caller_nodes@, caller_num_vars as int),
         spec_regions_wf(caller_regions@, caller_nodes@.len() as int),
         cr < callee.regions@.len(),
+        spec_region_is_writable(callee.regions@[cr as int].kind),
         callee.func_nodes@.len() <= full_cal_nm@.len(),
         (callee.num_exit_vars as nat) <= full_cal_vs@.len(),
         forall|j: int| 0 <= j < callee.func_nodes@.len() ==>
@@ -593,7 +697,14 @@ fn callee_writable_region_covered_by_pr_and_exit_prs_exec(
                 )
             ==> (
                 spec_addr_in_pub_range(caller_nodes@, caller_regions@, pr, env, a)
-                && spec_addr_in_pub_ranges(callee.func_nodes@, callee.regions@, callee_exit_prs@, exit_cal_env, a)
+                && (
+                    spec_addr_in_pub_ranges(callee.func_nodes@, callee.regions@, callee_exit_prs@, exit_cal_env, a)
+                    || spec_addr_in_pub_unknown_exit_region(
+                        callee.func_nodes@, callee.regions@, callee.exit_overrides@,
+                        spec_subst_env(caller_nodes@, full_cal_vs@.subrange(0, callee.num_func_vars as int), env),
+                        a,
+                    )
+                )
             ),
 {
     let hr = bind.caller_region_idx;
@@ -632,6 +743,7 @@ fn callee_writable_region_covered_by_pr_and_exit_prs_exec(
         invariant
             0 <= ci <= callee_exit_prs@.len(),
             cr < callee.regions@.len(),
+        spec_region_is_writable(callee.regions@[cr as int].kind),
             c_reg == callee.regions@[cr as int],
             (c_reg.len_node as int) < callee.func_nodes@.len(),
             spec_func_wf(*callee, rdata_base, rdata@),
@@ -674,9 +786,12 @@ fn callee_writable_region_covered_by_pr_and_exit_prs_exec(
         }
         ci += 1;
     }
-    let Some(found_ci) = exit_ci else {
+    let pub_unknown_exit = exit_ci.is_none()
+        && matches!(c_reg.default_class, RegionDefault::PubUnknown)
+        && check_no_secret_or_param_ov_in_region_exec(callee.exit_overrides, cr);
+    if exit_ci.is_none() && !pub_unknown_exit {
         return false;
-    };
+    }
 
     // Check 1: every byte of callee region `cr` lies inside caller `pr`.
     let mut in_pr = false;
@@ -945,7 +1060,6 @@ fn callee_writable_region_covered_by_pr_and_exit_prs_exec(
         by {
             assert(nm_exit[j] == full_cal_nm@[j]);
         };
-        let cpr = callee_exit_prs@[found_ci as int];
         assert forall|env: PubEnv, exit_cal_env: PubEnv, a: u64|
             #![trigger
                 spec_region_contains(
@@ -974,7 +1088,14 @@ fn callee_writable_region_covered_by_pr_and_exit_prs_exec(
                 )
             implies (
                 spec_addr_in_pub_range(caller_nodes@, caller_regions@, pr, env, a)
-                && spec_addr_in_pub_ranges(callee.func_nodes@, callee.regions@, callee_exit_prs@, exit_cal_env, a)
+                && (
+                    spec_addr_in_pub_ranges(callee.func_nodes@, callee.regions@, callee_exit_prs@, exit_cal_env, a)
+                    || spec_addr_in_pub_unknown_exit_region(
+                        callee.func_nodes@, callee.regions@, callee.exit_overrides@,
+                        spec_subst_env(caller_nodes@, vs_entry, env),
+                        a,
+                    )
+                )
             )
         by {
             let env_cal = spec_subst_env(caller_nodes@, vs_entry, env);
@@ -998,26 +1119,40 @@ fn callee_writable_region_covered_by_pr_and_exit_prs_exec(
             lemma_eval_node_env_prefix(csub, callee.num_func_vars as nat, c_reg.len_node as nat, env_cal, env_cal_exit);
             assert(spec_eval_node(caller_nodes@, cl_m as nat, env) == cl);
 
-            lemma_eval_node_prefix(csub, callee.func_nodes@, c_reg.base_node as nat, env_cal);
-            lemma_eval_node_prefix(csub, callee.func_nodes@, c_reg.base_node as nat, exit_cal_env);
-            lemma_eval_node_env_prefix(csub, callee.num_func_vars as nat, c_reg.base_node as nat, exit_cal_env, env_cal);
-            lemma_eval_node_prefix(csub, callee.func_nodes@, c_reg.len_node as nat, exit_cal_env);
-            lemma_eval_node_env_prefix(csub, callee.num_func_vars as nat, c_reg.len_node as nat, exit_cal_env, env_cal);
+            if let Some(found_ci) = exit_ci {
+                let cpr = callee_exit_prs@[found_ci as int];
+                lemma_eval_node_prefix(csub, callee.func_nodes@, c_reg.base_node as nat, env_cal);
+                lemma_eval_node_prefix(csub, callee.func_nodes@, c_reg.base_node as nat, exit_cal_env);
+                lemma_eval_node_env_prefix(csub, callee.num_func_vars as nat, c_reg.base_node as nat, exit_cal_env, env_cal);
+                lemma_eval_node_prefix(csub, callee.func_nodes@, c_reg.len_node as nat, exit_cal_env);
+                lemma_eval_node_env_prefix(csub, callee.num_func_vars as nat, c_reg.len_node as nat, exit_cal_env, env_cal);
 
-            assert(spec_region_base(callee.func_nodes@, c_reg, exit_cal_env) == cb);
-            assert(spec_region_len(callee.func_nodes@, c_reg, exit_cal_env) == cl);
-            lemma_eval_const_node(callee.func_nodes@, cpr.off_node as nat, 0u64, exit_cal_env);
-            if exit_exact_len {
-                assert(spec_eval_node(callee.func_nodes@, cpr.len_node as nat, exit_cal_env) == cl);
+                assert(spec_region_base(callee.func_nodes@, c_reg, exit_cal_env) == cb);
+                assert(spec_region_len(callee.func_nodes@, c_reg, exit_cal_env) == cl);
+                lemma_eval_const_node(callee.func_nodes@, cpr.off_node as nat, 0u64, exit_cal_env);
+                if exit_exact_len {
+                    assert(spec_eval_node(callee.func_nodes@, cpr.len_node as nat, exit_cal_env) == cl);
+                } else {
+                    lemma_eval_const_node(callee.func_nodes@, cpr.len_node as nat, cpr_len_v, exit_cal_env);
+                    lemma_eval_const_node(callee.func_nodes@, c_reg.len_node as nat, reg_len_v, exit_cal_env);
+                    assert(cl == reg_len_v && cpr_len_v >= reg_len_v);
+                }
+                assert(spec_addr_in_pub_range(callee.func_nodes@, callee.regions@, cpr, exit_cal_env, a));
+                lemma_addr_in_pub_range_implies_in_ranges(
+                    callee.func_nodes@, callee.regions@, callee_exit_prs@, exit_cal_env, a, found_ci as int,
+                );
             } else {
-                lemma_eval_const_node(callee.func_nodes@, cpr.len_node as nat, cpr_len_v, exit_cal_env);
-                lemma_eval_const_node(callee.func_nodes@, c_reg.len_node as nat, reg_len_v, exit_cal_env);
-                assert(cl == reg_len_v && cpr_len_v >= reg_len_v);
+                assert(pub_unknown_exit);
+                assert(callee.regions@[cr as int] == c_reg);
+                assert(spec_region_is_writable(c_reg.kind));
+                assert(spec_region_uses_overrides(c_reg.kind));
+                assert(!c_reg.is_dma);
+                assert(c_reg.default_class == RegionDefault::PubUnknown);
+                assert(spec_no_secret_or_param_ov_in_region(callee.exit_overrides@, cr as int));
+                assert(spec_addr_in_pub_unknown_exit_region(
+                    callee.func_nodes@, callee.regions@, callee.exit_overrides@, env_cal, a,
+                ));
             }
-            assert(spec_addr_in_pub_range(callee.func_nodes@, callee.regions@, cpr, exit_cal_env, a));
-            lemma_addr_in_pub_range_implies_in_ranges(
-                callee.func_nodes@, callee.regions@, callee_exit_prs@, exit_cal_env, a, found_ci as int,
-            );
 
             match caller_nodes@[pr.off_node as int] {
                 SymNode::Const(po) => lemma_eval_const_node(caller_nodes@, pr.off_node as nat, po, env),
@@ -1506,6 +1641,11 @@ pub(crate) fn wipe_callee_writable_pub_ranges_exec(
                     || spec_addr_in_pub_ranges(
                         callee.func_nodes@, callee.regions@, callee_exit_prs@, exit_cal_env, a,
                     )
+                    || spec_addr_in_pub_unknown_exit_region(
+                        callee.func_nodes@, callee.regions@, callee.exit_overrides@,
+                        spec_subst_env(caller_nodes@, full_cal_vs@.subrange(0, callee.num_func_vars as int), env),
+                        a,
+                    )
                 )
                 && spec_addr_in_pub_ranges(
                     caller_nodes@, caller_regions@, pub_ranges@.subrange(0, pr_len as int), env, a,
@@ -1587,6 +1727,11 @@ pub(crate) fn wipe_callee_writable_pub_ranges_exec(
                     || spec_addr_in_pub_ranges(
                         callee.func_nodes@, callee.regions@, callee_exit_prs@, exit_cal_env, a,
                     )
+                    || spec_addr_in_pub_unknown_exit_region(
+                        callee.func_nodes@, callee.regions@, callee.exit_overrides@,
+                        spec_subst_env(caller_nodes@, vs_entry, env),
+                        a,
+                    )
                 ),
         decreases pr_len - pi,
     {
@@ -1657,6 +1802,11 @@ pub(crate) fn wipe_callee_writable_pub_ranges_exec(
                         spec_mask_has_region(untouched_callee_regions, cw)
                         || spec_addr_in_pub_ranges(
                             callee.func_nodes@, callee.regions@, callee_exit_prs@, exit_cal_env, a,
+                        )
+                        || spec_addr_in_pub_unknown_exit_region(
+                            callee.func_nodes@, callee.regions@, callee.exit_overrides@,
+                            spec_subst_env(caller_nodes@, vs_entry, env),
+                            a,
                         )
                     ),
             decreases callee.regions@.len() - cr,
@@ -1736,6 +1886,11 @@ pub(crate) fn wipe_callee_writable_pub_ranges_exec(
                             || spec_addr_in_pub_ranges(
                                 callee.func_nodes@, callee.regions@, callee_exit_prs@, exit_cal_env, a,
                             )
+                            || spec_addr_in_pub_unknown_exit_region(
+                                callee.func_nodes@, callee.regions@, callee.exit_overrides@,
+                                spec_subst_env(caller_nodes@, vs_entry, env),
+                                a,
+                            )
                         )
                     by {
                         let _ = callee.regions@[cw];
@@ -1812,6 +1967,11 @@ pub(crate) fn wipe_callee_writable_pub_ranges_exec(
                         || spec_addr_in_pub_ranges(
                             callee.func_nodes@, callee.regions@, callee_exit_prs@, exit_cal_env, a,
                         )
+                        || spec_addr_in_pub_unknown_exit_region(
+                            callee.func_nodes@, callee.regions@, callee.exit_overrides@,
+                            spec_subst_env(caller_nodes@, vs_entry, env),
+                            a,
+                        )
                     )
                 by {
                     if j < (old_out_len as int) {
@@ -1874,6 +2034,11 @@ pub(crate) fn wipe_callee_writable_pub_ranges_exec(
                     )
                     || spec_addr_in_pub_ranges(
                         callee.func_nodes@, callee.regions@, callee_exit_prs@, exit_cal_env, a,
+                    )
+                    || spec_addr_in_pub_unknown_exit_region(
+                        callee.func_nodes@, callee.regions@, callee.exit_overrides@,
+                        spec_subst_env(caller_nodes@, vs_entry, env),
+                        a,
                     )
                 )
                 && spec_addr_in_pub_ranges(caller_nodes@, caller_regions@, src_prs, env, a)

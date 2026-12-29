@@ -1787,6 +1787,180 @@ fn step_sym_cmpxchg(
     }
 }
 
+#[verifier::spinoff_prover]
+#[verifier::rlimit(160)]
+pub(crate) fn step_sym_bmi2_adx(
+    nodes: &[SymNode],
+    num_vars: u16,
+    regions: &[MemRegionSpec],
+    steps: &[VerifiedStep],
+    rdata_base: u64,
+    rdata: &[u8],
+    core: &mut SymCoreState,
+    overrides: &mut [TrackedMemByte],
+    ov_len: &mut usize,
+    bctx: StepBlockCtx<'_>,
+    cur_var: &mut u16,
+    bound_load: &mut Option<FreshLoadBind>,
+    inst: X86Inst,
+    inst_len: u64,
+    hint: &InstCertHint,
+) -> (ok: bool)
+    requires
+        spec_nodes_wf(nodes@, num_vars as int),
+        spec_regions_wf(regions@, nodes@.len() as int),
+        spec_region_invs_basic_wf(bctx.region_invs@, regions@, nodes@),
+        (rdata_base as int) + (rdata@.len() as int) <= (u64::MAX as int) + 1,
+        spec_abs_regs_wf(old(core).regs@, nodes@.len() as int),
+        spec_sym_flags_wf(old(core).flags, nodes@.len() as int),
+        *old(ov_len) <= old(overrides)@.len(),
+        spec_overrides_wf(old(overrides)@.subrange(0, *old(ov_len) as int), regions@.len() as int, nodes@.len() as int),
+        spec_overrides_default_compat(regions@, old(overrides)@.subrange(0, *old(ov_len) as int)),
+        *old(bound_load) == None,
+        matches!(inst, X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. }),
+    ensures
+        final(overrides)@.len() == old(overrides)@.len(),
+        ok ==> (
+            *final(ov_len) <= final(overrides)@.len()
+            && spec_abs_regs_wf(final(core).regs@, nodes@.len() as int)
+            && spec_sym_flags_wf(final(core).flags, nodes@.len() as int)
+            && spec_overrides_wf(final(overrides)@.subrange(0, *final(ov_len) as int), regions@.len() as int, nodes@.len() as int)
+            && spec_overrides_default_compat(regions@, final(overrides)@.subrange(0, *final(ov_len) as int))
+            && spec_load_bind_step_ok(
+                nodes@, regions@, rdata_base, rdata@, steps@,
+                old(overrides)@.subrange(0, *old(ov_len) as int),
+                bctx, *old(cur_var), *final(cur_var), *old(bound_load), *final(bound_load),
+            )
+            && final(core).rip == old(core).rip.wrapping_add(inst_len)
+            && (forall|env: PubEnv|
+                spec_step_env_ok(
+                    nodes@, regions@, steps@, rdata_base, rdata@,
+                    old(overrides)@.subrange(0, *old(ov_len) as int), *final(bound_load), env,
+                )
+                ==> ({
+                    let rel_pre = #[trigger] spec_instantiate_rel(
+                        nodes@, regions@, old(core).regs@, old(core).flags, old(core).rip,
+                        old(overrides)@.subrange(0, *old(ov_len) as int), env,
+                    );
+                    spec_rel_step_post_ok(
+                        nodes@, regions@, bctx.region_invs@, *final(core),
+                        final(overrides)@.subrange(0, *final(ov_len) as int),
+                        inst, inst_len, env, rel_pre,
+                        spec_step_bmi2_adx_ct(inst, inst_len, rel_pre),
+                    )
+                }))
+        ),
+{
+    let fallthrough = core.rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Mulx { width, dst_hi, dst_lo, src } => {
+            if !matches!(width, Width::W32 | Width::W64) || dst_hi >= 16 || dst_lo >= 16 {
+                return false;
+            }
+            let Some(_loc) = resolve_rm_sym(nodes, num_vars, regions, steps, rdata_base, rdata, &core.regs, src, width, fallthrough, hint.mem_src) else {
+                return false;
+            };
+            let Some(_aw_b) = read_loc_sym(nodes, num_vars, regions, steps, rdata_base, rdata, &core.regs, overrides, *ov_len, bctx, cur_var, bound_load, _loc, width, true) else {
+                return false;
+            };
+            write_reg_abs_exec(&mut core.regs, dst_lo, width, true, word_secret_abs(), Ghost(nodes@.len() as int));
+            write_reg_abs_exec(&mut core.regs, dst_hi, width, true, word_secret_abs(), Ghost(nodes@.len() as int));
+            core.rip = fallthrough;
+            proof {
+                reveal(spec_step_bmi2_adx_ct);
+                reveal(spec_step_obs_raw_ct);
+                reveal(spec_step_bmi2_adx_obs_ct);
+                let ovs = old(overrides)@.subrange(0, *old(ov_len) as int);
+                assert forall|env: PubEnv|
+                    spec_step_env_ok(nodes@, regions@, steps@, rdata_base, rdata@, ovs, *final(bound_load), env)
+                    implies ({
+                        let rel_pre = #[trigger] spec_instantiate_rel(
+                            nodes@, regions@, old(core).regs@, old(core).flags, old(core).rip, ovs, env,
+                        );
+                        spec_rel_step_post_ok(
+                            nodes@, regions@, bctx.region_invs@, *final(core), ovs,
+                            inst, inst_len, env, rel_pre,
+                            spec_step_bmi2_adx_ct(inst, inst_len, rel_pre),
+                        )
+                    })
+                by {
+                    let rel_pre = spec_instantiate_rel(nodes@, regions@, old(core).regs@, old(core).flags, old(core).rip, ovs, env);
+                    let r_pre = rel_pre.regs;
+                    let (sw_lo, sw_hi) = match (spec_word_to_public(spec_read_reg_rel(r_pre, 2u8, width, true), width), spec_word_to_public(spec_read_loc_ct(rel_pre, spec_eval_sym_loc(nodes@, _loc, env), width, true).unwrap(), width)) {
+                        (Some(va), Some(vb)) => {
+                            let (lo, hi, _) = spec_compute_mul128(false, width, va, vb);
+                            (spec_word_from_public(lo), spec_word_from_public(hi))
+                        }
+                        _ => (spec_word_secret(), spec_word_secret()),
+                    };
+                    lemma_write_reg_rel_subsumes(r_pre, r_pre, dst_lo, width, true, spec_word_secret(), sw_lo);
+                    lemma_write_reg_rel_subsumes(spec_write_reg_rel(r_pre, dst_lo, width, true, spec_word_secret()), spec_write_reg_rel(r_pre, dst_lo, width, true, sw_lo), dst_hi, width, true, spec_word_secret(), sw_hi);
+                    lemma_lift_non_mem_write_step(nodes@, regions@, bctx.region_invs@, *old(core), *final(core), ovs, inst, inst_len, env, spec_step_bmi2_adx_ct(inst, inst_len, rel_pre));
+                };
+            }
+            true
+        }
+        X86Inst::Adcx { width, dst_reg, src } | X86Inst::Adox { width, dst_reg, src } => {
+            if !matches!(width, Width::W32 | Width::W64) || dst_reg >= 16 {
+                return false;
+            }
+            let Some(_loc) = resolve_rm_sym(nodes, num_vars, regions, steps, rdata_base, rdata, &core.regs, src, width, fallthrough, hint.mem_src) else {
+                return false;
+            };
+            let Some(_aw_b) = read_loc_sym(nodes, num_vars, regions, steps, rdata_base, rdata, &core.regs, overrides, *ov_len, bctx, cur_var, bound_load, _loc, width, true) else {
+                return false;
+            };
+            write_reg_abs_exec(&mut core.regs, dst_reg, width, true, word_secret_abs(), Ghost(nodes@.len() as int));
+            if matches!(inst, X86Inst::Adcx { .. }) {
+                core.flags = SymFlags { cf: AbsFlag::Secret, ..core.flags };
+            } else {
+                core.flags = SymFlags { of: AbsFlag::Secret, ..core.flags };
+            }
+            core.rip = fallthrough;
+            proof {
+                reveal(spec_step_bmi2_adx_ct);
+                reveal(spec_step_obs_raw_ct);
+                reveal(spec_step_bmi2_adx_obs_ct);
+                let ovs = old(overrides)@.subrange(0, *old(ov_len) as int);
+                assert forall|env: PubEnv|
+                    spec_step_env_ok(nodes@, regions@, steps@, rdata_base, rdata@, ovs, *final(bound_load), env)
+                    implies ({
+                        let rel_pre = #[trigger] spec_instantiate_rel(
+                            nodes@, regions@, old(core).regs@, old(core).flags, old(core).rip, ovs, env,
+                        );
+                        spec_rel_step_post_ok(
+                            nodes@, regions@, bctx.region_invs@, *final(core), ovs,
+                            inst, inst_len, env, rel_pre,
+                            spec_step_bmi2_adx_ct(inst, inst_len, rel_pre),
+                        )
+                    })
+                by {
+                    let rel_pre = spec_instantiate_rel(nodes@, regions@, old(core).regs@, old(core).flags, old(core).rip, ovs, env);
+                    let r_pre = rel_pre.regs;
+                    let sw_ex = spec_step_bmi2_adx_ct(inst, inst_len, rel_pre).unwrap();
+                    let sw_d = spec_read_reg_rel(r_pre, dst_reg, width, true);
+                    let sw_s = spec_read_loc_ct(rel_pre, spec_eval_sym_loc(nodes@, _loc, env), width, true).unwrap();
+                    let sw_res = match (
+                        spec_word_to_public(sw_d, width),
+                        spec_word_to_public(sw_s, width),
+                        if matches!(inst, X86Inst::Adcx { .. }) { rel_pre.flags.cf } else { rel_pre.flags.of },
+                    ) {
+                        (Some(vd), Some(vs), SecBit::Public(cin)) => {
+                            let (r, _) = crate::isa::model::spec_compute_adcx_adox(vd, vs, cin, width);
+                            spec_word_from_public(r)
+                        }
+                        _ => spec_word_secret(),
+                    };
+                    lemma_write_reg_rel_subsumes(r_pre, r_pre, dst_reg, width, true, spec_word_secret(), sw_res);
+                    lemma_lift_non_mem_write_step(nodes@, regions@, bctx.region_invs@, *old(core), *final(core), ovs, inst, inst_len, env, Some(sw_ex));
+                };
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Verified symbolic abstract transformer for all non-terminator `X86Inst` variants
 /// whose outputs do not read `ExtStepInput`.
 pub fn step_sym_inst(
@@ -1866,6 +2040,8 @@ pub fn step_sym_inst(
             step_sym_dshift_bt(nodes, num_vars, regions, steps, rdata_base, rdata, core, overrides, ov_len, bctx, cur_var, bound_load, inst, inst_len, hint),
         X86Inst::Mul { .. } | X86Inst::Div { .. } =>
             step_sym_mul_div(nodes, num_vars, regions, steps, rdata_base, rdata, core, overrides, ov_len, bctx, cur_var, bound_load, inst, inst_len, hint),
+        X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. } =>
+            step_sym_bmi2_adx(nodes, num_vars, regions, steps, rdata_base, rdata, core, overrides, ov_len, bctx, cur_var, bound_load, inst, inst_len, hint),
         X86Inst::Bswap { .. } | X86Inst::Setcc { .. } | X86Inst::Cmovcc { .. } =>
             step_sym_misc_cond(nodes, num_vars, regions, steps, rdata_base, rdata, core, overrides, ov_len, bctx, cur_var, bound_load, inst, inst_len, hint),
         X86Inst::Push { .. } | X86Inst::Pop { .. } | X86Inst::Leave =>

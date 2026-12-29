@@ -234,6 +234,7 @@ pub fn ensure_safety_rsp_bounds_in_func(
     for (bi, blk) in func.blocks.iter_mut().enumerate() {
         let mut needed: Vec<u16> = Vec::new();
         let mut core = blk.entry_core;
+        let mut ymm_opt = func.uses_simd.then(|| func.block_entry_ymms[bi]);
         let mut ov_buf = [TrackedMemByte {
             region_idx: 0,
             off: 0,
@@ -270,7 +271,45 @@ pub fn ensure_safety_rsp_bounds_in_func(
             let mut bound_load: Option<FreshLoadBind> = None;
             let is_st_hw_rng = matches!(inst, X86Inst::Rdrand { .. } | X86Inst::Rdseed { .. })
                 && hint.res_hi_node.is_some();
-            let ok = if is_st_hw_rng {
+            let ok = if let Some(ymm) = ymm_opt.as_mut() {
+                if let X86Inst::Simd(si) = inst {
+                    uws_x86_ct::symbolic::simd::step_sym_simd_inst(
+                        &blk.nodes,
+                        blk.num_vars,
+                        &func.regions,
+                        &blk.steps,
+                        pe.rdata_base,
+                        &pe.rdata,
+                        &mut core,
+                        ymm,
+                        &mut ov_buf,
+                        &mut ov_len,
+                        bctx,
+                        &mut cur_var,
+                        si,
+                        inst_len as u64,
+                        hint,
+                    )
+                } else {
+                    step_sym_inst(
+                        &blk.nodes,
+                        blk.num_vars,
+                        &func.regions,
+                        &blk.steps,
+                        pe.rdata_base,
+                        &pe.rdata,
+                        &mut core,
+                        &mut ov_buf,
+                        &mut ov_len,
+                        bctx,
+                        &mut cur_var,
+                        &mut bound_load,
+                        inst,
+                        inst_len as u64,
+                        hint,
+                    )
+                }
+            } else if is_st_hw_rng {
                 step_sym_hw_rng_single_trace(
                     &blk.nodes,
                     blk.num_vars,
@@ -1186,6 +1225,7 @@ pub fn check_safety_block_exec_mirror(
     let mut ov_len = blk.entry_overrides.len();
     ov_buf[..ov_len].copy_from_slice(&blk.entry_overrides);
     let mut cur_var = blk.num_entry_vars;
+    let mut ymm_opt = func.uses_simd.then(|| func.block_entry_ymms[bi]);
 
     match rsp_already_checked_in_stack(&blk.nodes, &blk.steps, stack_base, stack_len, &core.regs) {
         Ok(None) => {}
@@ -1221,7 +1261,45 @@ pub fn check_safety_block_exec_mirror(
         let mut bound_load: Option<FreshLoadBind> = None;
         let is_st_hw_rng = matches!(inst, X86Inst::Rdrand { .. } | X86Inst::Rdseed { .. })
             && hint.res_hi_node.is_some();
-        let ok = if is_st_hw_rng {
+        let ok = if let Some(ymm) = ymm_opt.as_mut() {
+            if let X86Inst::Simd(si) = inst {
+                uws_x86_ct::symbolic::simd::step_sym_simd_inst(
+                    &blk.nodes,
+                    blk.num_vars,
+                    &func.regions,
+                    &blk.steps,
+                    pe.rdata_base,
+                    &pe.rdata,
+                    &mut core,
+                    ymm,
+                    &mut ov_buf,
+                    &mut ov_len,
+                    bctx,
+                    &mut cur_var,
+                    si,
+                    inst_len as u64,
+                    hint,
+                )
+            } else {
+                step_sym_inst(
+                    &blk.nodes,
+                    blk.num_vars,
+                    &func.regions,
+                    &blk.steps,
+                    pe.rdata_base,
+                    &pe.rdata,
+                    &mut core,
+                    &mut ov_buf,
+                    &mut ov_len,
+                    bctx,
+                    &mut cur_var,
+                    &mut bound_load,
+                    inst,
+                    inst_len as u64,
+                    hint,
+                )
+            }
+        } else if is_st_hw_rng {
             step_sym_hw_rng_single_trace(
                 &blk.nodes,
                 blk.num_vars,

@@ -1267,6 +1267,7 @@ pub(crate) fn check_callee_entry_regs(
                     return false;
                 }
             }
+            AbsByte::CallerXmm(_) => return false,
             AbsByte::Const(_) | AbsByte::PubExpr { .. } => {
                 if !check_abs_byte_embed_subsumes(
                     callee_nodes,
@@ -1449,7 +1450,7 @@ pub(crate) fn check_callee_entry_overrides(
         proof {
             assert(spec_override_wf(callee_entry_ovs@[i as int], callee_regions@.len() as int, callee_len as int));
         }
-        if matches!(dov.val, AbsByte::Param(_)) {
+        if matches!(dov.val, AbsByte::Param(_) | AbsByte::CallerXmm(_)) {
             return false;
         }
         if !matches!(dov.val, AbsByte::Secret) {

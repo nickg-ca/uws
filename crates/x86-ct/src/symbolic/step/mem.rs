@@ -215,6 +215,45 @@ pub fn check_mem_addr_is_node(
     false
 }
 
+/// Generalized `spec_mem_access_valid` for arbitrary byte widths `1 <= access_bytes <= 32`
+/// (used by 16-byte / 32-byte SIMD memory loads and stores).
+pub open spec fn spec_mem_access_valid_n(
+    nodes: Seq<SymNode>,
+    regions: Seq<MemRegionSpec>,
+    access_bytes: int,
+    mc: MemAccessCert,
+    env: PubEnv,
+) -> bool {
+    let reg = regions[mc.region_idx as int];
+    let rbase = spec_region_base(nodes, reg, env);
+    let rlen = spec_region_len(nodes, reg, env);
+    let ea = spec_eval_node(nodes, mc.addr_node as nat, env);
+    1 <= access_bytes
+        && (ea as int) + access_bytes <= (u64::MAX as int) + 1
+        && (forall|k: int| 0 <= k < access_bytes ==>
+            spec_region_contains(rbase, rlen, #[trigger] ((ea + k) as u64)))
+        && (match mc.const_off {
+            None => true,
+            Some(c_off) => (ea as int) == (rbase as int) + (c_off as int),
+        })
+        && (match (mc.const_off, mc.sub_range) {
+            (None, Some(sr)) =>
+                (sr.lo as int) <= (ea as int) - (rbase as int)
+                && (ea as int) - (rbase as int) + access_bytes <= (sr.hi as int),
+            _ => true,
+        })
+        && (match (mc.const_off, mc.stride_slot) {
+            (None, Some(ss)) =>
+                ss.stride > 0
+                && (ss.field_off as int) + access_bytes <= (ss.stride as int)
+                && (ss.start_off as int) + (ss.max_count as int) * (ss.stride as int) <= (u32::MAX as int) - 8
+                && (exists|q: int| 0 <= q && q < (ss.max_count as int)
+                    && (#[trigger] (q * (ss.stride as int)))
+                        == (ea as int) - (rbase as int) - (ss.start_off as int) - (ss.field_off as int)),
+            _ => true,
+        })
+}
+
 pub open spec fn spec_mem_access_valid(
     nodes: Seq<SymNode>,
     regions: Seq<MemRegionSpec>,
@@ -678,6 +717,444 @@ fn check_mem_stride_slot(
         ),
 {
     check_stride_slot_at_off_node(nodes, num_vars, steps, mc.off_node, w.u8_len() as u64, ss)
+}
+
+#[verifier::rlimit(45)]
+fn check_mem_sub_range_n(
+    nodes: &[SymNode],
+    num_vars: u16,
+    steps: &[VerifiedStep],
+    access_bytes: u64,
+    mc: &MemAccessCert,
+    sr: MemSubRangeCert,
+) -> (ok: bool)
+    requires
+        spec_nodes_wf(nodes@, num_vars as int),
+        (mc.off_node as usize) < nodes.len(),
+        1 <= access_bytes <= 32,
+    ensures
+        ok ==> (forall|env: PubEnv|
+            spec_steps_hold_prefix(nodes@, steps@, steps@.len() as int, env) ==> ({
+                let voff = #[trigger] spec_eval_node(nodes@, mc.off_node as nat, env);
+                (sr.lo as int) <= (voff as int)
+                    && (voff as int) + (access_bytes as int) <= (sr.hi as int)
+            })),
+{
+    if sr.lo > sr.hi {
+        return false;
+    }
+    let lo_ok = if sr.lo == 0 {
+        true
+    } else if let Some(ls) = sr.lo_step {
+        (ls as usize) < steps.len()
+            && (sr.lo_const_node as usize) < nodes.len()
+            && sym_node_eq(nodes[sr.lo_const_node as usize], SymNode::Const(sr.lo as u64))
+            && constraint_eq_exec(
+                steps[ls as usize].out,
+                Constraint::Ule { a: sr.lo_const_node, b: mc.off_node },
+            )
+    } else {
+        false
+    };
+    if !lo_ok {
+        return false;
+    }
+    if (sr.hi_step as usize) >= steps.len()
+        || (sr.hi_const_node as usize) >= nodes.len()
+        || !sym_node_eq(nodes[sr.hi_const_node as usize], SymNode::Const(sr.hi as u64))
+    {
+        return false;
+    }
+
+    if access_bytes == 1
+        && constraint_eq_exec(
+            steps[sr.hi_step as usize].out,
+            Constraint::Ult { a: mc.off_node, b: sr.hi_const_node },
+        )
+    {
+        proof {
+            assert forall|env: PubEnv|
+                spec_steps_hold_prefix(nodes@, steps@, steps@.len() as int, env)
+                implies ({
+                    let voff = #[trigger] spec_eval_node(nodes@, mc.off_node as nat, env);
+                    (sr.lo as int) <= (voff as int)
+                        && (voff as int) + (access_bytes as int) <= (sr.hi as int)
+                })
+            by {
+                if sr.lo != 0 {
+                    let ls = sr.lo_step.unwrap();
+                    assert(spec_eval_constraint(nodes@, steps@[ls as int].out, env));
+                    lemma_eval_const_node(nodes@, sr.lo_const_node as nat, sr.lo as u64, env);
+                }
+                assert(spec_eval_constraint(nodes@, steps@[sr.hi_step as int].out, env));
+                lemma_eval_const_node(nodes@, sr.hi_const_node as nat, sr.hi as u64, env);
+            };
+        }
+        return true;
+    }
+
+    let Some(nos) = mc.no_ovf_step else { return false; };
+    if (nos as usize) >= steps.len() || (mc.wb_add_node as usize) >= nodes.len() {
+        return false;
+    }
+    let SymNode::AluVal {
+        bin_op: AluOp::Add,
+        w: Width::W64,
+        a: wa,
+        b: wb_node,
+        cf_in: AbsFlagPub::Const(false),
+    } = nodes[mc.wb_add_node as usize]
+    else {
+        return false;
+    };
+    if wa != mc.off_node
+        || (wb_node as usize) >= nodes.len()
+        || !sym_node_eq(nodes[wb_node as usize], SymNode::Const(access_bytes))
+    {
+        return false;
+    }
+    let no_ovf_ok = match steps[nos as usize].out {
+        Constraint::NoOverflowAdd { a, b } =>
+            (a == mc.off_node && b == wb_node) || (a == wb_node && b == mc.off_node),
+        _ => false,
+    };
+    let ule_ok = constraint_eq_exec(
+        steps[sr.hi_step as usize].out,
+        Constraint::Ule { a: mc.wb_add_node, b: sr.hi_const_node },
+    );
+    if !no_ovf_ok || !ule_ok {
+        return false;
+    }
+    proof {
+        assert forall|env: PubEnv|
+            spec_steps_hold_prefix(nodes@, steps@, steps@.len() as int, env)
+            implies ({
+                let voff = #[trigger] spec_eval_node(nodes@, mc.off_node as nat, env);
+                (sr.lo as int) <= (voff as int)
+                    && (voff as int) + (access_bytes as int) <= (sr.hi as int)
+            })
+        by {
+            let voff = spec_eval_node(nodes@, mc.off_node as nat, env);
+            if sr.lo != 0 {
+                let ls = sr.lo_step.unwrap();
+                assert(spec_eval_constraint(nodes@, steps@[ls as int].out, env));
+                lemma_eval_const_node(nodes@, sr.lo_const_node as nat, sr.lo as u64, env);
+            }
+            lemma_eval_const_node(nodes@, wb_node as nat, access_bytes, env);
+            lemma_eval_const_node(nodes@, sr.hi_const_node as nat, sr.hi as u64, env);
+            lemma_eval_alu_val_node(
+                nodes@, num_vars as int, mc.wb_add_node as nat,
+                AluOp::Add, Width::W64, wa, wb_node, false, env,
+            );
+            lemma_alu_w64_val_props(voff, access_bytes);
+            assert(spec_eval_constraint(nodes@, steps@[nos as int].out, env));
+            assert(spec_eval_constraint(nodes@, steps@[sr.hi_step as int].out, env));
+        };
+    }
+    true
+}
+
+/// Checks that `mc.addr_node` lies completely inside `regions[mc.region_idx]` for `access_bytes`
+/// (`1..=32`, handling both constant and symbolic `reg.len_node` plus optional `sub_range` and
+/// `stride_slot` witnesses).
+#[verifier::rlimit(55)]
+pub fn check_mem_access_in_bounds_n(
+    nodes: &[SymNode],
+    num_vars: u16,
+    regions: &[MemRegionSpec],
+    rdata_base: u64,
+    rdata: &[u8],
+    steps: &[VerifiedStep],
+    access_bytes: u64,
+    mc: &MemAccessCert,
+) -> (ok: bool)
+    requires
+        spec_nodes_wf(nodes@, num_vars as int),
+        spec_regions_wf(regions@, nodes@.len() as int),
+        (rdata_base as int) + (rdata@.len() as int) <= (u64::MAX as int) + 1,
+        (mc.addr_node as usize) < nodes.len(),
+        1 <= access_bytes <= 32,
+    ensures
+        ok ==> (
+            (mc.region_idx as int) < regions@.len()
+            && (forall|env: PubEnv|
+                spec_steps_hold_prefix(nodes@, steps@, steps@.len() as int, env)
+                    && spec_regions_env_valid(nodes@, regions@, rdata_base, rdata@, env)
+                ==> #[trigger] spec_mem_access_valid_n(nodes@, regions@, access_bytes as int, *mc, env))
+        ),
+{
+    let r_idx = mc.region_idx as usize;
+    if r_idx >= regions.len() {
+        return false;
+    }
+    let reg = regions[r_idx];
+    proof {
+        assert(spec_region_wf(regions@[r_idx as int], nodes@.len() as int));
+    }
+
+    match mc.const_off {
+        Some(c_off) => {
+            if mc.sub_range.is_some() || mc.stride_slot.is_some() {
+                return false;
+            }
+            let c_off_u64 = c_off as u64;
+            if let (SymNode::Const(cb), SymNode::Const(cl)) =
+                (nodes[reg.base_node as usize], nodes[reg.len_node as usize])
+            {
+                if c_off_u64 <= cl && cl - c_off_u64 >= access_bytes {
+                    if cb <= u64::MAX - (c_off_u64 + access_bytes - 1) {
+                        let target_ea = cb + c_off_u64;
+                        if sym_node_eq(nodes[mc.addr_node as usize], SymNode::Const(target_ea)) {
+                            proof {
+                                assert forall|env: PubEnv|
+                                    spec_steps_hold_prefix(nodes@, steps@, steps@.len() as int, env)
+                                        && spec_regions_env_valid(nodes@, regions@, rdata_base, rdata@, env)
+                                    implies #[trigger] spec_mem_access_valid_n(nodes@, regions@, access_bytes as int, *mc, env)
+                                by {
+                                    assert(regions@[r_idx as int] == reg);
+                                    lemma_eval_const_node(nodes@, reg.base_node as nat, cb, env);
+                                    lemma_eval_const_node(nodes@, reg.len_node as nat, cl, env);
+                                    lemma_eval_const_node(nodes@, mc.addr_node as nat, target_ea, env);
+                                };
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            let base_zero_case = c_off == 0 && check_step_proves_eq(steps, mc.off_eq_step, mc.addr_node, reg.base_node);
+            let addr_matches_off = if base_zero_case {
+                true
+            } else if (mc.off_add_node as usize) < nodes.len()
+                && check_step_proves_eq(steps, mc.off_eq_step, mc.addr_node, mc.off_add_node)
+            {
+                match nodes[mc.off_add_node as usize] {
+                    SymNode::AluVal { bin_op: AluOp::Add, w: Width::W64, a, b, cf_in: AbsFlagPub::Const(false) } =>
+                        a == reg.base_node && (b as usize) < nodes.len() && sym_node_eq(nodes[b as usize], SymNode::Const(c_off_u64)),
+                    SymNode::AddrVal { base: Some(bn), index: None, scale: 1, disp, mask: u64::MAX } =>
+                        bn == reg.base_node && disp == c_off_u64,
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if !addr_matches_off {
+                return false;
+            }
+
+            let end_u64 = c_off_u64 + access_bytes;
+            let bound_ok = if let SymNode::Const(const_rlen) = nodes[reg.len_node as usize] {
+                end_u64 <= const_rlen
+            } else if let Some(bs) = mc.bound_step {
+                if (bs as usize) < steps.len() {
+                    if let Constraint::Ule { a, b } = steps[bs as usize].out {
+                        b == reg.len_node && (a as usize) < nodes.len() && sym_node_eq(nodes[a as usize], SymNode::Const(end_u64))
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !bound_ok {
+                return false;
+            }
+
+            proof {
+                assert forall|env: PubEnv|
+                    spec_steps_hold_prefix(nodes@, steps@, steps@.len() as int, env)
+                        && spec_regions_env_valid(nodes@, regions@, rdata_base, rdata@, env)
+                    implies #[trigger] spec_mem_access_valid_n(nodes@, regions@, access_bytes as int, *mc, env)
+                by {
+                    assert(regions@[r_idx as int] == reg);
+                    let rbase = spec_region_base(nodes@, reg, env);
+                    let rlen = spec_region_len(nodes@, reg, env);
+                    if let SymNode::Const(const_rlen) = nodes@[reg.len_node as int] {
+                        lemma_eval_const_node(nodes@, reg.len_node as nat, const_rlen, env);
+                    } else {
+                        let bs = mc.bound_step.unwrap();
+                        assert(spec_eval_constraint(nodes@, steps@[bs as int].out, env));
+                        if let Constraint::Ule { a, .. } = steps@[bs as int].out {
+                            lemma_eval_const_node(nodes@, a as nat, end_u64, env);
+                        }
+                    }
+                    assert((c_off as int) + (access_bytes as int) <= (rlen as int));
+                    assert((rbase as int) + (rlen as int) <= (u64::MAX as int) + 1);
+                    assert((rbase as int) + (c_off as int) <= (u64::MAX as int));
+
+                    if base_zero_case {
+                        if mc.addr_node != reg.base_node {
+                            assert(spec_eval_constraint(nodes@, steps@[mc.off_eq_step.unwrap() as int].out, env));
+                        }
+                    } else {
+                        if mc.addr_node != mc.off_add_node {
+                            assert(spec_eval_constraint(nodes@, steps@[mc.off_eq_step.unwrap() as int].out, env));
+                        }
+                        match nodes@[mc.off_add_node as int] {
+                            SymNode::AluVal { bin_op: AluOp::Add, w: Width::W64, a, b, cf_in: AbsFlagPub::Const(false) } => {
+                                lemma_eval_const_node(nodes@, b as nat, c_off_u64, env);
+                                lemma_eval_alu_val_node(
+                                    nodes@, num_vars as int, mc.off_add_node as nat,
+                                    AluOp::Add, Width::W64, a, b, false, env,
+                                );
+                                lemma_alu_w64_val_props(rbase, c_off_u64);
+                            }
+                            SymNode::AddrVal { base: Some(bn), index: None, scale: 1, disp, mask: u64::MAX } => {
+                                lemma_eval_addr_val_node(
+                                    nodes@, num_vars as int, mc.off_add_node as nat,
+                                    Some(bn), None, 1, disp, u64::MAX, env,
+                                );
+                                assert((rbase.wrapping_add(0u64).wrapping_add(c_off_u64) & 0xffff_ffff_ffff_ffffu64)
+                                    == rbase.wrapping_add(c_off_u64)) by (bit_vector);
+                            }
+                            _ => {}
+                        }
+                    }
+                };
+            }
+            true
+        }
+        None => {
+            if (mc.off_node as usize) >= nodes.len() || (mc.off_add_node as usize) >= nodes.len() {
+                return false;
+            }
+            if !check_step_proves_eq(steps, mc.off_eq_step, mc.addr_node, mc.off_add_node) {
+                return false;
+            }
+            let off_sum_ok = match nodes[mc.off_add_node as usize] {
+                SymNode::AluVal { bin_op: AluOp::Add, w: Width::W64, a, b, cf_in: AbsFlagPub::Const(false) } =>
+                    (a == reg.base_node && b == mc.off_node) || (a == mc.off_node && b == reg.base_node),
+                SymNode::AddrVal { base: Some(bn), index: Some(ixn), scale: 1, disp: 0, mask: u64::MAX } =>
+                    (bn == reg.base_node && ixn == mc.off_node) || (bn == mc.off_node && ixn == reg.base_node),
+                _ => false,
+            };
+            if !off_sum_ok {
+                return false;
+            }
+            let Some(bs) = mc.bound_step else { return false; };
+            if (bs as usize) >= steps.len() {
+                return false;
+            }
+
+            let one_byte_fast = access_bytes == 1
+                && constraint_eq_exec(
+                    steps[bs as usize].out,
+                    Constraint::Ult { a: mc.off_node, b: reg.len_node },
+                );
+            if !one_byte_fast {
+                let Some(nos) = mc.no_ovf_step else { return false; };
+                if (nos as usize) >= steps.len() || (mc.wb_add_node as usize) >= nodes.len() {
+                    return false;
+                }
+                let SymNode::AluVal {
+                    bin_op: AluOp::Add,
+                    w: Width::W64,
+                    a: wa,
+                    b: wb_node,
+                    cf_in: AbsFlagPub::Const(false),
+                } = nodes[mc.wb_add_node as usize]
+                else {
+                    return false;
+                };
+                if wa != mc.off_node
+                    || (wb_node as usize) >= nodes.len()
+                    || !sym_node_eq(nodes[wb_node as usize], SymNode::Const(access_bytes))
+                {
+                    return false;
+                }
+                let no_ovf_ok = match steps[nos as usize].out {
+                    Constraint::NoOverflowAdd { a, b } =>
+                        (a == mc.off_node && b == wb_node) || (a == wb_node && b == mc.off_node),
+                    _ => false,
+                };
+                let ule_ok = constraint_eq_exec(
+                    steps[bs as usize].out,
+                    Constraint::Ule { a: mc.wb_add_node, b: reg.len_node },
+                );
+                if !no_ovf_ok || !ule_ok {
+                    return false;
+                }
+            }
+
+            if let Some(sr) = mc.sub_range {
+                if !check_mem_sub_range_n(nodes, num_vars, steps, access_bytes, mc, sr) {
+                    return false;
+                }
+            }
+            if let Some(ss) = mc.stride_slot {
+                if !check_stride_slot_at_off_node(nodes, num_vars, steps, mc.off_node, access_bytes, ss) {
+                    return false;
+                }
+            }
+
+            proof {
+                assert forall|env: PubEnv|
+                    spec_steps_hold_prefix(nodes@, steps@, steps@.len() as int, env)
+                        && spec_regions_env_valid(nodes@, regions@, rdata_base, rdata@, env)
+                    implies #[trigger] spec_mem_access_valid_n(nodes@, regions@, access_bytes as int, *mc, env)
+                by {
+                    assert(regions@[r_idx as int] == reg);
+                    let rbase = spec_region_base(nodes@, reg, env);
+                    let rlen = spec_region_len(nodes@, reg, env);
+                    let voff = spec_eval_node(nodes@, mc.off_node as nat, env);
+                    if one_byte_fast {
+                        assert(spec_eval_constraint(nodes@, steps@[bs as int].out, env));
+                        assert((voff as int) + (access_bytes as int) <= (rlen as int));
+                    } else {
+                        let nos = mc.no_ovf_step.unwrap();
+                        if let SymNode::AluVal { a: wa, b: wb_node, .. } = nodes@[mc.wb_add_node as int] {
+                            lemma_eval_const_node(nodes@, wb_node as nat, access_bytes, env);
+                            lemma_eval_alu_val_node(
+                                nodes@, num_vars as int, mc.wb_add_node as nat,
+                                AluOp::Add, Width::W64, wa, wb_node, false, env,
+                            );
+                            lemma_alu_w64_val_props(voff, access_bytes);
+                            assert(spec_eval_constraint(nodes@, steps@[nos as int].out, env));
+                            assert(spec_eval_constraint(nodes@, steps@[bs as int].out, env));
+                        }
+                        assert((voff as int) + (access_bytes as int) <= (rlen as int));
+                    }
+                    assert((rbase as int) + (rlen as int) <= (u64::MAX as int) + 1);
+                    assert((rbase as int) + (voff as int) <= (u64::MAX as int));
+
+                    if mc.addr_node != mc.off_add_node {
+                        assert(spec_eval_constraint(nodes@, steps@[mc.off_eq_step.unwrap() as int].out, env));
+                    }
+                    match nodes@[mc.off_add_node as int] {
+                        SymNode::AluVal { bin_op: AluOp::Add, w: Width::W64, a: na, b: nb_n, cf_in: AbsFlagPub::Const(false) } => {
+                            lemma_eval_alu_val_node(
+                                nodes@, num_vars as int, mc.off_add_node as nat,
+                                AluOp::Add, Width::W64, na, nb_n, false, env,
+                            );
+                            lemma_alu_w64_val_props(
+                                spec_eval_node(nodes@, na as nat, env),
+                                spec_eval_node(nodes@, nb_n as nat, env),
+                            );
+                        }
+                        SymNode::AddrVal { base: Some(bn), index: Some(ixn), scale: 1, disp: 0, mask: u64::MAX } => {
+                            lemma_eval_addr_val_node(
+                                nodes@, num_vars as int, mc.off_add_node as nat,
+                                Some(bn), Some(ixn), 1, 0, u64::MAX, env,
+                            );
+                            let x = spec_eval_node(nodes@, bn as nat, env);
+                            let y = spec_eval_node(nodes@, ixn as nat, env);
+                            assert(y.wrapping_mul(1u64) == y);
+                            assert((x.wrapping_add(y).wrapping_add(0u64) & 0xffff_ffff_ffff_ffffu64)
+                                == x.wrapping_add(y)) by (bit_vector);
+                        }
+                        _ => {}
+                    }
+                    let ea = spec_eval_node(nodes@, mc.addr_node as nat, env);
+                    assert((ea as int) == (rbase as int) + (voff as int));
+                    assert((ea as int) - (rbase as int) == (voff as int));
+                };
+            }
+            true
+        }
+    }
 }
 
 /// Checks that `mc.addr_node` lies completely inside `regions[mc.region_idx]` for width `w`

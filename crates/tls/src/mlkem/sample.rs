@@ -278,6 +278,289 @@ pub(crate) fn sample_ntt_capped(
     ok
 }
 
+/// Squeeze one 168-byte SHAKE128 block and run up to 56 Algorithm 7 rejection steps into `out`.
+#[inline(never)]
+#[allow(unused_variables)]
+fn sample_ntt_squeeze_block(
+    out: &mut Poly,
+    mut count: usize,
+    state: &KeccakState,
+    blk_buf: &mut [u8; 168],
+    blk: usize,
+    max_blocks: usize,
+    Ghost(seed): Ghost<Seq<u8>>,
+    Ghost(s0): Ghost<Seq<u64>>,
+    Ghost(stream): Ghost<Seq<u8>>,
+    Ghost(max_it): Ghost<int>,
+    Ghost(target): Ghost<Option<Seq<u16>>>,
+) -> (new_count: usize)
+    requires
+        0 <= count <= 256,
+        0 <= blk < max_blocks,
+        1 <= max_blocks <= 64,
+        state@ == spec_keccak_f_iter(s0, blk as nat),
+        stream == spec_shake128(seed, 168 * (max_blocks as nat)),
+        s0 == spec_keccak_absorb_final(seed, 168, 0x1fu8),
+        max_it == 56 * (max_blocks as int),
+        forall|k: int| 0 <= k < count ==> #[trigger] old(out)@[k] < 3329,
+        spec_sample_ntt_loop(
+            stream,
+            56 * (blk as int),
+            max_it,
+            old(out)@.subrange(0, count as int),
+        ) == target,
+    ensures
+        0 <= new_count <= 256,
+        new_count >= count,
+        forall|k: int| 0 <= k < new_count ==> #[trigger] final(out)@[k] < 3329,
+        spec_sample_ntt_loop(
+            stream,
+            56 * ((blk + 1) as int),
+            max_it,
+            final(out)@.subrange(0, new_count as int),
+        ) == target,
+{
+    serialize_state(state, blk_buf, SHAKE128_RATE);
+    let ghost blk_bytes = blk_buf@;
+    proof {
+        assert forall|j: int| 0 <= j < 168 implies #[trigger] blk_bytes[j] == stream[168 * (blk as int) + j] by {
+            assert((168 * (blk as int) + j) / 168 == (blk as int));
+            assert((168 * (blk as int) + j) % 168 == j);
+            assert(blk_bytes[j] == spec_keccak_squeeze_byte(s0, 168, 168 * (blk as int) + j));
+            assert(168 * (blk as int) + j < 168 * (max_blocks as int)) by (nonlinear_arith)
+                requires
+                    0 <= j < 168,
+                    (blk as int) + 1 <= (max_blocks as int),
+            ;
+        }
+    }
+    let ghost init_count = count;
+    let mut g: usize = 0;
+    while g < 56
+        invariant
+            0 <= g <= 56,
+            init_count <= count <= 256,
+            old(out)@.len() == 256,
+            0 <= blk < max_blocks,
+            1 <= max_blocks <= 64,
+            stream == spec_shake128(seed, 168 * (max_blocks as nat)),
+            max_it == 56 * (max_blocks as int),
+            blk_buf@ == blk_bytes,
+            forall|j: int| 0 <= j < 168 ==> #[trigger] blk_bytes[j] == stream[168 * (blk as int) + j],
+            forall|k: int| 0 <= k < count ==> #[trigger] out@[k] < 3329,
+            spec_sample_ntt_loop(
+                stream,
+                56 * (blk as int) + g as int,
+                max_it,
+                out@.subrange(0, count as int),
+            ) == target,
+        decreases 56 - g,
+    {
+        if count < 256 {
+            let c0: u32 = blk_buf[3 * g] as u32;
+            let c1: u32 = blk_buf[3 * g + 1] as u32;
+            let c2: u32 = blk_buf[3 * g + 2] as u32;
+            proof {
+                assert(c0 <= 255 && c1 <= 255 && c2 <= 255);
+                assert((c1 & 15u32) <= 15u32 && (c1 >> 4u32) <= 15u32) by (bit_vector)
+                    requires
+                        c1 <= 255u32,
+                ;
+            }
+            let d1: u32 = c0 + 256 * (c1 & 15);
+            let d2: u32 = (c1 >> 4) + 16 * c2;
+            let ghost acc0 = out@.subrange(0, count as int);
+            let ghost it: int = 56 * (blk as int) + g as int;
+            proof {
+                assert(c1 & 15u32 == c1 % 16u32) by (bit_vector);
+                assert((c1 >> 4u32) == c1 / 16u32) by (bit_vector);
+                assert(stream[3 * it] == blk_bytes[3 * g as int]);
+                assert(stream[3 * it + 1] == blk_bytes[3 * g as int + 1]);
+                assert(stream[3 * it + 2] == blk_bytes[3 * g as int + 2]);
+                assert(it < max_it);
+            }
+            let mut cnt = count;
+            if d1 < 3329 {
+                out[cnt] = d1 as u16;
+                cnt += 1;
+            }
+            if d2 < 3329 && cnt < 256 {
+                out[cnt] = d2 as u16;
+                cnt += 1;
+            }
+            proof {
+                let a1 = if d1 < 3329 { acc0.push(d1 as u16) } else { acc0 };
+                let a2 = if d2 < 3329 && a1.len() < 256 { a1.push(d2 as u16) } else { a1 };
+                assert(out@.subrange(0, cnt as int) =~= a2);
+                assert(spec_sample_ntt_loop(stream, it, max_it, acc0)
+                    == spec_sample_ntt_loop(stream, it + 1, max_it, a2));
+            }
+            count = cnt;
+        }
+        g += 1;
+    }
+    count
+}
+
+/// 4-way parallel `SampleNTT(rho || b0s[l] || b1s[l])` using `keccak_f1600_x4`.
+/// Returns `true` iff all four polynomials succeeded under `max_blocks`.
+#[allow(unused_variables)]
+pub(crate) fn sample_ntt_x4_capped(
+    outs: &mut [Poly; 4],
+    rho: &[u8; 32],
+    b0s: &[u8; 4],
+    b1s: &[u8; 4],
+    max_blocks: usize,
+) -> (ok: bool)
+    requires
+        1 <= max_blocks <= 64,
+    ensures
+        ok == (
+            spec_sample_ntt(rho@.push(b0s@[0]).push(b1s@[0]), max_blocks as nat) is Some
+            && spec_sample_ntt(rho@.push(b0s@[1]).push(b1s@[1]), max_blocks as nat) is Some
+            && spec_sample_ntt(rho@.push(b0s@[2]).push(b1s@[2]), max_blocks as nat) is Some
+            && spec_sample_ntt(rho@.push(b0s@[3]).push(b1s@[3]), max_blocks as nat) is Some
+        ),
+        ok ==> (
+            (spec_sample_ntt(rho@.push(b0s@[0]).push(b1s@[0]), max_blocks as nat) matches Some(v0)
+                && final(outs)@[0]@ == v0 && spec_poly_canon(final(outs)@[0]@))
+            && (spec_sample_ntt(rho@.push(b0s@[1]).push(b1s@[1]), max_blocks as nat) matches Some(v1)
+                && final(outs)@[1]@ == v1 && spec_poly_canon(final(outs)@[1]@))
+            && (spec_sample_ntt(rho@.push(b0s@[2]).push(b1s@[2]), max_blocks as nat) matches Some(v2)
+                && final(outs)@[2]@ == v2 && spec_poly_canon(final(outs)@[2]@))
+            && (spec_sample_ntt(rho@.push(b0s@[3]).push(b1s@[3]), max_blocks as nat) matches Some(v3)
+                && final(outs)@[3]@ == v3 && spec_poly_canon(final(outs)@[3]@))
+        ),
+        !ok ==> forall|l: int, k: int| 0 <= l < 4 && 0 <= k < 256 ==> final(outs)@[l]@[k] == 0u16,
+{
+    let mut states: [KeccakState; 4] = [[0u64; 25]; 4];
+    let mut ws: [KeccakState; 8] = [[0u64; 25]; 8];
+    let mut blk_buf: [u8; 168] = [0u8; 168];
+    proof {
+        assert forall|l: int| 0 <= l < 4 implies states@[l]@ == spec_zero_state() by {
+            assert(states@[l]@ =~= spec_zero_state());
+        }
+    }
+    shake128_absorb_34_x4(&mut states, &mut ws, rho, b0s, b1s);
+
+    let ghost max_it: int = 56 * (max_blocks as int);
+    let ghost seeds: Seq<Seq<u8>> = Seq::new(4, |l: int| rho@.push(b0s@[l]).push(b1s@[l]));
+    let ghost s0s: Seq<Seq<u64>> = Seq::new(4, |l: int| spec_keccak_absorb_final(seeds[l], 168, 0x1fu8));
+    let ghost streams: Seq<Seq<u8>> = Seq::new(4, |l: int| spec_shake128(seeds[l], 168 * (max_blocks as nat)));
+    let ghost targets: Seq<Option<Seq<u16>>> = Seq::new(4, |l: int| spec_sample_ntt_loop(streams[l], 0, max_it, Seq::empty()));
+
+    let mut counts: [usize; 4] = [0usize; 4];
+    let mut blk: usize = 0;
+    proof {
+        assert forall|l: int| 0 <= l < 4 implies spec_keccak_f_iter(s0s[l], 0) == s0s[l] by {}
+        assert forall|l: int| 0 <= l < 4 implies outs@[l]@.subrange(0, 0) =~= Seq::<u16>::empty() by {}
+    }
+
+    while blk < max_blocks && (counts[0] < 256 || counts[1] < 256 || counts[2] < 256 || counts[3] < 256)
+        invariant
+            0 <= blk <= max_blocks,
+            1 <= max_blocks <= 64,
+            max_it == 56 * (max_blocks as int),
+            seeds.len() == 4 && s0s.len() == 4 && streams.len() == 4 && targets.len() == 4,
+            forall|l: int| 0 <= l < 4 ==> seeds[l] == rho@.push(b0s@[l]).push(b1s@[l]),
+            forall|l: int| 0 <= l < 4 ==> s0s[l] == spec_keccak_absorb_final(seeds[l], 168, 0x1fu8),
+            forall|l: int| 0 <= l < 4 ==> streams[l] == spec_shake128(seeds[l], 168 * (max_blocks as nat)),
+            forall|l: int| 0 <= l < 4 ==> targets[l] == spec_sample_ntt_loop(streams[l], 0, max_it, Seq::empty()),
+            forall|l: int| 0 <= l < 4 ==> states@[l]@ == spec_keccak_f_iter(s0s[l], blk as nat),
+            forall|k: int, j: int| 0 <= k < 8 && 0 <= j < 25 ==> ws@[k]@[j] == 0u64,
+            forall|l: int| 0 <= l < 4 ==> 0 <= #[trigger] counts@[l] <= 256,
+            forall|l: int, k: int| 0 <= l < 4 && 0 <= k < counts@[l] ==> #[trigger] outs@[l]@[k] < 3329,
+            forall|l: int| 0 <= l < 4 ==> spec_sample_ntt_loop(
+                streams[l],
+                56 * (blk as int),
+                max_it,
+                outs@[l]@.subrange(0, counts@[l] as int),
+            ) == targets[l],
+        decreases (max_blocks - blk) as int,
+    {
+        if counts[0] < 256 {
+            counts[0] = sample_ntt_squeeze_block(
+                &mut outs[0], counts[0], &states[0], &mut blk_buf, blk, max_blocks,
+                Ghost(seeds[0]), Ghost(s0s[0]), Ghost(streams[0]), Ghost(max_it), Ghost(targets[0]),
+            );
+        } else {
+            proof {
+                assert(outs@[0]@.subrange(0, 256).len() == 256);
+                assert(spec_sample_ntt_loop(streams[0], 56 * ((blk + 1) as int), max_it, outs@[0]@.subrange(0, 256))
+                    == Some(outs@[0]@.subrange(0, 256)));
+            }
+        }
+        if counts[1] < 256 {
+            counts[1] = sample_ntt_squeeze_block(
+                &mut outs[1], counts[1], &states[1], &mut blk_buf, blk, max_blocks,
+                Ghost(seeds[1]), Ghost(s0s[1]), Ghost(streams[1]), Ghost(max_it), Ghost(targets[1]),
+            );
+        } else {
+            proof {
+                assert(outs@[1]@.subrange(0, 256).len() == 256);
+                assert(spec_sample_ntt_loop(streams[1], 56 * ((blk + 1) as int), max_it, outs@[1]@.subrange(0, 256))
+                    == Some(outs@[1]@.subrange(0, 256)));
+            }
+        }
+        if counts[2] < 256 {
+            counts[2] = sample_ntt_squeeze_block(
+                &mut outs[2], counts[2], &states[2], &mut blk_buf, blk, max_blocks,
+                Ghost(seeds[2]), Ghost(s0s[2]), Ghost(streams[2]), Ghost(max_it), Ghost(targets[2]),
+            );
+        } else {
+            proof {
+                assert(outs@[2]@.subrange(0, 256).len() == 256);
+                assert(spec_sample_ntt_loop(streams[2], 56 * ((blk + 1) as int), max_it, outs@[2]@.subrange(0, 256))
+                    == Some(outs@[2]@.subrange(0, 256)));
+            }
+        }
+        if counts[3] < 256 {
+            counts[3] = sample_ntt_squeeze_block(
+                &mut outs[3], counts[3], &states[3], &mut blk_buf, blk, max_blocks,
+                Ghost(seeds[3]), Ghost(s0s[3]), Ghost(streams[3]), Ghost(max_it), Ghost(targets[3]),
+            );
+        } else {
+            proof {
+                assert(outs@[3]@.subrange(0, 256).len() == 256);
+                assert(spec_sample_ntt_loop(streams[3], 56 * ((blk + 1) as int), max_it, outs@[3]@.subrange(0, 256))
+                    == Some(outs@[3]@.subrange(0, 256)));
+            }
+        }
+        keccak_f1600_x4(&mut states, &mut ws);
+        proof {
+            assert forall|l: int| 0 <= l < 4 implies states@[l]@ == spec_keccak_f_iter(s0s[l], (blk + 1) as nat) by {
+                lemma_keccak_f_iter_succ(s0s[l], blk as nat);
+            }
+        }
+        blk += 1;
+    }
+
+    let ok = counts[0] == 256 && counts[1] == 256 && counts[2] == 256 && counts[3] == 256;
+    proof {
+        assert forall|l: int| 0 <= l < 4 implies (counts@[l] == 256) == (targets[l] is Some) by {
+            let acc = outs@[l]@.subrange(0, counts@[l] as int);
+            if counts@[l] == 256 {
+                assert(acc.len() == 256);
+                assert(acc =~= outs@[l]@);
+            } else {
+                assert(blk == max_blocks);
+                assert(56 * (blk as int) == max_it);
+            }
+        }
+        assert forall|l: int| 0 <= l < 4 && targets[l] is Some implies outs@[l]@ == targets[l]->Some_0 by {
+            assert(counts@[l] == 256);
+            assert(outs@[l]@.subrange(0, 256) =~= outs@[l]@);
+        }
+    }
+    if !ok {
+        zeroize_poly(&mut outs[0]);
+        zeroize_poly(&mut outs[1]);
+        zeroize_poly(&mut outs[2]);
+        zeroize_poly(&mut outs[3]);
+    }
+    ok
+}
+
 impl SamplerScratch {
     /// Configure the sponge for SHAKE128.
     #[inline(always)]

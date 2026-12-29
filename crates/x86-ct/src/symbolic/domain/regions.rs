@@ -852,6 +852,7 @@ pub open spec fn spec_instantiate_rel(
 ) -> SpecRelState {
     SpecRelState {
         regs: spec_instantiate_regs(nodes, regs, env),
+        ymm: None,
         flags: spec_instantiate_flags(nodes, flags, env),
         if_flag: spec_instantiate_flag(nodes, flags.if_flag, env),
         rip,

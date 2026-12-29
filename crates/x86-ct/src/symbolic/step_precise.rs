@@ -1313,6 +1313,7 @@ proof fn lemma_eval_alu_zero_single(
                 && s_post.mem_sink == s.mem_sink
                 && s_post.mem_dma == s.mem_dma
                 && s_post.irq_handler_rip == s.irq_handler_rip
+                && s_post.ymm == s.ymm
         }),
 {
     reveal(eval_inst_ext_spec);
@@ -1554,10 +1555,12 @@ proof fn lemma_step_m3_alu_zero_pair(
     assert(s1_post.mem_sink == s1.mem_sink && s2_post.mem_sink == s2.mem_sink);
     assert(s1_post.mem_dma == s1.mem_dma && s2_post.mem_dma == s2.mem_dma);
     assert(s1_post.irq_handler_rip == s1.irq_handler_rip && s2_post.irq_handler_rip == s2.irq_handler_rip);
+    assert(s1_post.ymm == s1.ymm && s2_post.ymm == s2.ymm);
     assert(rel_w_post.regs == rel_post.regs) by { reveal(spec_with_pub_ranges); };
     assert(rel_w_post.flags == rel_post.flags);
     assert(rel_w_post.if_flag == rel_post.if_flag);
     assert(rel_w_post.rip == rel_post.rip);
+    assert(rel_w_post.ymm == None) by { reveal(spec_with_pub_ranges); };
     assert(rel_w_post.irq_handler_rip == rel_w_pre.irq_handler_rip);
     assert(rel_matches(rel_w_post, param_env1, s1_post)) by {
         reveal(spec_with_pub_ranges);
@@ -1931,6 +1934,7 @@ proof fn lemma_eval_mov_load_single(
                 && s_post.mem_sink == s.mem_sink
                 && s_post.mem_dma == s.mem_dma
                 && s_post.irq_handler_rip == s.irq_handler_rip
+                && s_post.ymm == s.ymm
         }),
 {
     reveal(eval_inst_ext_spec);
@@ -2227,6 +2231,7 @@ proof fn lemma_mixed_pub_prefix_load_post_state_matches(
         eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().0.mem_sink == s.mem_sink,
         eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().0.mem_dma == s.mem_dma,
         eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().0.irq_handler_rip == s.irq_handler_rip,
+        eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().0.ymm == s.ymm,
         forall|r: int| 0 <= r < regions.len() ==> (
             spec_region_base(nodes, #[trigger] regions[r], env_ext) == spec_region_base(nodes, regions[r], env_ld)
             && spec_region_len(nodes, regions[r], env_ext) == spec_region_len(nodes, regions[r], env_ld)
@@ -2244,6 +2249,7 @@ proof fn lemma_mixed_pub_prefix_load_post_state_matches(
         spec_with_pub_ranges(nodes, regions, old_prs, env_ext, rel_post).mem_dma
             == spec_with_pub_ranges(nodes, regions, old_prs, env_ld, rel_pre_ld).mem_dma,
         rel_post.irq_handler_rip == rel_pre_ld.irq_handler_rip,
+        rel_post.ymm == None,
     ensures
         rel_matches(
             spec_with_pub_ranges(nodes, regions, old_prs, env_ext, rel_post),
@@ -2262,6 +2268,7 @@ proof fn lemma_mixed_pub_prefix_load_post_state_matches(
     assert(rel_w_post.flags == rel_post.flags) by { reveal(spec_with_pub_ranges); };
     assert(rel_w_post.if_flag == rel_post.if_flag) by { reveal(spec_with_pub_ranges); };
     assert(rel_w_post.rip == rel_post.rip) by { reveal(spec_with_pub_ranges); };
+    assert(rel_w_post.ymm == None) by { reveal(spec_with_pub_ranges); };
     assert(rel_w_post.irq_handler_rip == rel_w_ld.irq_handler_rip) by { reveal(spec_with_pub_ranges); };
     assert(rel_matches(rel_w_post, param_env, s_post));
 }

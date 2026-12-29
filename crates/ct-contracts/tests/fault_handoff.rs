@@ -381,6 +381,9 @@ fn post_ebs_trampoline_fast_check_m2_bundle() {
             exit_core: rn_exit_core,
             exit_overrides: Vec::new(),
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: Vec::new(),
+            exit_ymm: None,
             blocks: vec![OwnedBlockCert {
                 num_vars: layout.num_func_vars,
                 num_entry_vars: layout.num_func_vars,

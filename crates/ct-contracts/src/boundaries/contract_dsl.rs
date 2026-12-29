@@ -1314,7 +1314,38 @@ impl<'a> KernelContractEnv<'a> {
         };
         let stack_win = decl.dirs.stack_win.unwrap_or(default_win);
 
-        let mut b = self.new_builder(&v.spec_name, entry_rip, irq, budget, stack_win);
+        let refs_tls_simd_caps = !decl.dirs.no_rdata
+            && self.func_static_refs.get(&entry_rip).is_some_and(|s| {
+                self.globals
+                    .iter()
+                    .any(|g| g.name == "TLS_SIMD_CAPS" && s.contains(&g.base))
+            });
+        // M2 AEAD tag contracts that reach `uses_simd` leaves pass local stack buffers (e.g. Poly1305
+        // OTK) where SIMD stores write `Secret` vector bytes; give their `StackFrame` `Secret` default
+        // (matching M1/M3) so `spec_overrides_default_compat` accepts the callee's stores.
+        let use_secret_stack = self.m3_mode
+            || decl.spec_name == "zeroize_64"
+            || matches!(
+                decl.module_id,
+                BoundaryModuleId::AeadChacha20Poly1305Tag
+                    | BoundaryModuleId::AeadAes128GcmTag
+                    | BoundaryModuleId::AeadAes128EncryptBlock
+                    | BoundaryModuleId::AeadChacha20Block
+                    | BoundaryModuleId::TlsSealTicket
+            );
+        let mut b = if use_secret_stack && !self.m3_mode {
+            ContractSpecBuilder::new_with_mode(
+                &v.spec_name,
+                entry_rip,
+                irq,
+                self.placement.stack_top,
+                budget,
+                stack_win,
+                true,
+            )
+        } else {
+            self.new_builder(&v.spec_name, entry_rip, irq, budget, stack_win)
+        };
 
         let needs_nic = decl.dirs.nic
             || decl
@@ -1339,7 +1370,7 @@ impl<'a> KernelContractEnv<'a> {
                 &globals_refs,
             )?;
         } else if !decl.dirs.no_rdata {
-            if needs_nic || needs_content || !globals_refs.is_empty() {
+            if needs_nic || needs_content || !globals_refs.is_empty() || refs_tls_simd_caps {
                 self.add_steady_state_regions(
                     &mut b,
                     entry_rip,
@@ -1360,8 +1391,12 @@ impl<'a> KernelContractEnv<'a> {
         let mut entry_pub_nodes: Vec<(u8, u16, u16)> = Vec::new();
 
         if let Some(sz) = sret_sz {
-            let (ridx, ptr) =
-                b.add_dynamic_region_const_len(RegionKind::BufferRw, sz, self.buf_default(true));
+            let sret_def = if use_secret_stack {
+                RegionDefault::Secret
+            } else {
+                self.buf_default(true)
+            };
+            let (ridx, ptr) = b.add_dynamic_region_const_len(RegionKind::BufferRw, sz, sret_def);
             assign_slot_ptr(&mut b, slot_idx, ptr);
             slot_idx += 1;
             ridx_by_name.insert("sret".to_string(), ridx);
@@ -1504,6 +1539,8 @@ impl<'a> KernelContractEnv<'a> {
                                 && decl.dirs.pub_out_alt.as_deref() == Some(&p.name));
                         let def = if force_pub {
                             RegionDefault::PubUnknown
+                        } else if !self.m3_mode && decl.dirs.m2_secret_params.contains(&p.name) {
+                            RegionDefault::Secret
                         } else {
                             self.buf_default(true)
                         };
@@ -1600,6 +1637,8 @@ impl<'a> KernelContractEnv<'a> {
                                 && decl.dirs.pub_out_alt.as_deref() == Some(&p.name));
                         let def = if force_pub {
                             RegionDefault::PubUnknown
+                        } else if !self.m3_mode && decl.dirs.m2_secret_params.contains(&p.name) {
+                            RegionDefault::Secret
                         } else {
                             self.buf_default(true)
                         };

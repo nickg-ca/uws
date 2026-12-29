@@ -1108,6 +1108,460 @@ proof fn lemma_step_mul_refines(
     }
 }
 
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
+proof fn lemma_step_bmi2_adx_refines(
+    inst: X86Inst,
+    inst_len: u64,
+    rel_pre: SpecRelState,
+    rel_post: SpecRelState,
+    env: Seq<u8>,
+    s: SpecConcreteState,
+)
+    requires
+        rel_matches(rel_pre, env, s),
+        matches!(inst, X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. }),
+        spec_step_inst_ct(inst, inst_len, rel_pre) == Some(rel_post),
+    ensures
+        eval_inst_raw_spec(inst, inst_len, s).is_some(),
+        eval_inst_raw_spec(inst, inst_len, s).unwrap().1 == spec_step_obs_raw_ct(inst, inst_len, rel_pre),
+        rel_matches(rel_post, env, eval_inst_raw_spec(inst, inst_len, s).unwrap().0),
+{
+    reveal(spec_step_inst_ct);
+    reveal(spec_step_obs_raw_ct);
+    reveal(eval_inst_raw_spec);
+    reveal(eval_bmi2_adx_spec);
+    reveal(spec_step_bmi2_adx_ct);
+    reveal(spec_step_bmi2_adx_obs_ct);
+    let fallthrough = rel_pre.rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Mulx { width, dst_hi, dst_lo, src } => {
+            lemma_resolve_and_read_sound(rel_pre, env, s, src, width, true, fallthrough);
+            lemma_read_reg_rel_sound(rel_pre, env, s, 2u8, width, true);
+            let (loc, _) = spec_resolve_rm_ct(rel_pre, src, width, fallthrough).unwrap();
+            let sw_b = spec_read_loc_ct(rel_pre, loc, width, true).unwrap();
+            let sw_a = spec_read_reg_rel(rel_pre.regs, 2u8, width, true);
+            let va = spec_read_reg_concrete(s.regs, 2u8, width, true);
+            let vb = spec_read_loc_concrete(s, loc, width, true).unwrap();
+            let (lo, hi, _ovf) = spec_compute_mul128(false, width, va, vb);
+            let (sw_lo, sw_hi) = match (spec_word_to_public(sw_a, width), spec_word_to_public(sw_b, width)) {
+                (Some(pva), Some(pvb)) => {
+                    assert(va == pva && vb == pvb);
+                    (spec_word_from_public(lo), spec_word_from_public(hi))
+                }
+                _ => (spec_word_secret(), spec_word_secret()),
+            };
+            lemma_write_reg_rel_sound(rel_pre.regs, env, s.regs, dst_lo, width, true, sw_lo, lo);
+            let rr1 = spec_write_reg_rel(rel_pre.regs, dst_lo, width, true, sw_lo);
+            let sr1 = spec_write_reg_concrete(s.regs, dst_lo, width, true, lo);
+            lemma_write_reg_rel_sound(rr1, env, sr1, dst_hi, width, true, sw_hi, hi);
+        }
+        X86Inst::Adcx { width, dst_reg, src } => {
+            lemma_resolve_and_read_sound(rel_pre, env, s, src, width, true, fallthrough);
+            lemma_read_reg_rel_sound(rel_pre, env, s, dst_reg, width, true);
+            let (loc, _) = spec_resolve_rm_ct(rel_pre, src, width, fallthrough).unwrap();
+            let sw_b = spec_read_loc_ct(rel_pre, loc, width, true).unwrap();
+            let sw_a = spec_read_reg_rel(rel_pre.regs, dst_reg, width, true);
+            let va = spec_read_reg_concrete(s.regs, dst_reg, width, true);
+            let vb = spec_read_loc_concrete(s, loc, width, true).unwrap();
+            let (res, cf_out) = spec_compute_adcx_adox(va, vb, s.flags.cf, width);
+            match (spec_word_to_public(sw_a, width), spec_word_to_public(sw_b, width), rel_pre.flags.cf) {
+                (Some(pva), Some(pvb), SecBit::Public(cf_in)) => {
+                    assert(va == pva && vb == pvb && s.flags.cf == cf_in);
+                    lemma_write_reg_rel_sound(rel_pre.regs, env, s.regs, dst_reg, width, true, spec_word_from_public(res), res);
+                }
+                _ => {
+                    lemma_write_reg_rel_sound(rel_pre.regs, env, s.regs, dst_reg, width, true, spec_word_secret(), res);
+                }
+            }
+        }
+        X86Inst::Adox { width, dst_reg, src } => {
+            lemma_resolve_and_read_sound(rel_pre, env, s, src, width, true, fallthrough);
+            lemma_read_reg_rel_sound(rel_pre, env, s, dst_reg, width, true);
+            let (loc, _) = spec_resolve_rm_ct(rel_pre, src, width, fallthrough).unwrap();
+            let sw_b = spec_read_loc_ct(rel_pre, loc, width, true).unwrap();
+            let sw_a = spec_read_reg_rel(rel_pre.regs, dst_reg, width, true);
+            let va = spec_read_reg_concrete(s.regs, dst_reg, width, true);
+            let vb = spec_read_loc_concrete(s, loc, width, true).unwrap();
+            let (res, of_out) = spec_compute_adcx_adox(va, vb, s.flags.of, width);
+            match (spec_word_to_public(sw_a, width), spec_word_to_public(sw_b, width), rel_pre.flags.of) {
+                (Some(pva), Some(pvb), SecBit::Public(of_in)) => {
+                    assert(va == pva && vb == pvb && s.flags.of == of_in);
+                    lemma_write_reg_rel_sound(rel_pre.regs, env, s.regs, dst_reg, width, true, spec_word_from_public(res), res);
+                }
+                _ => {
+                    lemma_write_reg_rel_sound(rel_pre.regs, env, s.regs, dst_reg, width, true, spec_word_secret(), res);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(40)]
+proof fn lemma_eval_perm_frame_bmi2_adx(
+    inst: X86Inst,
+    inst_len: u64,
+    s_sub: SpecConcreteState,
+    s_sup: SpecConcreteState,
+)
+    requires
+        spec_perm_substate(s_sub, s_sup),
+        matches!(inst, X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. }),
+        eval_inst_spec(inst, inst_len, s_sub).is_some(),
+    ensures
+        ({
+            let (s_sub_next, obs) = eval_inst_spec(inst, inst_len, s_sub).unwrap();
+            let s_sup_next = SpecConcreteState {
+                mem_readable: s_sup.mem_readable,
+                mem_writable: s_sup.mem_writable,
+                mem_sink: s_sup.mem_sink,
+                ..s_sub_next
+            };
+            eval_inst_spec(inst, inst_len, s_sup) == Some((s_sup_next, obs))
+                && s_sub_next.mem_readable == s_sub.mem_readable
+                && s_sub_next.mem_writable == s_sub.mem_writable
+                && s_sub_next.mem_sink == s_sub.mem_sink
+                && (forall|a: u64| !#[trigger] s_sub.mem_writable[a] ==> s_sub_next.mem[a] == s_sub.mem[a])
+        }),
+{
+    reveal(eval_inst_ext_spec);
+    reveal(eval_inst_raw_spec);
+    reveal(eval_bmi2_adx_spec);
+    let fallthrough = s_sub.rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Mulx { width, src, .. }
+        | X86Inst::Adcx { width, src, .. }
+        | X86Inst::Adox { width, src, .. } => {
+            let (loc, _) = spec_resolve_rm_concrete(s_sub, src, width, fallthrough).unwrap();
+            lemma_read_loc_perm_mono(s_sub, s_sup, loc, width, true);
+        }
+        _ => {}
+    }
+}
+
+proof fn lemma_read_vec_mem_perm_mono(
+    s_sub: SpecConcreteState,
+    s_sup: SpecConcreteState,
+    ea: u64,
+    n: nat,
+)
+    requires
+        spec_perm_substate(s_sub, s_sup),
+        crate::isa::simd::spec_read_vec_mem_concrete(s_sub, ea, n).is_some(),
+    ensures
+        crate::isa::simd::spec_read_vec_mem_concrete(s_sup, ea, n)
+            == crate::isa::simd::spec_read_vec_mem_concrete(s_sub, ea, n),
+{
+    assert(crate::isa::simd::spec_mem_bytes_readable(s_sup.mem_readable, ea, n)) by {
+        assert forall|k: int| 0 <= k < (n as int) implies #[trigger] s_sup.mem_readable[(ea as int + k) as u64] by {
+            let a = (ea as int + k) as u64;
+            assert(s_sub.mem_readable[a]);
+        };
+    };
+    let r_sub = crate::isa::simd::spec_read_vec_mem_concrete(s_sub, ea, n).unwrap();
+    let r_sup = crate::isa::simd::spec_read_vec_mem_concrete(s_sup, ea, n).unwrap();
+    assert forall|i: int| 0 <= i < 32 implies r_sub[i] == r_sup[i] by {
+        if i < (n as int) {
+            let a = (ea as int + i) as u64;
+            assert(s_sub.mem_readable[a]);
+        }
+    };
+    assert(r_sub =~= r_sup);
+}
+
+proof fn lemma_write_vec_mem_perm_frame(
+    s_sub: SpecConcreteState,
+    s_sup: SpecConcreteState,
+    ea: u64,
+    n: nat,
+    val: Seq<u8>,
+)
+    requires
+        spec_perm_substate(s_sub, s_sup),
+        crate::isa::simd::spec_write_vec_mem_concrete(s_sub, ea, n, val).is_some(),
+    ensures
+        crate::isa::simd::spec_write_vec_mem_concrete(s_sup, ea, n, val)
+            == crate::isa::simd::spec_write_vec_mem_concrete(s_sub, ea, n, val),
+        ({
+            let m_sub = crate::isa::simd::spec_write_vec_mem_concrete(s_sub, ea, n, val).unwrap();
+            forall|a: u64| !#[trigger] s_sub.mem_writable[a] ==> m_sub[a] == s_sub.mem[a]
+        }),
+{
+    assert(crate::isa::simd::spec_mem_bytes_writable(s_sup.mem_writable, ea, n)) by {
+        assert forall|k: int| 0 <= k < (n as int) implies #[trigger] s_sup.mem_writable[(ea as int + k) as u64] by {
+            let a = (ea as int + k) as u64;
+            assert(s_sub.mem_writable[a]);
+        };
+    };
+    assert(crate::isa::simd::spec_mem_bytes_no_sink(s_sup.mem_sink, ea, n)) by {
+        assert forall|k: int| 0 <= k < (n as int) implies !(#[trigger] s_sup.mem_sink[(ea as int + k) as u64]) by {
+            let a = (ea as int + k) as u64;
+            assert(s_sub.mem_writable[a]);
+            assert(!s_sub.mem_sink[a]);
+        };
+    };
+    let m_sub = crate::isa::simd::spec_write_vec_mem_concrete(s_sub, ea, n, val).unwrap();
+    let m_sup = crate::isa::simd::spec_write_vec_mem_concrete(s_sup, ea, n, val).unwrap();
+    assert forall|a: u64| #[trigger] m_sub.dom().contains(a) <==> m_sup.dom().contains(a) by {
+        crate::isa::model::lemma_all_u64_set_contains(a);
+    };
+    assert forall|a: u64| #[trigger] m_sub.dom().contains(a) implies m_sub[a] == m_sup[a] by {
+        crate::isa::model::lemma_all_u64_set_contains(a);
+    };
+    assert forall|a: u64| !#[trigger] s_sub.mem_writable[a] implies m_sub[a] == s_sub.mem[a] by {
+        crate::isa::model::lemma_all_u64_set_contains(a);
+        if (ea as int) <= (a as int) && (a as int) < (ea as int) + (n as int) {
+            let k = (a as int) - (ea as int);
+            assert(0 <= k && k < (n as int));
+            assert(s_sub.mem_writable[(ea as int + k) as u64]);
+            assert((ea as int + k) as u64 == a);
+            assert(false);
+        }
+    };
+    assert(m_sub =~= m_sup);
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(240)]
+proof fn lemma_eval_perm_frame_simd_alu(
+    si: crate::isa::simd::SimdInst,
+    inst_len: u64,
+    s_sub: SpecConcreteState,
+    s_sup: SpecConcreteState,
+)
+    requires
+        spec_perm_substate(s_sub, s_sup),
+        eval_inst_spec(X86Inst::Simd(si), inst_len, s_sub).is_some(),
+        matches!(si,
+            crate::isa::simd::SimdInst::SimdBin { .. }
+            | crate::isa::simd::SimdInst::SimdShiftImm { .. }
+            | crate::isa::simd::SimdInst::SimdShuffleImm { .. }
+            | crate::isa::simd::SimdInst::SimdBinImm { .. }
+        ),
+    ensures
+        ({
+            let (s_sub_next, obs) = eval_inst_spec(X86Inst::Simd(si), inst_len, s_sub).unwrap();
+            let s_sup_next = SpecConcreteState {
+                mem_readable: s_sup.mem_readable,
+                mem_writable: s_sup.mem_writable,
+                mem_sink: s_sup.mem_sink,
+                ..s_sub_next
+            };
+            eval_inst_spec(X86Inst::Simd(si), inst_len, s_sup) == Some((s_sup_next, obs))
+                && s_sub_next.mem_readable == s_sub.mem_readable
+                && s_sub_next.mem_writable == s_sub.mem_writable
+                && s_sub_next.mem_sink == s_sub.mem_sink
+                && (forall|a: u64| !#[trigger] s_sub.mem_writable[a] ==> s_sub_next.mem[a] == s_sub.mem[a])
+        }),
+{
+    reveal(eval_inst_ext_spec);
+    reveal(eval_inst_raw_spec);
+    reveal(crate::isa::simd::eval_simd_inst_spec);
+    use crate::isa::simd::SimdInst;
+    let fallthrough = s_sub.rip.wrapping_add(inst_len);
+    match si {
+        SimdInst::SimdBin { is_256, src2_is_mem: true, src2_mem, .. } => {
+            let ea = spec_eval_addr_concrete(s_sub, src2_mem, fallthrough).unwrap();
+            let n: nat = if is_256 { 32 } else { 16 };
+            lemma_read_vec_mem_perm_mono(s_sub, s_sup, ea, n);
+        }
+        SimdInst::SimdBinImm { op, is_256, src2_is_mem: true, src2_mem, .. } => {
+            let ea = spec_eval_addr_concrete(s_sub, src2_mem, fallthrough).unwrap();
+            let n: nat = if matches!(op, crate::isa::simd::SimdBinImmOp::Vinserti128) || !is_256 { 16 } else { 32 };
+            lemma_read_vec_mem_perm_mono(s_sub, s_sup, ea, n);
+        }
+        SimdInst::SimdShuffleImm { is_256, src_is_mem: true, src_mem, .. } => {
+            let ea = spec_eval_addr_concrete(s_sub, src_mem, fallthrough).unwrap();
+            let n: nat = if is_256 { 32 } else { 16 };
+            lemma_read_vec_mem_perm_mono(s_sub, s_sup, ea, n);
+        }
+        _ => {}
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(240)]
+proof fn lemma_eval_perm_frame_simd_scalar_mem(
+    si: crate::isa::simd::SimdInst,
+    inst_len: u64,
+    s_sub: SpecConcreteState,
+    s_sup: SpecConcreteState,
+)
+    requires
+        spec_perm_substate(s_sub, s_sup),
+        eval_inst_spec(X86Inst::Simd(si), inst_len, s_sub).is_some(),
+        matches!(si,
+            crate::isa::simd::SimdInst::VmovdToXmm { .. }
+            | crate::isa::simd::SimdInst::VmovqToXmm { .. }
+            | crate::isa::simd::SimdInst::VmovdFromXmm { .. }
+            | crate::isa::simd::SimdInst::VmovqFromXmm { .. }
+        ),
+    ensures
+        ({
+            let (s_sub_next, obs) = eval_inst_spec(X86Inst::Simd(si), inst_len, s_sub).unwrap();
+            let s_sup_next = SpecConcreteState {
+                mem_readable: s_sup.mem_readable,
+                mem_writable: s_sup.mem_writable,
+                mem_sink: s_sup.mem_sink,
+                ..s_sub_next
+            };
+            eval_inst_spec(X86Inst::Simd(si), inst_len, s_sup) == Some((s_sup_next, obs))
+                && s_sub_next.mem_readable == s_sub.mem_readable
+                && s_sub_next.mem_writable == s_sub.mem_writable
+                && s_sub_next.mem_sink == s_sub.mem_sink
+                && (forall|a: u64| !#[trigger] s_sub.mem_writable[a] ==> s_sub_next.mem[a] == s_sub.mem[a])
+        }),
+{
+    reveal(eval_inst_ext_spec);
+    reveal(eval_inst_raw_spec);
+    reveal(crate::isa::simd::eval_simd_inst_spec);
+    use crate::isa::simd::SimdInst;
+    let fallthrough = s_sub.rip.wrapping_add(inst_len);
+    match si {
+        SimdInst::VmovdToXmm { src: RegOrMem::Mem(addr), .. } => {
+            let ea = spec_eval_addr_concrete(s_sub, addr, fallthrough).unwrap();
+            lemma_read_mem_perm_mono(s_sub, s_sup, ea, Width::W32);
+        }
+        SimdInst::VmovqToXmm { src: RegOrMem::Mem(addr), .. } => {
+            let ea = spec_eval_addr_concrete(s_sub, addr, fallthrough).unwrap();
+            lemma_read_mem_perm_mono(s_sub, s_sup, ea, Width::W64);
+        }
+        SimdInst::VmovdFromXmm { dst: RegOrMem::Mem(addr), src } => {
+            let ea = spec_eval_addr_concrete(s_sub, addr, fallthrough).unwrap();
+            let v = crate::isa::simd::spec_read_ymm_concrete(s_sub.ymm, src);
+            let val = spec_pack_u64(v[0], v[1], v[2], v[3], 0u8, 0u8, 0u8, 0u8);
+            lemma_write_mem_perm_frame(s_sub, s_sup, ea, Width::W32, val);
+        }
+        SimdInst::VmovqFromXmm { dst: RegOrMem::Mem(addr), src } => {
+            let ea = spec_eval_addr_concrete(s_sub, addr, fallthrough).unwrap();
+            let v = crate::isa::simd::spec_read_ymm_concrete(s_sub.ymm, src);
+            let val = spec_pack_u64(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+            lemma_write_mem_perm_frame(s_sub, s_sup, ea, Width::W64, val);
+        }
+        _ => {}
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(120)]
+proof fn lemma_eval_perm_frame_simd_store(
+    si: crate::isa::simd::SimdInst,
+    inst_len: u64,
+    s_sub: SpecConcreteState,
+    s_sup: SpecConcreteState,
+)
+    requires
+        spec_perm_substate(s_sub, s_sup),
+        eval_inst_spec(X86Inst::Simd(si), inst_len, s_sub).is_some(),
+        matches!(si,
+            crate::isa::simd::SimdInst::VmovdquStore { .. }
+            | crate::isa::simd::SimdInst::VmovdqaStore { .. }
+            | crate::isa::simd::SimdInst::Vextracti128 { .. }
+        ),
+    ensures
+        ({
+            let (s_sub_next, obs) = eval_inst_spec(X86Inst::Simd(si), inst_len, s_sub).unwrap();
+            let s_sup_next = SpecConcreteState {
+                mem_readable: s_sup.mem_readable,
+                mem_writable: s_sup.mem_writable,
+                mem_sink: s_sup.mem_sink,
+                ..s_sub_next
+            };
+            eval_inst_spec(X86Inst::Simd(si), inst_len, s_sup) == Some((s_sup_next, obs))
+                && s_sub_next.mem_readable == s_sub.mem_readable
+                && s_sub_next.mem_writable == s_sub.mem_writable
+                && s_sub_next.mem_sink == s_sub.mem_sink
+                && (forall|a: u64| !#[trigger] s_sub.mem_writable[a] ==> s_sub_next.mem[a] == s_sub.mem[a])
+        }),
+{
+    reveal(eval_inst_ext_spec);
+    reveal(eval_inst_raw_spec);
+    reveal(spec_sink_write_obs);
+    reveal(crate::isa::simd::eval_simd_inst_spec);
+    use crate::isa::simd::SimdInst;
+    let fallthrough = s_sub.rip.wrapping_add(inst_len);
+    match si {
+        SimdInst::VmovdquStore { is_256, src, dst } | SimdInst::VmovdqaStore { is_256, src, dst } => {
+            let ea = spec_eval_addr_concrete(s_sub, dst, fallthrough).unwrap();
+            let n: nat = if is_256 { 32 } else { 16 };
+            let v = crate::isa::simd::spec_read_ymm_concrete(s_sub.ymm, src);
+            lemma_write_vec_mem_perm_frame(s_sub, s_sup, ea, n, v);
+        }
+        SimdInst::Vextracti128 { dst_is_mem: true, dst_mem, src, imm, .. } => {
+            let ea = spec_eval_addr_concrete(s_sub, dst_mem, fallthrough).unwrap();
+            let v = crate::isa::simd::spec_read_ymm_concrete(s_sub.ymm, src);
+            let off: int = if (imm & 1u8) != 0u8 { 16 } else { 0 };
+            let half = Seq::new(32, |i: int| if i < 16 { v[off + i] } else { 0u8 });
+            lemma_write_vec_mem_perm_frame(s_sub, s_sup, ea, 16, half);
+        }
+        _ => {}
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(800)]
+proof fn lemma_eval_perm_frame_simd(
+    si: crate::isa::simd::SimdInst,
+    inst_len: u64,
+    s_sub: SpecConcreteState,
+    s_sup: SpecConcreteState,
+)
+    requires
+        spec_perm_substate(s_sub, s_sup),
+        eval_inst_spec(X86Inst::Simd(si), inst_len, s_sub).is_some(),
+    ensures
+        ({
+            let (s_sub_next, obs) = eval_inst_spec(X86Inst::Simd(si), inst_len, s_sub).unwrap();
+            let s_sup_next = SpecConcreteState {
+                mem_readable: s_sup.mem_readable,
+                mem_writable: s_sup.mem_writable,
+                mem_sink: s_sup.mem_sink,
+                ..s_sub_next
+            };
+            eval_inst_spec(X86Inst::Simd(si), inst_len, s_sup) == Some((s_sup_next, obs))
+                && s_sub_next.mem_readable == s_sub.mem_readable
+                && s_sub_next.mem_writable == s_sub.mem_writable
+                && s_sub_next.mem_sink == s_sub.mem_sink
+                && (forall|a: u64| !#[trigger] s_sub.mem_writable[a] ==> s_sub_next.mem[a] == s_sub.mem[a])
+        }),
+{
+    use crate::isa::simd::SimdInst;
+    if matches!(si, SimdInst::VmovdToXmm { .. } | SimdInst::VmovqToXmm { .. } | SimdInst::VmovdFromXmm { .. } | SimdInst::VmovqFromXmm { .. }) {
+        lemma_eval_perm_frame_simd_scalar_mem(si, inst_len, s_sub, s_sup);
+        return;
+    }
+    if matches!(si, SimdInst::VmovdquStore { .. } | SimdInst::VmovdqaStore { .. } | SimdInst::Vextracti128 { .. }) {
+        lemma_eval_perm_frame_simd_store(si, inst_len, s_sub, s_sup);
+        return;
+    }
+    if matches!(si, SimdInst::SimdBin { .. } | SimdInst::SimdShiftImm { .. } | SimdInst::SimdShuffleImm { .. } | SimdInst::SimdBinImm { .. }) {
+        lemma_eval_perm_frame_simd_alu(si, inst_len, s_sub, s_sup);
+        return;
+    }
+    reveal(eval_inst_ext_spec);
+    reveal(eval_inst_raw_spec);
+    reveal(crate::isa::simd::eval_simd_inst_spec);
+    let fallthrough = s_sub.rip.wrapping_add(inst_len);
+    match si {
+        SimdInst::VmovdquLoad { is_256, src, .. } | SimdInst::VmovdqaLoad { is_256, src, .. } => {
+            let ea = spec_eval_addr_concrete(s_sub, src, fallthrough).unwrap();
+            let n: nat = if is_256 { 32 } else { 16 };
+            lemma_read_vec_mem_perm_mono(s_sub, s_sup, ea, n);
+        }
+        SimdInst::Vbroadcasti128 { src, .. } => {
+            let ea = spec_eval_addr_concrete(s_sub, src, fallthrough).unwrap();
+            lemma_read_vec_mem_perm_mono(s_sub, s_sup, ea, 16);
+        }
+        SimdInst::Vpbroadcast { src_is_mem: true, src_mem, elem, .. } => {
+            let ea = spec_eval_addr_concrete(s_sub, src_mem, fallthrough).unwrap();
+            lemma_read_mem_perm_mono(s_sub, s_sup, ea, crate::isa::simd::spec_elem_width(elem));
+        }
+        _ => {}
+    }
+}
+
 #[verifier::rlimit(20)]
 proof fn lemma_step_div_refines(
     inst: X86Inst,
@@ -2042,9 +2496,441 @@ proof fn lemma_step_hlt_ext_refines(
 // Main Non-Interference Theorems
 // ============================================================================
 
+#[verifier::spinoff_prover]
+#[verifier::spinoff_prover]
+#[verifier::rlimit(160)]
+proof fn lemma_step_simd_refines_vec_write(
+    si: crate::isa::simd::SimdInst,
+    inst_len: u64,
+    rel_pre: SpecRelState,
+    env: Seq<u8>,
+    s: SpecConcreteState,
+)
+    requires
+        rel_matches(rel_pre, env, s),
+        crate::isa::simd::spec_step_simd_ct(si, inst_len, rel_pre).is_some(),
+        crate::isa::simd::eval_simd_inst_spec(si, inst_len, s).is_some(),
+        matches!(si,
+            crate::isa::simd::SimdInst::VmovdquStore { .. }
+            | crate::isa::simd::SimdInst::VmovdqaStore { .. }
+            | crate::isa::simd::SimdInst::Vextracti128 { dst_is_mem: true, .. }
+        ),
+    ensures
+        ({
+            let (s_post, raw_c) = crate::isa::simd::eval_simd_inst_spec(si, inst_len, s).unwrap();
+            let rel_post_s = crate::isa::simd::spec_step_simd_ct(si, inst_len, rel_pre).unwrap();
+            let raw_r = crate::isa::simd::spec_step_simd_obs_ct(si, inst_len, rel_pre);
+            let (ea, wlen) = raw_c.mem_write.unwrap();
+            raw_c == raw_r
+                && (wlen == 16u8 || wlen == 32u8)
+                && (forall|k: int| 0 <= k < wlen as int ==> #[trigger] s.mem_sink[(ea + k) as u64] == rel_pre.mem_sink[(ea + k) as u64])
+                && (forall|k: int| 0 <= k < wlen as int ==> sec_byte_matches(#[trigger] rel_post_s.mem[(ea + k) as u64], env, s_post.mem[(ea + k) as u64]))
+                && ((wlen == 4u8 || wlen == 8u8) ==> forall|k: int| 0 <= k < wlen as int ==> (
+                    #[trigger] rel_pre.mem_sink[(ea + k) as u64] ==> rel_post_s.mem[(ea + k) as u64] == SecByte::Public(s_post.mem[(ea + k) as u64])
+                ))
+        }),
+{
+    reveal(crate::isa::simd::eval_simd_inst_spec);
+    reveal(crate::isa::simd::spec_step_simd_ct);
+    reveal(crate::isa::simd::spec_step_simd_obs_ct);
+    let fallthrough = rel_pre.rip.wrapping_add(inst_len);
+    let ry = rel_pre.ymm.unwrap();
+    let cy = s.ymm;
+    assert(forall|i: int| 0 <= i < 512 ==> sec_byte_matches(#[trigger] ry[i], env, cy[i]));
+    let (s_post, raw_c) = crate::isa::simd::eval_simd_inst_spec(si, inst_len, s).unwrap();
+    let rel_post_s = crate::isa::simd::spec_step_simd_ct(si, inst_len, rel_pre).unwrap();
+    let raw_r = crate::isa::simd::spec_step_simd_obs_ct(si, inst_len, rel_pre);
+    match si {
+        crate::isa::simd::SimdInst::VmovdquStore { is_256, src, dst }
+        | crate::isa::simd::SimdInst::VmovdqaStore { is_256, src, dst } => {
+            let n: nat = if is_256 { 32 } else { 16 };
+            let ea = spec_eval_addr_ct(rel_pre, dst, fallthrough).unwrap();
+            lemma_eval_addr_ct_sound(rel_pre, env, s, dst, fallthrough, ea);
+            assert(raw_c == raw_r);
+            assert(raw_c.mem_write == Some((ea, n as u8)));
+            assert(crate::isa::simd::spec_mem_bytes_writable(rel_pre.mem_writable, ea, n));
+            assert(crate::isa::simd::spec_mem_bytes_writable(s.mem_writable, ea, n));
+            assert(crate::isa::simd::spec_mem_bytes_no_sink(rel_pre.mem_sink, ea, n));
+            assert(crate::isa::simd::spec_mem_bytes_no_sink(s.mem_sink, ea, n));
+            assert forall|k: int| 0 <= k < n as int implies
+                #[trigger] s.mem_sink[(ea + k) as u64] == rel_pre.mem_sink[(ea + k) as u64]
+            by {
+                assert(s.mem_sink == rel_pre.mem_sink);
+                crate::isa::model::lemma_all_u64_set_contains((ea + k) as u64);
+            };
+            assert forall|k: int| 0 <= k < n as int implies
+                sec_byte_matches(#[trigger] rel_post_s.mem[(ea + k) as u64], env, s_post.mem[(ea + k) as u64])
+            by {
+                let ak: u64 = (ea + k) as u64;
+                crate::isa::model::lemma_all_u64_set_contains(ak);
+                assert(ak as int == (ea as int) + k);
+                assert((ea as int) <= (ak as int) && (ak as int) < (ea as int) + (n as int));
+                assert((ak as int) - (ea as int) == k);
+                assert(rel_post_s.mem[ak] == ry[(src as int) * 32 + k]);
+                assert(s_post.mem[ak] == cy[(src as int) * 32 + k]);
+                assert(sec_byte_matches(ry[(src as int) * 32 + k], env, cy[(src as int) * 32 + k]));
+            };
+        }
+        crate::isa::simd::SimdInst::Vextracti128 { dst_mem, src, imm, .. } => {
+            let off: int = if (imm & 1u8) != 0u8 { 16 } else { 0 };
+            let ea = spec_eval_addr_ct(rel_pre, dst_mem, fallthrough).unwrap();
+            lemma_eval_addr_ct_sound(rel_pre, env, s, dst_mem, fallthrough, ea);
+            assert(raw_c == raw_r);
+            assert(raw_c.mem_write == Some((ea, 16u8)));
+            assert(crate::isa::simd::spec_mem_bytes_writable(rel_pre.mem_writable, ea, 16));
+            assert(crate::isa::simd::spec_mem_bytes_writable(s.mem_writable, ea, 16));
+            assert(crate::isa::simd::spec_mem_bytes_no_sink(rel_pre.mem_sink, ea, 16));
+            assert(crate::isa::simd::spec_mem_bytes_no_sink(s.mem_sink, ea, 16));
+            assert forall|k: int| 0 <= k < 16 implies
+                #[trigger] s.mem_sink[(ea + k) as u64] == rel_pre.mem_sink[(ea + k) as u64]
+            by {
+                assert(s.mem_sink == rel_pre.mem_sink);
+                crate::isa::model::lemma_all_u64_set_contains((ea + k) as u64);
+            };
+            assert forall|k: int| 0 <= k < 16 implies
+                sec_byte_matches(#[trigger] rel_post_s.mem[(ea + k) as u64], env, s_post.mem[(ea + k) as u64])
+            by {
+                let ak: u64 = (ea + k) as u64;
+                crate::isa::model::lemma_all_u64_set_contains(ak);
+                assert(ak as int == (ea as int) + k);
+                assert((ea as int) <= (ak as int) && (ak as int) < (ea as int) + 16);
+                assert((ak as int) - (ea as int) == k);
+                assert(rel_post_s.mem[ak] == ry[(src as int) * 32 + off + k]);
+                assert(s_post.mem[ak] == cy[(src as int) * 32 + off + k]);
+                assert(sec_byte_matches(ry[(src as int) * 32 + off + k], env, cy[(src as int) * 32 + off + k]));
+            };
+        }
+        _ => {}
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(160)]
+proof fn lemma_step_simd_refines_vmovd_write(
+    dst: RegOrMem,
+    src: u8,
+    inst_len: u64,
+    rel_pre: SpecRelState,
+    env: Seq<u8>,
+    s: SpecConcreteState,
+)
+    requires
+        rel_matches(rel_pre, env, s),
+        matches!(dst, RegOrMem::Mem(_)),
+        crate::isa::simd::spec_step_simd_ct(crate::isa::simd::SimdInst::VmovdFromXmm { dst, src }, inst_len, rel_pre).is_some(),
+        crate::isa::simd::eval_simd_inst_spec(crate::isa::simd::SimdInst::VmovdFromXmm { dst, src }, inst_len, s).is_some(),
+    ensures
+        ({
+            let si = crate::isa::simd::SimdInst::VmovdFromXmm { dst, src };
+            let (s_post, raw_c) = crate::isa::simd::eval_simd_inst_spec(si, inst_len, s).unwrap();
+            let rel_post_s = crate::isa::simd::spec_step_simd_ct(si, inst_len, rel_pre).unwrap();
+            let raw_r = crate::isa::simd::spec_step_simd_obs_ct(si, inst_len, rel_pre);
+            let (ea, wlen) = raw_c.mem_write.unwrap();
+            raw_c == raw_r
+                && wlen == 4u8
+                && (ea as int) + 4 <= (u64::MAX as int) + 1
+                && (forall|k: int| 0 <= k < 4 ==> #[trigger] s.mem_sink[(ea + k) as u64] == rel_pre.mem_sink[(ea + k) as u64])
+                && (forall|k: int| 0 <= k < 4 ==> sec_byte_matches(#[trigger] rel_post_s.mem[(ea + k) as u64], env, s_post.mem[(ea + k) as u64]))
+                && (forall|k: int| 0 <= k < 4 && #[trigger] rel_pre.mem_sink[(ea + k) as u64] ==> (
+                    rel_post_s.mem[(ea + k) as u64] == SecByte::Public(s_post.mem[(ea + k) as u64])
+                ))
+        }),
+{
+    let si = crate::isa::simd::SimdInst::VmovdFromXmm { dst, src };
+    reveal(crate::isa::simd::eval_simd_inst_spec);
+    reveal(crate::isa::simd::spec_step_simd_ct);
+    reveal(crate::isa::simd::spec_step_simd_obs_ct);
+    reveal(spec_write_mem_concrete);
+    reveal(spec_write_mem_rel);
+    let fallthrough = rel_pre.rip.wrapping_add(inst_len);
+    let addr = match dst { RegOrMem::Mem(a) => a, _ => arbitrary() };
+    let ea = spec_eval_addr_ct(rel_pre, addr, fallthrough).unwrap();
+    lemma_eval_addr_ct_sound(rel_pre, env, s, addr, fallthrough, ea);
+    let (s_post, raw_c) = crate::isa::simd::eval_simd_inst_spec(si, inst_len, s).unwrap();
+    let rel_post_s = crate::isa::simd::spec_step_simd_ct(si, inst_len, rel_pre).unwrap();
+    assert(raw_c == crate::isa::simd::spec_step_simd_obs_ct(si, inst_len, rel_pre));
+    assert(raw_c.mem_write == Some((ea, 4u8)));
+    assert(spec_mem_range_ok(rel_pre.mem_writable, ea, Width::W32));
+    assert(forall|k: int| 0 <= k < 4 ==> #[trigger] s.mem_sink[(ea + k) as u64] == rel_pre.mem_sink[(ea + k) as u64]);
+    let ry = rel_pre.ymm.unwrap();
+    let cy = s.ymm;
+    assert(forall|i: int| 0 <= i < 512 ==> sec_byte_matches(#[trigger] ry[i], env, cy[i]));
+    let y = crate::isa::simd::spec_read_ymm_rel(ry, src);
+    let cy_s = crate::isa::simd::spec_read_ymm_concrete(cy, src);
+    let cv = spec_pack_u64(cy_s[0], cy_s[1], cy_s[2], cy_s[3], 0u8, 0u8, 0u8, 0u8);
+    lemma_pack_extract_roundtrip(cy_s[0], cy_s[1], cy_s[2], cy_s[3], 0u8, 0u8, 0u8, 0u8);
+    let sw = SecWord { bytes: [y[0], y[1], y[2], y[3], SecByte::Public(0u8), SecByte::Public(0u8), SecByte::Public(0u8), SecByte::Public(0u8)] };
+    assert(spec_sink_bytes_public(rel_pre.mem_sink, ea, Width::W32, sw));
+    assert forall|k: int| 0 <= k < 4 implies
+        sec_byte_matches(#[trigger] rel_post_s.mem[(ea + k) as u64], env, s_post.mem[(ea + k) as u64])
+    by {
+        assert(k == 0 || k == 1 || k == 2 || k == 3);
+        assert(rel_post_s.mem[(ea + k) as u64] == y[k]);
+        assert(s_post.mem[(ea + k) as u64] == spec_extract_byte(cv, k));
+        assert(spec_extract_byte(cv, k) == cy_s[k]);
+        assert(y[k] == ry[(src as int) * 32 + k]);
+        assert(cy_s[k] == cy[(src as int) * 32 + k]);
+    };
+    assert forall|k: int| 0 <= k < 4 && #[trigger] rel_pre.mem_sink[(ea + k) as u64] implies
+        rel_post_s.mem[(ea + k) as u64] == SecByte::Public(s_post.mem[(ea + k) as u64])
+    by {
+        assert(k == 0 || k == 1 || k == 2 || k == 3);
+        assert(rel_post_s.mem[(ea + k) as u64] == y[k]);
+        assert(s_post.mem[(ea + k) as u64] == cy_s[k]);
+        assert(sw.bytes[k] == y[k]);
+        assert(y[k] == ry[(src as int) * 32 + k]);
+        assert(cy_s[k] == cy[(src as int) * 32 + k]);
+    };
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(160)]
+proof fn lemma_step_simd_refines_vmovq_write(
+    dst: RegOrMem,
+    src: u8,
+    inst_len: u64,
+    rel_pre: SpecRelState,
+    env: Seq<u8>,
+    s: SpecConcreteState,
+)
+    requires
+        rel_matches(rel_pre, env, s),
+        matches!(dst, RegOrMem::Mem(_)),
+        crate::isa::simd::spec_step_simd_ct(crate::isa::simd::SimdInst::VmovqFromXmm { dst, src }, inst_len, rel_pre).is_some(),
+        crate::isa::simd::eval_simd_inst_spec(crate::isa::simd::SimdInst::VmovqFromXmm { dst, src }, inst_len, s).is_some(),
+    ensures
+        ({
+            let si = crate::isa::simd::SimdInst::VmovqFromXmm { dst, src };
+            let (s_post, raw_c) = crate::isa::simd::eval_simd_inst_spec(si, inst_len, s).unwrap();
+            let rel_post_s = crate::isa::simd::spec_step_simd_ct(si, inst_len, rel_pre).unwrap();
+            let raw_r = crate::isa::simd::spec_step_simd_obs_ct(si, inst_len, rel_pre);
+            let (ea, wlen) = raw_c.mem_write.unwrap();
+            raw_c == raw_r
+                && wlen == 8u8
+                && (ea as int) + 8 <= (u64::MAX as int) + 1
+                && (forall|k: int| 0 <= k < 8 ==> #[trigger] s.mem_sink[(ea + k) as u64] == rel_pre.mem_sink[(ea + k) as u64])
+                && (forall|k: int| 0 <= k < 8 ==> sec_byte_matches(#[trigger] rel_post_s.mem[(ea + k) as u64], env, s_post.mem[(ea + k) as u64]))
+                && (forall|k: int| 0 <= k < 8 && #[trigger] rel_pre.mem_sink[(ea + k) as u64] ==> (
+                    rel_post_s.mem[(ea + k) as u64] == SecByte::Public(s_post.mem[(ea + k) as u64])
+                ))
+        }),
+{
+    let si = crate::isa::simd::SimdInst::VmovqFromXmm { dst, src };
+    reveal(crate::isa::simd::eval_simd_inst_spec);
+    reveal(crate::isa::simd::spec_step_simd_ct);
+    reveal(crate::isa::simd::spec_step_simd_obs_ct);
+    reveal(spec_write_mem_concrete);
+    reveal(spec_write_mem_rel);
+    let fallthrough = rel_pre.rip.wrapping_add(inst_len);
+    let addr = match dst { RegOrMem::Mem(a) => a, _ => arbitrary() };
+    let ea = spec_eval_addr_ct(rel_pre, addr, fallthrough).unwrap();
+    lemma_eval_addr_ct_sound(rel_pre, env, s, addr, fallthrough, ea);
+    let (s_post, raw_c) = crate::isa::simd::eval_simd_inst_spec(si, inst_len, s).unwrap();
+    let rel_post_s = crate::isa::simd::spec_step_simd_ct(si, inst_len, rel_pre).unwrap();
+    assert(raw_c == crate::isa::simd::spec_step_simd_obs_ct(si, inst_len, rel_pre));
+    assert(raw_c.mem_write == Some((ea, 8u8)));
+    assert(spec_mem_range_ok(rel_pre.mem_writable, ea, Width::W64));
+    assert(forall|k: int| 0 <= k < 8 ==> #[trigger] s.mem_sink[(ea + k) as u64] == rel_pre.mem_sink[(ea + k) as u64]);
+    let ry = rel_pre.ymm.unwrap();
+    let cy = s.ymm;
+    assert(forall|i: int| 0 <= i < 512 ==> sec_byte_matches(#[trigger] ry[i], env, cy[i]));
+    let y = crate::isa::simd::spec_read_ymm_rel(ry, src);
+    let cy_s = crate::isa::simd::spec_read_ymm_concrete(cy, src);
+    let cv = crate::isa::simd::spec_get_u64_le(cy_s, 0);
+    lemma_pack_extract_roundtrip(cy_s[0], cy_s[1], cy_s[2], cy_s[3], cy_s[4], cy_s[5], cy_s[6], cy_s[7]);
+    let sw = SecWord { bytes: [y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]] };
+    assert(spec_sink_bytes_public(rel_pre.mem_sink, ea, Width::W64, sw));
+    assert forall|k: int| 0 <= k < 8 implies
+        sec_byte_matches(#[trigger] rel_post_s.mem[(ea + k) as u64], env, s_post.mem[(ea + k) as u64])
+    by {
+        assert(k == 0 || k == 1 || k == 2 || k == 3 || k == 4 || k == 5 || k == 6 || k == 7);
+        assert(rel_post_s.mem[(ea + k) as u64] == y[k]);
+        assert(s_post.mem[(ea + k) as u64] == spec_extract_byte(cv, k));
+        assert(spec_extract_byte(cv, k) == cy_s[k]);
+        assert(y[k] == ry[(src as int) * 32 + k]);
+        assert(cy_s[k] == cy[(src as int) * 32 + k]);
+    };
+    assert forall|k: int| 0 <= k < 8 && #[trigger] rel_pre.mem_sink[(ea + k) as u64] implies
+        rel_post_s.mem[(ea + k) as u64] == SecByte::Public(s_post.mem[(ea + k) as u64])
+    by {
+        assert(k == 0 || k == 1 || k == 2 || k == 3 || k == 4 || k == 5 || k == 6 || k == 7);
+        assert(rel_post_s.mem[(ea + k) as u64] == y[k]);
+        assert(s_post.mem[(ea + k) as u64] == cy_s[k]);
+        assert(sw.bytes[k] == y[k]);
+        assert(y[k] == ry[(src as int) * 32 + k]);
+        assert(cy_s[k] == cy[(src as int) * 32 + k]);
+    };
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(240)]
+proof fn lemma_step_simd_refines_write(
+    si: crate::isa::simd::SimdInst,
+    inst_len: u64,
+    rel_pre: SpecRelState,
+    env: Seq<u8>,
+    s: SpecConcreteState,
+)
+    requires
+        rel_matches(rel_pre, env, s),
+        crate::isa::simd::spec_step_simd_ct(si, inst_len, rel_pre).is_some(),
+        crate::isa::simd::eval_simd_inst_spec(si, inst_len, s).is_some(),
+        crate::isa::simd::eval_simd_inst_spec(si, inst_len, s).unwrap().1.mem_write.is_some(),
+    ensures
+        ({
+            let (s_post, raw_c) = crate::isa::simd::eval_simd_inst_spec(si, inst_len, s).unwrap();
+            let rel_post_s = crate::isa::simd::spec_step_simd_ct(si, inst_len, rel_pre).unwrap();
+            let raw_r = crate::isa::simd::spec_step_simd_obs_ct(si, inst_len, rel_pre);
+            let (ea, wlen) = raw_c.mem_write.unwrap();
+            raw_c == raw_r
+                && (wlen == 4u8 || wlen == 8u8 || wlen == 16u8 || wlen == 32u8)
+                && (ea as int) + (wlen as int) <= (u64::MAX as int) + 1
+                && (forall|k: int| 0 <= k < wlen as int ==> #[trigger] s.mem_sink[(ea + k) as u64] == rel_pre.mem_sink[(ea + k) as u64])
+                && (forall|k: int| 0 <= k < wlen as int ==> sec_byte_matches(#[trigger] rel_post_s.mem[(ea + k) as u64], env, s_post.mem[(ea + k) as u64]))
+                && ((wlen == 4u8 || wlen == 8u8) ==> forall|k: int| 0 <= k < wlen as int && #[trigger] rel_pre.mem_sink[(ea + k) as u64] ==> (
+                    rel_post_s.mem[(ea + k) as u64] == SecByte::Public(s_post.mem[(ea + k) as u64])
+                ))
+        }),
+{
+    match si {
+        crate::isa::simd::SimdInst::VmovdquStore { .. }
+        | crate::isa::simd::SimdInst::VmovdqaStore { .. }
+        | crate::isa::simd::SimdInst::Vextracti128 { dst_is_mem: true, .. } => {
+            lemma_step_simd_refines_vec_write(si, inst_len, rel_pre, env, s);
+            reveal(crate::isa::simd::eval_simd_inst_spec);
+            let (_, raw_c) = crate::isa::simd::eval_simd_inst_spec(si, inst_len, s).unwrap();
+            let (ea, wlen) = raw_c.mem_write.unwrap();
+            assert((ea as int) + (wlen as int) <= (u64::MAX as int) + 1);
+        }
+        crate::isa::simd::SimdInst::VmovdFromXmm { dst, src } if matches!(dst, RegOrMem::Mem(_)) => {
+            lemma_step_simd_refines_vmovd_write(dst, src, inst_len, rel_pre, env, s);
+        }
+        crate::isa::simd::SimdInst::VmovqFromXmm { dst, src } if matches!(dst, RegOrMem::Mem(_)) => {
+            lemma_step_simd_refines_vmovq_write(dst, src, inst_len, rel_pre, env, s);
+        }
+        _ => {
+            reveal(crate::isa::simd::eval_simd_inst_spec);
+            assert(false);
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(240)]
+proof fn lemma_step_simd_refines(
+    si: crate::isa::simd::SimdInst,
+    inst_len: u64,
+    rel_pre: SpecRelState,
+    rel_post: SpecRelState,
+    env: Seq<u8>,
+    s: SpecConcreteState,
+)
+    requires
+        rel_matches(rel_pre, env, s),
+        spec_step_inst_ct(X86Inst::Simd(si), inst_len, rel_pre) == Some(rel_post),
+    ensures
+        eval_inst_spec(X86Inst::Simd(si), inst_len, s).is_some(),
+        eval_inst_spec(X86Inst::Simd(si), inst_len, s).unwrap().1 == spec_step_obs_ct(X86Inst::Simd(si), inst_len, rel_pre),
+        rel_matches(rel_post, env, eval_inst_spec(X86Inst::Simd(si), inst_len, s).unwrap().0),
+{
+    reveal(eval_inst_ext_spec);
+    reveal(eval_inst_raw_spec);
+    reveal(spec_step_inst_ct);
+    reveal(spec_step_obs_ct);
+    reveal(spec_step_obs_raw_ct);
+    crate::isa::simd::lemma_simd_step_ct_noninterference(si, inst_len, rel_pre, env, s);
+    let (s_post, raw_c) = crate::isa::simd::eval_simd_inst_spec(si, inst_len, s).unwrap();
+    let raw_r = crate::isa::simd::spec_step_simd_obs_ct(si, inst_len, rel_pre);
+    assert(raw_c == raw_r);
+    match raw_c.mem_write {
+        None => {}
+        Some((ea, wlen)) => {
+            lemma_step_simd_refines_write(si, inst_len, rel_pre, env, s);
+            let rel_post_s = crate::isa::simd::spec_step_simd_ct(si, inst_len, rel_pre).unwrap();
+            assert(spec_attach_sink_obs_concrete(s.mem_sink, s_post.mem, raw_c)
+                == spec_attach_sink_obs_rel(rel_pre.mem_sink, rel_post_s.mem, raw_r)) by {
+                reveal(spec_sink_write_obs);
+                reveal(spec_sink_write_obs_rel);
+                if wlen == 4u8 {
+                    let w = Width::W32;
+                    assert(spec_width_from_u8_obs(4u8) == Some(Width::W32));
+                    let vc = spec_post_mem_word_concrete(s_post.mem, ea, w);
+                    let vr = spec_post_mem_word_rel(rel_post_s.mem, ea, w);
+                    crate::isa::model::lemma_all_u64_set_contains(ea);
+                    crate::isa::model::lemma_all_u64_set_contains((ea + 1) as u64);
+                    crate::isa::model::lemma_all_u64_set_contains((ea + 2) as u64);
+                    crate::isa::model::lemma_all_u64_set_contains((ea + 3) as u64);
+                    lemma_pack_extract_roundtrip(
+                        s_post.mem[ea],
+                        s_post.mem[(ea + 1) as u64],
+                        s_post.mem[(ea + 2) as u64],
+                        s_post.mem[(ea + 3) as u64],
+                        0u8, 0u8, 0u8, 0u8,
+                    );
+                    assert(s.mem_sink[(ea + 0) as u64] == rel_pre.mem_sink[(ea + 0) as u64]);
+                    assert(s.mem_sink[(ea + 1) as u64] == rel_pre.mem_sink[(ea + 1) as u64]);
+                    assert(s.mem_sink[(ea + 2) as u64] == rel_pre.mem_sink[(ea + 2) as u64]);
+                    assert(s.mem_sink[(ea + 3) as u64] == rel_pre.mem_sink[(ea + 3) as u64]);
+                    assert(s.mem_sink[ea] == rel_pre.mem_sink[ea]);
+                    if rel_pre.mem_sink[ea] { assert(vr.bytes[0] == SecByte::Public(s_post.mem[ea])); }
+                    if rel_pre.mem_sink[(ea + 1) as u64] { assert(vr.bytes[1] == SecByte::Public(s_post.mem[(ea + 1) as u64])); }
+                    if rel_pre.mem_sink[(ea + 2) as u64] { assert(vr.bytes[2] == SecByte::Public(s_post.mem[(ea + 2) as u64])); }
+                    if rel_pre.mem_sink[(ea + 3) as u64] { assert(vr.bytes[3] == SecByte::Public(s_post.mem[(ea + 3) as u64])); }
+                    assert(spec_sink_write_obs(s.mem_sink, ea, w, vc) == spec_sink_write_obs_rel(rel_pre.mem_sink, ea, w, vr));
+                } else if wlen == 8u8 {
+                    let w = Width::W64;
+                    assert(spec_width_from_u8_obs(8u8) == Some(Width::W64));
+                    let vc = spec_post_mem_word_concrete(s_post.mem, ea, w);
+                    let vr = spec_post_mem_word_rel(rel_post_s.mem, ea, w);
+                    crate::isa::model::lemma_all_u64_set_contains(ea);
+                    crate::isa::model::lemma_all_u64_set_contains((ea + 1) as u64);
+                    crate::isa::model::lemma_all_u64_set_contains((ea + 2) as u64);
+                    crate::isa::model::lemma_all_u64_set_contains((ea + 3) as u64);
+                    crate::isa::model::lemma_all_u64_set_contains((ea + 4) as u64);
+                    crate::isa::model::lemma_all_u64_set_contains((ea + 5) as u64);
+                    crate::isa::model::lemma_all_u64_set_contains((ea + 6) as u64);
+                    crate::isa::model::lemma_all_u64_set_contains((ea + 7) as u64);
+                    lemma_pack_extract_roundtrip(
+                        s_post.mem[ea],
+                        s_post.mem[(ea + 1) as u64],
+                        s_post.mem[(ea + 2) as u64],
+                        s_post.mem[(ea + 3) as u64],
+                        s_post.mem[(ea + 4) as u64],
+                        s_post.mem[(ea + 5) as u64],
+                        s_post.mem[(ea + 6) as u64],
+                        s_post.mem[(ea + 7) as u64],
+                    );
+                    assert(s.mem_sink[(ea + 0) as u64] == rel_pre.mem_sink[(ea + 0) as u64]);
+                    assert(s.mem_sink[(ea + 1) as u64] == rel_pre.mem_sink[(ea + 1) as u64]);
+                    assert(s.mem_sink[(ea + 2) as u64] == rel_pre.mem_sink[(ea + 2) as u64]);
+                    assert(s.mem_sink[(ea + 3) as u64] == rel_pre.mem_sink[(ea + 3) as u64]);
+                    assert(s.mem_sink[(ea + 4) as u64] == rel_pre.mem_sink[(ea + 4) as u64]);
+                    assert(s.mem_sink[(ea + 5) as u64] == rel_pre.mem_sink[(ea + 5) as u64]);
+                    assert(s.mem_sink[(ea + 6) as u64] == rel_pre.mem_sink[(ea + 6) as u64]);
+                    assert(s.mem_sink[(ea + 7) as u64] == rel_pre.mem_sink[(ea + 7) as u64]);
+                    assert(s.mem_sink[ea] == rel_pre.mem_sink[ea]);
+                    if rel_pre.mem_sink[ea] { assert(vr.bytes[0] == SecByte::Public(s_post.mem[ea])); }
+                    if rel_pre.mem_sink[(ea + 1) as u64] { assert(vr.bytes[1] == SecByte::Public(s_post.mem[(ea + 1) as u64])); }
+                    if rel_pre.mem_sink[(ea + 2) as u64] { assert(vr.bytes[2] == SecByte::Public(s_post.mem[(ea + 2) as u64])); }
+                    if rel_pre.mem_sink[(ea + 3) as u64] { assert(vr.bytes[3] == SecByte::Public(s_post.mem[(ea + 3) as u64])); }
+                    if rel_pre.mem_sink[(ea + 4) as u64] { assert(vr.bytes[4] == SecByte::Public(s_post.mem[(ea + 4) as u64])); }
+                    if rel_pre.mem_sink[(ea + 5) as u64] { assert(vr.bytes[5] == SecByte::Public(s_post.mem[(ea + 5) as u64])); }
+                    if rel_pre.mem_sink[(ea + 6) as u64] { assert(vr.bytes[6] == SecByte::Public(s_post.mem[(ea + 6) as u64])); }
+                    if rel_pre.mem_sink[(ea + 7) as u64] { assert(vr.bytes[7] == SecByte::Public(s_post.mem[(ea + 7) as u64])); }
+                    assert(spec_sink_write_obs(s.mem_sink, ea, w, vc) == spec_sink_write_obs_rel(rel_pre.mem_sink, ea, w, vr));
+                } else {
+                    assert(spec_width_from_u8_obs(wlen) == None);
+                }
+            };
+        }
+    }
+}
+
 /// Single-Step Concrete Refinement Theorem:
 /// Any concrete `x86_64` state `s` matching `rel_pre` steps deterministically to
 /// `Some((s_next, spec_step_obs_ct(inst, inst_len, rel_pre)))` and preserves `rel_matches`.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(160)]
 pub proof fn lemma_step_single_refinement(
     inst: X86Inst,
     inst_len: u64,
@@ -2086,6 +2972,19 @@ pub proof fn lemma_step_single_refinement(
         }
         X86Inst::Div { .. } => {
             lemma_step_div_refines(inst, inst_len, rel_pre, rel_post, env, s);
+        }
+        X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. } => {
+            lemma_step_bmi2_adx_refines(inst, inst_len, rel_pre, rel_post, env, s);
+            reveal(eval_inst_ext_spec);
+            reveal(eval_inst_raw_spec);
+            reveal(spec_step_obs_ct);
+            reveal(spec_step_obs_raw_ct);
+            reveal(crate::isa::semantics::spec_step_bmi2_adx_obs_ct);
+            assert(spec_step_obs_raw_ct(inst, inst_len, rel_pre).mem_write.is_none());
+            assert(eval_inst_raw_spec(inst, inst_len, s).unwrap().1.mem_write.is_none());
+        }
+        X86Inst::Simd(si) => {
+            lemma_step_simd_refines(si, inst_len, rel_pre, rel_post, env, s);
         }
         X86Inst::Bswap { .. } | X86Inst::Setcc { .. } | X86Inst::Cmovcc { .. } => {
             lemma_step_misc_cond_refines(inst, inst_len, rel_pre, rel_post, env, s);
@@ -2243,6 +3142,7 @@ pub proof fn lemma_step_ct_noninterference(
 /// as `s_sup`, while its readable/writable permission maps are subsets of `s_sup`'s.
 pub open spec fn spec_perm_substate(s_sub: SpecConcreteState, s_sup: SpecConcreteState) -> bool {
     s_sub.regs == s_sup.regs
+        && s_sub.ymm == s_sup.ymm
         && s_sub.flags == s_sup.flags
         && s_sub.if_flag == s_sup.if_flag
         && s_sub.rip == s_sup.rip
@@ -3069,6 +3969,12 @@ pub proof fn lemma_eval_inst_perm_frame(
         X86Inst::Mul { .. } | X86Inst::Div { .. } => {
             lemma_eval_perm_frame_mul_div(inst, inst_len, s_sub, s_sup);
         }
+        X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. } => {
+            lemma_eval_perm_frame_bmi2_adx(inst, inst_len, s_sub, s_sup);
+        }
+        X86Inst::Simd(si) => {
+            lemma_eval_perm_frame_simd(si, inst_len, s_sub, s_sup);
+        }
         X86Inst::Bswap { .. } | X86Inst::Setcc { .. } | X86Inst::Cmovcc { .. } => {
             lemma_eval_perm_frame_misc_cond(inst, inst_len, s_sub, s_sup);
         }
@@ -3147,6 +4053,25 @@ proof fn lemma_eval_inst_preserves_mem_dma_ctrl_rmw(
 
 #[verifier::spinoff_prover]
 #[verifier::rlimit(80)]
+proof fn lemma_eval_simd_preserves_mem_dma(
+    si: crate::isa::simd::SimdInst,
+    inst_len: u64,
+    ext: ExtStepInput,
+    s: SpecConcreteState,
+)
+    requires
+        eval_inst_ext_spec(X86Inst::Simd(si), inst_len, ext, s).is_some(),
+    ensures
+        eval_inst_ext_spec(X86Inst::Simd(si), inst_len, ext, s).unwrap().0.mem_dma == s.mem_dma,
+        eval_inst_ext_spec(X86Inst::Simd(si), inst_len, ext, s).unwrap().0.irq_handler_rip == s.irq_handler_rip,
+{
+    reveal(eval_inst_ext_spec);
+    reveal(eval_inst_raw_spec);
+    reveal(crate::isa::simd::eval_simd_inst_spec);
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(80)]
 pub proof fn lemma_eval_inst_preserves_mem_dma(
     inst: X86Inst,
     inst_len: u64,
@@ -3197,6 +4122,12 @@ pub proof fn lemma_eval_inst_preserves_mem_dma(
                 }
                 X86Inst::Mul { .. } | X86Inst::Div { .. } => {
                     reveal(eval_mul_div_spec);
+                }
+                X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. } => {
+                    reveal(eval_bmi2_adx_spec);
+                }
+                X86Inst::Simd(si) => {
+                    lemma_eval_simd_preserves_mem_dma(si, inst_len, ext, s);
                 }
                 X86Inst::Bswap { .. } | X86Inst::Setcc { .. } | X86Inst::Cmovcc { .. } => {
                     reveal(eval_misc_cond_spec);

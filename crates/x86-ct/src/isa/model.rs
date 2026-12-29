@@ -28,6 +28,9 @@ pub enum SecByte {
     /// counts, and arithmetic, while preserving exact byte identity across pure
     /// data movement (`mov`, `push`, `pop`, `bswap`).
     Param(u8),
+    /// Opaque caller-preserved MS x64 non-volatile `XMM6..XMM15[127:0]` byte slot (`0..160`,
+    /// indexed as `(reg - 6) * 16 + byte_idx` and matched against `env[128 + slot]`).
+    CallerXmm(u8),
     /// Secret-tainted byte (may vary arbitrarily between two executions).
     Secret,
 }
@@ -206,7 +209,14 @@ pub enum X86Inst {
     DoubleShift { left: bool, width: Width, dst: RegOrMem, src_reg: u8, count: ShiftCount },
     BitTest { set_bit: bool, width: Width, base: RegOrMem, bit_off: Operand },
     Mul { signed: bool, width: Width, form: MulForm },
+    /// `BMI2` flag-preserving unsigned multiply: `(dst_hi, dst_lo) = RDX * src`.
+    Mulx { width: Width, dst_hi: u8, dst_lo: u8, src: RegOrMem },
+    /// `ADX` carry-only unsigned add: `dst = dst + src + CF` (updates only `CF`).
+    Adcx { width: Width, dst_reg: u8, src: RegOrMem },
+    /// `ADX` overflow-only unsigned add: `dst = dst + src + OF` (updates only `OF`).
+    Adox { width: Width, dst_reg: u8, src: RegOrMem },
     Div { signed: bool, width: Width, src: RegOrMem },
+    Simd(crate::isa::simd::SimdInst),
     Bswap { width: Width, reg: u8 },
     Setcc { cc: u8, has_rex: bool, dst: RegOrMem },
     Cmovcc { cc: u8, width: Width, dst_reg: u8, src: RegOrMem },
@@ -1320,6 +1330,42 @@ pub proof fn lemma_compute_double_shift_props(
 }
 
 #[verifier::opaque]
+pub open spec fn spec_compute_adcx_adox(a: u64, b: u64, carry_in: bool, w: Width) -> (u64, bool) {
+    let cin: u128 = if carry_in { 1u128 } else { 0u128 };
+    match w {
+        Width::W32 => {
+            let sum: u128 = ((a & 0xffff_ffffu64) as u128 + (b & 0xffff_ffffu64) as u128 + cin) as u128;
+            ((sum & 0xffff_ffffu128) as u64, sum >= 0x1_0000_0000u128)
+        }
+        Width::W64 => {
+            let sum: u128 = ((a as u128) + (b as u128) + cin) as u128;
+            ((sum & 0xffff_ffff_ffff_ffffu128) as u64, sum > 0xffff_ffff_ffff_ffffu128)
+        }
+        _ => (0u64, false),
+    }
+}
+
+pub fn compute_adcx_adox_exec(a: u64, b: u64, carry_in: bool, w: Width) -> (res: (u64, bool))
+    requires
+        matches!(w, Width::W32 | Width::W64),
+    ensures
+        res == spec_compute_adcx_adox(a, b, carry_in, w),
+{
+    proof { reveal(spec_compute_adcx_adox); }
+    let cin: u128 = if carry_in { 1u128 } else { 0u128 };
+    match w {
+        Width::W32 => {
+            let sum: u128 = ((a & 0xffff_ffffu64) as u128) + ((b & 0xffff_ffffu64) as u128) + cin;
+            ((sum & 0xffff_ffffu128) as u64, sum >= 0x1_0000_0000u128)
+        }
+        _ => {
+            let sum: u128 = (a as u128) + (b as u128) + cin;
+            ((sum & 0xffff_ffff_ffff_ffffu128) as u64, sum > 0xffff_ffff_ffff_ffffu128)
+        }
+    }
+}
+
+#[verifier::opaque]
 pub open spec fn spec_compute_mul128(signed: bool, w: Width, a: u64, b: u64) -> (u64, u64, bool) {
     let mask = spec_width_mask(w);
     let ua = a & mask;
@@ -1567,6 +1613,8 @@ pub struct SpecObs {
 /// memory with read/write/sink/DMA maps, and private hardware RNG stream `rng_tape`).
 pub struct SpecConcreteState {
     pub regs: Seq<u8>,
+    /// 16 × 32-byte `YMM0..YMM15` vector registers (`512` bytes).
+    pub ymm: Seq<u8>,
     pub flags: ArchFlags,
     pub if_flag: bool,
     pub rip: u64,
@@ -1647,6 +1695,8 @@ pub struct ReleasedValue {
 /// Relational constant-time abstract machine state.
 pub struct SpecRelState {
     pub regs: Seq<SecByte>,
+    /// Optional 16 × 32-byte relational `YMM0..YMM15` bank (`None` for scalar functions).
+    pub ymm: Option<Seq<SecByte>>,
     pub flags: RelFlags,
     pub if_flag: SecBit,
     pub rip: u64,
@@ -1679,6 +1729,7 @@ pub open spec fn sec_byte_matches(sb: SecByte, env: Seq<u8>, cb: u8) -> bool {
     match sb {
         SecByte::Public(v) => cb == v,
         SecByte::Param(slot) => (slot as int) < env.len() && cb == env[slot as int],
+        SecByte::CallerXmm(slot) => (slot as int) < 160 && ((slot as int) + 128) < env.len() && cb == env[(slot as int) + 128],
         SecByte::Secret => true,
     }
 }
@@ -1688,6 +1739,7 @@ pub open spec fn sec_byte_matches(sb: SecByte, env: Seq<u8>, cb: u8) -> bool {
 pub open spec fn rel_matches(rel: SpecRelState, env: Seq<u8>, s: SpecConcreteState) -> bool {
     rel.regs.len() == 128
         && s.regs.len() == 128
+        && s.ymm.len() == 512
         && env.len() >= 64
         && s.rip == rel.rip
         && flags_match(rel.flags, s.flags)
@@ -1701,6 +1753,7 @@ pub open spec fn rel_matches(rel: SpecRelState, env: Seq<u8>, s: SpecConcreteSta
         && s.mem_sink == rel.mem_sink
         && (forall|a: u64| #[trigger] rel.mem_readable[a] ==> (s.mem_dma[a] == rel.mem_dma[a]))
         && (forall|i: int| 0 <= i < 128 ==> sec_byte_matches(#[trigger] rel.regs[i], env, s.regs[i]))
+        && crate::isa::simd::spec_rel_matches_ymm(rel.ymm, s.ymm, env)
         && (forall|a: u64| #[trigger] rel.mem_readable[a] ==> sec_byte_matches(rel.mem[a], env, s.mem[a]))
 }
 
@@ -1712,6 +1765,7 @@ pub open spec fn rel_matches(rel: SpecRelState, env: Seq<u8>, s: SpecConcreteSta
 pub open spec fn rel_matches_perm_superset(rel: SpecRelState, env: Seq<u8>, s: SpecConcreteState) -> bool {
     rel.regs.len() == 128
         && s.regs.len() == 128
+        && s.ymm.len() == 512
         && env.len() >= 64
         && s.rip == rel.rip
         && flags_match(rel.flags, s.flags)
@@ -1725,6 +1779,7 @@ pub open spec fn rel_matches_perm_superset(rel: SpecRelState, env: Seq<u8>, s: S
         && (forall|a: u64| #[trigger] rel.mem_readable[a] ==> (s.mem_sink[a] == rel.mem_sink[a]))
         && (forall|a: u64| #[trigger] rel.mem_readable[a] ==> (s.mem_dma[a] == rel.mem_dma[a]))
         && (forall|i: int| 0 <= i < 128 ==> sec_byte_matches(#[trigger] rel.regs[i], env, s.regs[i]))
+        && crate::isa::simd::spec_rel_matches_ymm(rel.ymm, s.ymm, env)
         && (forall|a: u64| #[trigger] rel.mem_readable[a] ==> sec_byte_matches(rel.mem[a], env, s.mem[a]))
 }
 

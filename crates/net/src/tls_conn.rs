@@ -256,11 +256,16 @@ pub struct TlsTcpConn {
     pub peer_ip6: [u8; 16],
     pub local_ip6: [u8; 16],
     pub peer_is_ipv6: bool,
-    // Packed into the 7-byte trailing padding (`0xa2d1..0xa2d8`) so `size_of::<TlsTcpConn>()`
-    // stays exact `0xa2d8` and all existing field offsets remain unchanged.
+    // Packed into the 7-byte trailing padding (`0xa2d1..0xa2d8`) so existing field offsets remain unchanged.
     pub dup_ack_count: u8,
     pub peer_mss: u16,
     pub fast_retx_recovery: u32,
+    // RFC 7323 Window Scaling & RFC 5681 Congestion Control (`0xa2d8..0xa2e8`, 8-byte aligned).
+    pub peer_wscale: u8,
+    pub _pad_wscale: [u8; 3],
+    pub cwnd: u32,
+    pub ssthresh: u32,
+    pub cwnd_cnt: u32,
 }
 
 #[repr(C)]
@@ -290,6 +295,11 @@ impl TlsTcpConn {
         &&& self.tx_len <= 0x0b00_1000
         &&& self.keys.wf()
         &&& self.cached_resp.wf()
+        &&& self.peer_wscale <= TCP_MAX_WSCALE
+        &&& (self.state == TCP_CLOSED || (2 * TCP_MIN_MSS) as u32 <= self.cwnd)
+        &&& (self.cwnd as usize) <= TCP_SEND_WND
+        &&& (self.state == TCP_CLOSED || (2 * TCP_MIN_MSS) as u32 <= self.ssthresh)
+        &&& (self.ssthresh as usize) <= TCP_SEND_WND
         &&& (!self.resp_ready ==> !self.resp_keep_alive && self.tx_len == self.hs_len)
         &&& (self.resp_ready && self.resp_keep_alive ==> self.tx_len == self.hs_len + self.http_enc_len)
         &&& (self.resp_ready && !self.resp_keep_alive ==> self.tx_len == self.hs_len + self.http_enc_len + 24)
@@ -363,6 +373,11 @@ impl TlsTcpConn {
             dup_ack_count: 0,
             peer_mss: 0,
             fast_retx_recovery: 0,
+            peer_wscale: 0,
+            _pad_wscale: [0u8; 3],
+            cwnd: 0,
+            ssthresh: 0,
+            cwnd_cnt: 0,
         }
     }
 
@@ -433,6 +448,11 @@ impl TlsTcpConn {
             dup_ack_count: 0,
             peer_mss: 0,
             fast_retx_recovery: 0,
+            peer_wscale: 0,
+            _pad_wscale: [0u8; 3],
+            cwnd: TCP_INIT_CWND,
+            ssthresh: TCP_SEND_WND as u32,
+            cwnd_cnt: 0,
         }
     }
 
@@ -480,6 +500,11 @@ impl TlsTcpConn {
         self.dup_ack_count = 0;
         self.peer_mss = 0;
         self.fast_retx_recovery = 0;
+        self.peer_wscale = 0;
+        self._pad_wscale = [0u8; 3];
+        self.cwnd = 0;
+        self.ssthresh = 0;
+        self.cwnd_cnt = 0;
         self.keys.zeroize_all();
         zeroize_64(&mut self.origin_verify_token_buf);
         zeroize_slice(&mut self.http_req_buf);
@@ -542,6 +567,10 @@ impl TlsTcpConn {
             final(self).dup_ack_count == old(self).dup_ack_count,
             final(self).peer_mss == old(self).peer_mss,
             final(self).fast_retx_recovery == old(self).fast_retx_recovery,
+            final(self).peer_wscale == old(self).peer_wscale,
+            final(self).cwnd == old(self).cwnd,
+            final(self).ssthresh == old(self).ssthresh,
+            final(self).cwnd_cnt == old(self).cwnd_cnt,
     {
         // Explicit clamp keeps machine-code M2 proofs (e.g. `ServerPollRetransmit`) free of
         // unreachable `panic_bounds_check` edges even without tracking `http_req_len <= 16384`
@@ -603,6 +632,10 @@ impl TlsTcpConn {
                 self.dup_ack_count == old(self).dup_ack_count,
                 self.peer_mss == old(self).peer_mss,
                 self.fast_retx_recovery == old(self).fast_retx_recovery,
+                self.peer_wscale == old(self).peer_wscale,
+                self.cwnd == old(self).cwnd,
+                self.ssthresh == old(self).ssthresh,
+                self.cwnd_cnt == old(self).cwnd_cnt,
             decreases req_len - z,
         {
             // CT: prevent compiler eliding or vectorizing secret HTTP request buffer zeroization.
@@ -659,6 +692,11 @@ impl TlsTcpConn {
         self.dup_ack_count = 0;
         self.peer_mss = 0;
         self.fast_retx_recovery = 0;
+        self.peer_wscale = 0;
+        self._pad_wscale = [0u8; 3];
+        self.cwnd = 0;
+        self.ssthresh = 0;
+        self.cwnd_cnt = 0;
         self.keys.zeroize_all();
         zeroize_64(&mut self.origin_verify_token_buf);
     }
@@ -921,34 +959,322 @@ impl TlsTcpConn {
         }
     }
 
+    /// Emit a stateless `SYN|ACK` frame, appending the RFC 7323 Window Scale (`0`) option
+    /// (`8 B` aligned) iff the client `SYN` offered Window Scale (`with_wscale_opt == true`).
+    #[inline(never)]
+    pub(crate) fn write_syn_ack_frame_wscale(
+        tx: &mut [u8],
+        dst_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        peer_ip: &[u8; 4],
+        peer_is_ipv6: bool,
+        local_ip6: &[u8; 16],
+        peer_ip6: &[u8; 16],
+        ip_id: u16,
+        local_port: u16,
+        peer_port: u16,
+        seq: u32,
+        ack: u32,
+        window: u16,
+    ) -> (n: usize)
+        requires
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(tx)@.len() == old(tx)@.len(),
+            n <= final(tx)@.len(),
+            n <= MIN_TX_BUF_LEN,
+    {
+        let empty: [u8; 0] = [];
+        if peer_is_ipv6 {
+            write_tcp_ipv6_frame_syn_opts(
+                tx,
+                dst_mac,
+                my_mac,
+                local_ip6,
+                peer_ip6,
+                local_port,
+                peer_port,
+                seq,
+                ack,
+                TCP_SYN | TCP_ACK,
+                window,
+                2,
+                &empty,
+            )
+        } else {
+            write_tcp_ipv4_frame_syn_opts(
+                tx,
+                dst_mac,
+                my_mac,
+                my_ip,
+                peer_ip,
+                ip_id,
+                local_port,
+                peer_port,
+                seq,
+                ack,
+                TCP_SYN | TCP_ACK,
+                window,
+                2,
+                &empty,
+            )
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn write_syn_ack_frame_no_wscale(
+        tx: &mut [u8],
+        dst_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        peer_ip: &[u8; 4],
+        peer_is_ipv6: bool,
+        local_ip6: &[u8; 16],
+        peer_ip6: &[u8; 16],
+        ip_id: u16,
+        local_port: u16,
+        peer_port: u16,
+        seq: u32,
+        ack: u32,
+        window: u16,
+    ) -> (n: usize)
+        requires
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(tx)@.len() == old(tx)@.len(),
+            n <= final(tx)@.len(),
+            n <= MIN_TX_BUF_LEN,
+    {
+        let empty: [u8; 0] = [];
+        if peer_is_ipv6 {
+            write_tcp_ipv6_frame_syn_opts(
+                tx,
+                dst_mac,
+                my_mac,
+                local_ip6,
+                peer_ip6,
+                local_port,
+                peer_port,
+                seq,
+                ack,
+                TCP_SYN | TCP_ACK,
+                window,
+                1,
+                &empty,
+            )
+        } else {
+            write_tcp_ipv4_frame_syn_opts(
+                tx,
+                dst_mac,
+                my_mac,
+                my_ip,
+                peer_ip,
+                ip_id,
+                local_port,
+                peer_port,
+                seq,
+                ack,
+                TCP_SYN | TCP_ACK,
+                window,
+                1,
+                &empty,
+            )
+        }
+    }
+
     #[inline]
     pub fn is_reclaimable(&self) -> bool {
         self.state == TCP_CLOSED || self.state == TCP_FIN_WAIT_2 || self.fin_acked
     }
 
-    #[inline]
-    pub(crate) fn effective_send_wnd(&self) -> (w: usize)
-        ensures
-            w == (if (self.peer_wnd as usize) < TCP_SEND_WND {
-                self.peer_wnd as usize
-            } else {
-                TCP_SEND_WND
-            }),
-    {
-        let pw = self.peer_wnd as usize;
-        if pw < TCP_SEND_WND {
-            pw
+    pub open spec fn spec_effective_send_wnd(&self) -> usize {
+        let ws: u8 = if self.peer_wscale <= TCP_MAX_WSCALE {
+            self.peer_wscale
+        } else {
+            TCP_MAX_WSCALE
+        };
+        let scaled: usize = (self.peer_wnd as usize) << (ws as usize);
+        let cw: usize = self.cwnd as usize;
+        let w1 = if scaled < cw { scaled } else { cw };
+        if w1 < TCP_SEND_WND {
+            w1
         } else {
             TCP_SEND_WND
         }
     }
 
-    pub open spec fn spec_can_emit_tx(&self) -> bool {
-        let eff_wnd = if (self.peer_wnd as usize) < TCP_SEND_WND {
-            self.peer_wnd as usize
+    #[inline(never)]
+    pub(crate) fn effective_send_wnd(&self) -> (w: usize)
+        ensures
+            w == self.spec_effective_send_wnd(),
+            w <= TCP_SEND_WND,
+    {
+        let ws: u8 = if self.peer_wscale <= TCP_MAX_WSCALE {
+            self.peer_wscale
+        } else {
+            TCP_MAX_WSCALE
+        };
+        let scaled: usize = (self.peer_wnd as usize) << (ws as usize);
+        let cw: usize = self.cwnd as usize;
+        let w1 = if scaled < cw { scaled } else { cw };
+        if w1 < TCP_SEND_WND {
+            w1
         } else {
             TCP_SEND_WND
+        }
+    }
+
+    /// Advance RFC 5681 `cwnd` on a cumulative forward ACK (`newly_acked > 0`).
+    /// Division-free: Congestion Avoidance uses a byte-counted `cwnd_cnt` accumulator.
+    #[inline]
+    fn cc_on_ack(&mut self, newly_acked: usize)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).tx_acked == old(self).tx_acked,
+            final(self).tx_sent == old(self).tx_sent,
+            final(self).tx_max_sent == old(self).tx_max_sent,
+            final(self).tx_len == old(self).tx_len,
+            final(self).rx_len == old(self).rx_len,
+            final(self).hs_len == old(self).hs_len,
+            final(self).http_req_len == old(self).http_req_len,
+            final(self).http_req_consumed == old(self).http_req_consumed,
+            final(self).http_enc_len == old(self).http_enc_len,
+            final(self).num_http_recs == old(self).num_http_recs,
+            final(self).s_ap_seq_base == old(self).s_ap_seq_base,
+            final(self).state == old(self).state,
+            final(self).tls_stage == old(self).tls_stage,
+            final(self).fin_sent == old(self).fin_sent,
+            final(self).fin_acked == old(self).fin_acked,
+            final(self).resp_ready == old(self).resp_ready,
+            final(self).resp_keep_alive == old(self).resp_keep_alive,
+            final(self).fast_retx_recovery == old(self).fast_retx_recovery,
+            final(self).dup_ack_count == old(self).dup_ack_count,
+            final(self).tx_base_seq == old(self).tx_base_seq,
+            final(self).peer_fin_rcvd == old(self).peer_fin_rcvd,
+            final(self).keys == old(self).keys,
+            final(self).cached_resp == old(self).cached_resp,
+    {
+        if newly_acked == 0 {
+            return;
+        }
+        let max_wnd: u32 = TCP_SEND_WND as u32;
+        let min_cwnd: u32 = (2 * TCP_MIN_MSS) as u32;
+        let inc: u32 = if newly_acked <= TCP_SEND_WND {
+            newly_acked as u32
+        } else {
+            max_wnd
         };
+        let cur_cwnd = if self.cwnd < min_cwnd {
+            min_cwnd
+        } else if self.cwnd > max_wnd {
+            max_wnd
+        } else {
+            self.cwnd
+        };
+        if cur_cwnd < self.ssthresh {
+            let next = cur_cwnd + inc;
+            self.cwnd = if next < max_wnd { next } else { max_wnd };
+        } else {
+            let eff_mss: u32 = self.effective_mss() as u32;
+            let acc_in = if self.cwnd_cnt <= max_wnd {
+                self.cwnd_cnt
+            } else {
+                max_wnd
+            };
+            let acc = acc_in + inc;
+            if acc >= cur_cwnd {
+                let rem = acc - cur_cwnd;
+                self.cwnd_cnt = if rem <= max_wnd { rem } else { max_wnd };
+                let next = cur_cwnd + eff_mss;
+                self.cwnd = if next < max_wnd { next } else { max_wnd };
+            } else {
+                self.cwnd_cnt = acc;
+                self.cwnd = cur_cwnd;
+            }
+        }
+    }
+
+    /// Update RFC 5681 `ssthresh` and `cwnd` on 3-dup-ACK fast retransmit (`is_rto == false`)
+    /// or retransmission timeout (`is_rto == true`).
+    #[inline(never)]
+    #[allow(clippy::implicit_saturating_sub)]
+    fn cc_on_loss(&mut self, is_rto: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).tx_acked == old(self).tx_acked,
+            final(self).tx_sent == old(self).tx_sent,
+            final(self).tx_max_sent == old(self).tx_max_sent,
+            final(self).tx_len == old(self).tx_len,
+            final(self).rx_len == old(self).rx_len,
+            final(self).hs_len == old(self).hs_len,
+            final(self).http_req_len == old(self).http_req_len,
+            final(self).http_req_consumed == old(self).http_req_consumed,
+            final(self).http_enc_len == old(self).http_enc_len,
+            final(self).num_http_recs == old(self).num_http_recs,
+            final(self).s_ap_seq_base == old(self).s_ap_seq_base,
+            final(self).state == old(self).state,
+            final(self).tls_stage == old(self).tls_stage,
+            final(self).fin_sent == old(self).fin_sent,
+            final(self).fin_acked == old(self).fin_acked,
+            final(self).resp_ready == old(self).resp_ready,
+            final(self).resp_keep_alive == old(self).resp_keep_alive,
+            final(self).fast_retx_recovery == old(self).fast_retx_recovery,
+            final(self).dup_ack_count == old(self).dup_ack_count,
+            final(self).tx_base_seq == old(self).tx_base_seq,
+            final(self).peer_fin_rcvd == old(self).peer_fin_rcvd,
+            final(self).keys == old(self).keys,
+            final(self).cached_resp == old(self).cached_resp,
+            final(self).peer_mac == old(self).peer_mac,
+            final(self).peer_ip == old(self).peer_ip,
+            final(self).peer_ip6 == old(self).peer_ip6,
+            final(self).local_ip6 == old(self).local_ip6,
+            final(self).peer_is_ipv6 == old(self).peer_is_ipv6,
+            final(self).peer_port == old(self).peer_port,
+            final(self).local_port == old(self).local_port,
+            final(self).rcv_nxt == old(self).rcv_nxt,
+    {
+        let max_wnd: u32 = TCP_SEND_WND as u32;
+        let eff_mss: u32 = self.effective_mss() as u32;
+        let floor_wnd: u32 = 2 * eff_mss;
+        let snd_max = self.tx_max_sent as usize;
+        let in_flight = if snd_max > self.tx_acked {
+            snd_max - self.tx_acked
+        } else {
+            0
+        };
+        let half_usize = in_flight >> 1usize;
+        let half: u32 = if half_usize <= TCP_SEND_WND {
+            half_usize as u32
+        } else {
+            max_wnd
+        };
+        let new_ssthresh = if half < floor_wnd {
+            floor_wnd
+        } else if half > max_wnd {
+            max_wnd
+        } else {
+            half
+        };
+        self.ssthresh = new_ssthresh;
+        if is_rto {
+            self.cwnd = if TCP_INIT_CWND <= new_ssthresh {
+                TCP_INIT_CWND
+            } else {
+                new_ssthresh
+            };
+        } else {
+            self.cwnd = new_ssthresh;
+        }
+        self.cwnd_cnt = 0;
+    }
+
+    pub open spec fn spec_can_emit_tx(&self) -> bool {
+        let eff_wnd = self.spec_effective_send_wnd();
         if self.state == TCP_CLOSED
             || self.fin_sent
             || self.tx_sent >= self.tx_len
@@ -1131,6 +1457,10 @@ impl TlsTcpConn {
                 self.tx_sent == old(self).tx_sent,
                 self.tx_max_sent == old(self).tx_max_sent,
                 self.tx_len == old(self).tx_len,
+                self.peer_wscale == old(self).peer_wscale,
+                self.cwnd == old(self).cwnd,
+                self.ssthresh == old(self).ssthresh,
+                self.cwnd_cnt == old(self).cwnd_cnt,
                 self.keys.wf(),
                 self.cached_resp.wf(),
                 self.resp_ready == old(self).resp_ready,
@@ -1236,6 +1566,10 @@ impl TlsTcpConn {
         self.local_port = local_port;
         self.peer_wnd = TCP_ADV_WND;
         self.peer_mss = TCP_MSS_V4 as u16;
+        self.peer_wscale = 0;
+        self.cwnd = TCP_INIT_CWND;
+        self.ssthresh = TCP_SEND_WND as u32;
+        self.cwnd_cnt = 0;
         self.iss = cookie_iss;
         self.tx_base_seq = seq_add(cookie_iss, 1);
         self.rcv_nxt = client_next_seq;
@@ -1270,6 +1604,10 @@ impl TlsTcpConn {
         self.local_port = local_port;
         self.peer_wnd = TCP_ADV_WND;
         self.peer_mss = TCP_MSS as u16;
+        self.peer_wscale = 0;
+        self.cwnd = TCP_INIT_CWND;
+        self.ssthresh = TCP_SEND_WND as u32;
+        self.cwnd_cnt = 0;
         self.iss = cookie_iss;
         self.tx_base_seq = seq_add(cookie_iss, 1);
         self.rcv_nxt = client_next_seq;
@@ -1305,6 +1643,10 @@ impl TlsTcpConn {
         self.local_port = local_port;
         self.peer_wnd = TCP_ADV_WND;
         self.peer_mss = TCP_MSS_V4 as u16;
+        self.peer_wscale = 0;
+        self.cwnd = TCP_INIT_CWND;
+        self.ssthresh = TCP_SEND_WND as u32;
+        self.cwnd_cnt = 0;
         self.iss = iss;
         self.tx_base_seq = seq_add(iss, 1);
         self.rcv_nxt = seq_add(peer_isn, 1);
@@ -1367,6 +1709,7 @@ impl TlsTcpConn {
     ) -> (n: usize)
         requires
             old(self).wf(),
+            old(self).state != TCP_CLOSED,
             !old(self).fin_sent,
             old(self).tx_sent < old(self).hs_len,
             old(self).tx_sent < old(self).tx_len,
@@ -1390,7 +1733,7 @@ impl TlsTcpConn {
         let rem = hs_len - start;
         let chunk = if rem < max_send { rem } else { max_send };
         let chunk = uws_tls::primitives::ct_barrier_u64(chunk as u64) as usize;
-        if chunk > TCP_MSS_V4 {
+        if chunk > TCP_MSS_V4 || chunk == 0 {
             return 0;
         }
         let seq = seq_add(self.tx_base_seq, start as u32);
@@ -1465,6 +1808,7 @@ impl TlsTcpConn {
     ) -> (r: Option<usize>)
         requires
             old(self).wf(),
+            old(self).state != TCP_CLOSED,
             !old(self).fin_sent,
             old(self).resp_ready,
             old(self).tx_sent >= old(self).hs_len,
@@ -1527,6 +1871,9 @@ impl TlsTcpConn {
         let rem_tx = self.tx_len - self.tx_sent;
         let limit = if rem_tx < max_send { rem_tx } else { max_send };
         let send_len = if avail < limit { avail } else { limit };
+        if send_len == 0 {
+            return None;
+        }
         let gso_size: u16 = if send_len > eff_mss {
             eff_mss as u16
         } else {
@@ -1576,6 +1923,7 @@ impl TlsTcpConn {
         }
     }
 
+    #[inline(never)]
     fn send_next_alert_chunk(
         &mut self,
         app_off: usize,
@@ -1589,6 +1937,7 @@ impl TlsTcpConn {
     ) -> (r: Option<usize>)
         requires
             old(self).wf(),
+            old(self).state != TCP_CLOSED,
             !old(self).fin_sent,
             old(self).resp_ready,
             old(self).tx_sent >= old(self).hs_len,
@@ -1620,6 +1969,9 @@ impl TlsTcpConn {
         let rem_tx = self.tx_len - self.tx_sent;
         let limit = if rem_tx < max_send { rem_tx } else { max_send };
         let send_len = if avail < limit { avail } else { limit };
+        if send_len == 0 {
+            return None;
+        }
         let seq = seq_add(self.tx_base_seq, self.tx_sent as u32);
         self.tx_sent = self.tx_sent + send_len;
         if self.tx_sent > self.tx_max_sent as usize {
@@ -1710,7 +2062,7 @@ impl TlsTcpConn {
             r matches Some(n) ==> n <= final(tx)@.len(),
     {
         *meta_out = TxMeta::plain();
-        if self.fin_sent || self.tx_sent >= self.tx_len {
+        if self.state == TCP_CLOSED || self.fin_sent || self.tx_sent >= self.tx_len {
             return None;
         }
         let eff_mss = self.effective_mss();
@@ -1719,7 +2071,9 @@ impl TlsTcpConn {
         } else {
             eff_mss
         };
-        let max_send = self.compute_wnd_cap(allow_zwp, max_frame_payload);
+        let max_send = uws_tls::primitives::ct_barrier_u64(
+            self.compute_wnd_cap(allow_zwp, max_frame_payload) as u64,
+        ) as usize;
         if max_send == 0 {
             return None;
         }
@@ -2151,6 +2505,11 @@ impl TlsTcpConn {
                                 self.tx_sent <= (self.tx_max_sent as usize),
                                 (self.tx_max_sent as usize) <= self.tx_len,
                                 self.tx_len <= 0x0b00_1000,
+                                self.peer_wscale <= TCP_MAX_WSCALE,
+                                (self.state == TCP_CLOSED || (2 * TCP_MIN_MSS) as u32 <= self.cwnd),
+                                (self.cwnd as usize) <= TCP_SEND_WND,
+                                (self.state == TCP_CLOSED || (2 * TCP_MIN_MSS) as u32 <= self.ssthresh),
+                                (self.ssthresh as usize) <= TCP_SEND_WND,
                                 self.keys.wf(),
                                 self.cached_resp.wf(),
                                 !self.resp_ready,
@@ -2262,6 +2621,10 @@ impl TlsTcpConn {
                 self.tx_sent == old(self).tx_sent,
                 self.tx_max_sent == old(self).tx_max_sent,
                 self.tx_len == old(self).tx_len,
+                self.peer_wscale == old(self).peer_wscale,
+                self.cwnd == old(self).cwnd,
+                self.ssthresh == old(self).ssthresh,
+                self.cwnd_cnt == old(self).cwnd_cnt,
                 self.keys.wf(),
                 self.cached_resp.wf(),
                 self.resp_ready == old(self).resp_ready,
@@ -2379,6 +2742,7 @@ impl TlsTcpConn {
             let snd_max = self.tx_max_sent as usize;
             if acked_rel <= snd_max {
                 if acked_rel > self.tx_acked {
+                    let newly_acked = acked_rel - self.tx_acked;
                     self.tx_acked = acked_rel;
                     if self.tx_acked > self.tx_sent {
                         self.tx_sent = self.tx_acked;
@@ -2387,6 +2751,7 @@ impl TlsTcpConn {
                     if self.tx_acked >= (self.fast_retx_recovery as usize) {
                         self.fast_retx_recovery = 0;
                     }
+                    self.cc_on_ack(newly_acked);
                 }
             } else if self.fin_sent
                 && self.tx_sent == self.tx_len
@@ -2511,6 +2876,7 @@ impl TlsTcpConn {
     ) -> (r: Option<usize>)
         requires
             old(self).wf(),
+            old(self).state != TCP_CLOSED,
             old(tx)@.len() >= MIN_TX_BUF_LEN,
         ensures
             final(self).wf(),
@@ -3000,6 +3366,7 @@ impl TlsTcpConn {
                 self.dup_ack_count = self.dup_ack_count + 1;
             }
             if self.fast_retx_recovery == 0 && self.dup_ack_count == 3 {
+                self.cc_on_loss(false);
                 self.fast_retx_recovery = self.tx_max_sent;
                 self.tx_sent = self.tx_acked;
                 self.fin_sent = false;
@@ -3034,7 +3401,7 @@ impl TlsTcpConn {
         }
 
         // 3. Handle incoming FIN.
-        if (seg.flags & TCP_FIN) != 0 {
+        if (seg.flags & TCP_FIN) != 0 && self.state != TCP_CLOSED {
             if let Some(n) = self.handle_incoming_fin(src_mac, my_mac, my_ip, ip_id, &seg, tx) {
                 return Some(n);
             }
@@ -3159,6 +3526,20 @@ impl TlsTcpConn {
         if self.idle_ticks < 0xffff {
             self.idle_ticks += 1;
         }
+        // RFC 7661 idle congestion window decay when idle with no bytes in flight.
+        if self.tx_sent == self.tx_acked && self.idle_ticks >= 2 && self.cwnd > TCP_INIT_CWND {
+            let cur = self.cwnd;
+            let half = cur >> 1u32;
+            proof {
+                assert((cur >> 1u32) <= cur) by (bit_vector);
+            }
+            self.cwnd = if half > TCP_INIT_CWND {
+                half
+            } else {
+                TCP_INIT_CWND
+            };
+            self.cwnd_cnt = 0;
+        }
         let in_clean_idle = self.tls_stage == TLS_STAGE_APP_DATA
             && !self.resp_ready
             && self.tx_len == 0
@@ -3233,6 +3614,7 @@ impl TlsTcpConn {
         self.emit_retransmit_ex(content, my_mac, my_ip, ip_id, tx, 0, &mut meta)
     }
 
+    #[inline(always)]
     pub(crate) fn emit_retransmit_ex<'a>(
         &mut self,
         content: &Content<'a>,
@@ -3279,6 +3661,7 @@ impl TlsTcpConn {
             return Some(n);
         }
         if self.tx_acked < self.tx_len && !self.fin_acked {
+            self.cc_on_loss(true);
             self.tx_sent = self.tx_acked;
             self.dup_ack_count = 0;
             self.fast_retx_recovery = 0;

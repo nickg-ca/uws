@@ -2022,6 +2022,9 @@ fn m2_certified_bundle_max_stack_bytes_multi_level_and_symbolic_fallback() {
         exit_overrides: Vec::new(),
         alt_exit: None,
         blocks,
+        uses_simd: false,
+        block_entry_ymms: Vec::new(),
+        exit_ymm: None,
     };
 
     let root = mk_func(

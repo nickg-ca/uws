@@ -27,6 +27,7 @@ impl<'a> BundleBuilder<'a> {
         ancestors: &mut Vec<(Option<u16>, u64, Option<BlockEntrySnap>)>,
         slots: &mut Vec<BlockSlot>,
         ret_sites: &mut Vec<RetSite>,
+        dest_ymm: Option<&uws_x86_ct::symbolic::simd::SymYmmState>,
     ) -> Result<OwnedEdgeCert, String> {
         let mut empty_prs = Vec::new();
         let (edge, _) = self.resolve_or_explore_edge_secrecy(
@@ -47,6 +48,7 @@ impl<'a> BundleBuilder<'a> {
             ret_sites,
             &mut empty_prs,
             None,
+            dest_ymm,
         )?;
         Ok(edge)
     }
@@ -70,6 +72,7 @@ impl<'a> BundleBuilder<'a> {
         ret_sites: &mut Vec<RetSite>,
         dest_prs: &mut Vec<PubMemRange>,
         post_edge_ops_out: Option<(&mut Vec<PubRangeOp>, bool)>,
+        dest_ymm: Option<&uws_x86_ct::symbolic::simd::SymYmmState>,
     ) -> Result<(OwnedEdgeCert, Vec<M3EdgeRangeMap>), String> {
         self.resolve_or_explore_edge_with_extra_hyps_ops_secrecy(
             fn_name,
@@ -90,6 +93,7 @@ impl<'a> BundleBuilder<'a> {
             ret_sites,
             dest_prs,
             post_edge_ops_out,
+            dest_ymm,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -113,7 +117,22 @@ impl<'a> BundleBuilder<'a> {
         ret_sites: &mut Vec<RetSite>,
         dest_prs: &mut Vec<PubMemRange>,
         mut post_edge_ops_out: Option<(&mut Vec<PubRangeOp>, bool)>,
+        dest_ymm: Option<&uws_x86_ct::symbolic::simd::SymYmmState>,
     ) -> Result<(OwnedEdgeCert, Vec<M3EdgeRangeMap>), String> {
+        let san_dest_ymm = dest_ymm.map(|y| sanitize_ymm_for_entry(y, func_nodes.len() as u16));
+        let ymm_subsumes_slot = |s: &BlockSlot| -> bool {
+            match (s.entry_ymm.as_deref(), dest_ymm) {
+                (Some(sy), Some(dy)) => {
+                    uws_x86_ct::symbolic::simd_block::check_ymm_edge_subsumes_exec(
+                        sy,
+                        dy,
+                        func_nodes.len() as u16,
+                    )
+                }
+                (None, None) => true,
+                _ => false,
+            }
+        };
         let mut empty_hlt_prs = Vec::new();
         let dest_prs: &mut Vec<PubMemRange> = if self.m3.is_some()
             && !dest_prs.is_empty()
@@ -504,6 +523,7 @@ impl<'a> BundleBuilder<'a> {
                 failed_widens: Vec::new(),
                 explored: false,
                 entry_pub_ranges: Vec::new(),
+                entry_ymm: san_dest_ymm.map(Box::new),
                 final_block: None,
             });
             match build_edge_cert_to_slot(
@@ -583,6 +603,22 @@ impl<'a> BundleBuilder<'a> {
             )?;
             let pre_edge_nodes = src_dag.nodes.len();
             let pre_edge_ctx = edge_ctx.clone();
+            if !ymm_subsumes_slot(&slots[h_idx as usize]) {
+                self.pending_header_widen = Some(HeaderBackEdgeFailure {
+                    h_idx,
+                    var_subst,
+                    back_dag: src_dag.clone(),
+                    back_ctx: pre_edge_ctx,
+                    dest_core: *dest_core,
+                    dest_ovs: dest_ovs.to_vec(),
+                    dest_prs: dest_prs.to_vec(),
+                    dest_ymm: dest_ymm.map(|y| Box::new(*y)),
+                });
+                return Err(format!(
+                    "{fn_name}: inductive back-edge YMM state to header block {h_idx} @ 0x{:x} not subsumed",
+                    dest_core.rip
+                ));
+            }
             match build_edge_cert_to_slot(
                 num_func_vars,
                 &slots[h_idx as usize],
@@ -622,6 +658,7 @@ impl<'a> BundleBuilder<'a> {
                         dest_core: *dest_core,
                         dest_ovs: dest_ovs.to_vec(),
                         dest_prs: dest_prs.to_vec(),
+                        dest_ymm: dest_ymm.map(|y| Box::new(*y)),
                     });
                     return Err(format!(
                         "{fn_name}: inductive back-edge to header block {h_idx} @ 0x{:x} failed: {e}",
@@ -652,6 +689,7 @@ impl<'a> BundleBuilder<'a> {
                     || !s.is_loop_header
                     || s.entry_core.rip != dest_core.rip
                     || s.parent_loop_scope != loop_scope
+                    || !ymm_subsumes_slot(s)
                     || !edge_can_subsume_fast(s, dest_core, dest_ovs)
                 {
                     continue;
@@ -1065,6 +1103,7 @@ impl<'a> BundleBuilder<'a> {
                 failed_widens: Vec::new(),
                 explored: false,
                 entry_pub_ranges: h_prs_comp,
+                entry_ymm: san_dest_ymm.map(Box::new),
                 final_block: None,
             });
 
@@ -1169,6 +1208,7 @@ impl<'a> BundleBuilder<'a> {
                             dest_core: *dest_core,
                             dest_ovs: dest_ovs.to_vec(),
                             dest_prs: dest_prs.to_vec(),
+                            dest_ymm: dest_ymm.map(|y| Box::new(*y)),
                         };
                         *slots = saved_slots;
                         *ret_sites = saved_rets;
@@ -1378,6 +1418,7 @@ impl<'a> BundleBuilder<'a> {
                     || !s.is_loop_header
                     || s.entry_core.rip != dest_core.rip
                     || s.parent_loop_scope != loop_scope
+                    || !ymm_subsumes_slot(s)
                     || !edge_can_subsume_fast(s, dest_core, dest_ovs)
                 {
                     continue;
@@ -1580,6 +1621,7 @@ impl<'a> BundleBuilder<'a> {
                 }
                 let slot_sig = slot_ground_gpr_signature(s);
                 if !(0..16).all(|r| slot_sig[r].is_none() || slot_sig[r] == src_ground_sig[r])
+                    || !ymm_subsumes_slot(s)
                     || !edge_can_subsume_fast(s, dest_core, dest_ovs)
                 {
                     continue;
@@ -1768,6 +1810,7 @@ impl<'a> BundleBuilder<'a> {
                     || s.is_loop_header
                     || no_widen_slot == Some(c_idx as u16)
                     || s.entry_core.rip != dest_core.rip
+                    || s.entry_ymm.is_some() != dest_ymm.is_some()
                     || s.widen_count >= 128
                 {
                     continue;
@@ -2319,6 +2362,10 @@ impl<'a> BundleBuilder<'a> {
                     let saved_anc_len = ancestors.len();
                     let plan_dropped_live_assump = plan.dropped_live_assump;
                     let sig = apply_widen_slot_plan(slots, c_idx, plan);
+                    if let (Some(sy), Some(dy)) = (slots[c_idx].entry_ymm.as_deref_mut(), dest_ymm)
+                    {
+                        widen_ymm_state(sy, dy, func_nodes.len() as u16);
+                    }
                     let mut drops_secret_rw_pr = false;
                     if self.m3.is_some() && !slots[c_idx].entry_pub_ranges.is_empty() {
                         if let Ok(pre_nm) = embed_nodes_into_dag(
@@ -3218,6 +3265,7 @@ impl<'a> BundleBuilder<'a> {
             failed_widens: Vec::new(),
             explored: false,
             entry_pub_ranges: child_prs,
+            entry_ymm: san_dest_ymm.map(Box::new),
             final_block: None,
         });
 

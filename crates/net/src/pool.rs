@@ -1540,6 +1540,8 @@ impl NetState {
         ensures
             final(self).wf(),
     {
+        let (peer_wscale, _wscale_enabled, peer_mss) =
+            decode_syn_cookie_data6((cookie_iss & 0x3fu32) as u8, false);
         self.tls[idx].accept_syn_cookie(
             peer_mac,
             peer_ip,
@@ -1549,6 +1551,12 @@ impl NetState {
             client_next_seq,
         );
         self.tls[idx].peer_wnd = peer_wnd;
+        self.tls[idx].peer_wscale = if peer_wscale <= TCP_MAX_WSCALE {
+            peer_wscale
+        } else {
+            TCP_MAX_WSCALE
+        };
+        self.tls[idx].peer_mss = clamp_peer_mss(peer_mss, false);
         proof {
             assert forall|j: int| 0 <= j < TLS_POOL_SIZE implies (#[trigger] self.tls@[j]).wf() by {
                 if j != idx as int {
@@ -1577,6 +1585,8 @@ impl NetState {
         ensures
             final(self).wf(),
     {
+        let (peer_wscale, _wscale_enabled, peer_mss) =
+            decode_syn_cookie_data6((cookie_iss & 0x3fu32) as u8, true);
         self.tls[idx].accept_syn_cookie_v6(
             reply_mac,
             peer_ip6,
@@ -1587,6 +1597,12 @@ impl NetState {
             client_next_seq,
         );
         self.tls[idx].peer_wnd = peer_wnd;
+        self.tls[idx].peer_wscale = if peer_wscale <= TCP_MAX_WSCALE {
+            peer_wscale
+        } else {
+            TCP_MAX_WSCALE
+        };
+        self.tls[idx].peer_mss = clamp_peer_mss(peer_mss, true);
         proof {
             assert forall|j: int| 0 <= j < TLS_POOL_SIZE implies (#[trigger] self.tls@[j]).wf() by {
                 if j != idx as int {
@@ -2317,6 +2333,8 @@ impl NetState {
                 }
                 self.tls_close_slot(idx);
             }
+            let (syn_mss, syn_wscale_opt) = TcpSegment::parse_syn_options(ip.payload, true);
+            let data6 = encode_syn_cookie_data6(syn_mss, syn_wscale_opt, true);
             let cookie = compute_syn_cookie_v6(
                 &self.isn_secret,
                 &ip.src,
@@ -2325,25 +2343,43 @@ impl NetState {
                 seg.dst_port,
                 seg.seq,
                 self.syn_cookie_epoch,
+                data6,
             );
-            let n = TlsTcpConn::write_conn_tcp_ctrl_frame(
-                tx,
-                &reply_mac,
-                &my_mac,
-                &my_ip,
-                &self.router,
-                true,
-                &local_ip6,
-                &ip.src,
-                0,
-                seg.dst_port,
-                seg.src_port,
-                cookie,
-                seq_add(seg.seq, 1),
-                TCP_SYN | TCP_ACK,
-                TCP_ADV_WND,
-                true,
-            );
+            let n = if syn_wscale_opt.is_some() {
+                TlsTcpConn::write_syn_ack_frame_wscale(
+                    tx,
+                    &reply_mac,
+                    &my_mac,
+                    &my_ip,
+                    &self.router,
+                    true,
+                    &local_ip6,
+                    &ip.src,
+                    0,
+                    seg.dst_port,
+                    seg.src_port,
+                    cookie,
+                    seq_add(seg.seq, 1),
+                    TCP_ADV_WND,
+                )
+            } else {
+                TlsTcpConn::write_syn_ack_frame_no_wscale(
+                    tx,
+                    &reply_mac,
+                    &my_mac,
+                    &my_ip,
+                    &self.router,
+                    true,
+                    &local_ip6,
+                    &ip.src,
+                    0,
+                    seg.dst_port,
+                    seg.src_port,
+                    cookie,
+                    seq_add(seg.seq, 1),
+                    TCP_ADV_WND,
+                )
+            };
             return Some(n);
         }
 
@@ -2652,6 +2688,7 @@ impl NetState {
                     tx,
                 );
             }
+            let http_data6 = encode_syn_cookie_data6(TCP_MSS_V4 as u16, None, false);
             let iss = compute_syn_cookie(
                 &self.isn_secret,
                 peer_ip,
@@ -2660,6 +2697,7 @@ impl NetState {
                 seg.dst_port,
                 seg.seq,
                 seq_add(self.syn_cookie_epoch, ip_id as u32),
+                http_data6,
             );
             if self.tcp0.matches_peer(peer_ip, seg.src_port, seg.dst_port)
                 || self.tcp0.is_reclaimable()
@@ -3044,6 +3082,8 @@ impl NetState {
                 }
                 self.tls_close_slot(idx);
             }
+            let (syn_mss, syn_wscale_opt) = TcpSegment::parse_syn_options(ip.payload, false);
+            let data6 = encode_syn_cookie_data6(syn_mss, syn_wscale_opt, false);
             let cookie = compute_syn_cookie(
                 &self.isn_secret,
                 &ip.src,
@@ -3052,25 +3092,43 @@ impl NetState {
                 seg.dst_port,
                 seg.seq,
                 self.syn_cookie_epoch,
+                data6,
             );
-            let n = TlsTcpConn::write_conn_tcp_ctrl_frame(
-                tx,
-                &eth.src_mac,
-                &my_mac,
-                &my_ip,
-                &ip.src,
-                false,
-                &self.ipv6.ll,
-                &self.ipv6.addr,
-                ip_id,
-                seg.dst_port,
-                seg.src_port,
-                cookie,
-                seq_add(seg.seq, 1),
-                TCP_SYN | TCP_ACK,
-                TCP_ADV_WND,
-                true,
-            );
+            let n = if syn_wscale_opt.is_some() {
+                TlsTcpConn::write_syn_ack_frame_wscale(
+                    tx,
+                    &eth.src_mac,
+                    &my_mac,
+                    &my_ip,
+                    &ip.src,
+                    false,
+                    &self.ipv6.ll,
+                    &self.ipv6.addr,
+                    ip_id,
+                    seg.dst_port,
+                    seg.src_port,
+                    cookie,
+                    seq_add(seg.seq, 1),
+                    TCP_ADV_WND,
+                )
+            } else {
+                TlsTcpConn::write_syn_ack_frame_no_wscale(
+                    tx,
+                    &eth.src_mac,
+                    &my_mac,
+                    &my_ip,
+                    &ip.src,
+                    false,
+                    &self.ipv6.ll,
+                    &self.ipv6.addr,
+                    ip_id,
+                    seg.dst_port,
+                    seg.src_port,
+                    cookie,
+                    seq_add(seg.seq, 1),
+                    TCP_ADV_WND,
+                )
+            };
             return Some(n);
         }
 

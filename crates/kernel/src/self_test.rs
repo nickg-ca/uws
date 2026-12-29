@@ -1300,3 +1300,240 @@ pub(crate) fn self_test_drbg() {
     assert!(!drbg.is_seeded());
     println!("uws: DRBG self-test OK (FastKeyErasureDrbg reseed + forward-secure draw + zeroize)");
 }
+
+#[inline(never)]
+pub(crate) fn self_test_aead_simd(simd_caps: u64) {
+    use uws_tls::aead::{
+        aes128_gcm_decrypt, aes128_gcm_encrypt, chacha20_poly1305_decrypt,
+        chacha20_poly1305_encrypt,
+    };
+
+    // 1. NIST SP 800-38D AES-128-GCM Test Case 4 KAT
+    let gcm_key: [u8; 16] = [
+        0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c, 0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83,
+        0x08,
+    ];
+    let gcm_iv: [u8; 12] = [
+        0xca, 0xfe, 0xba, 0xbe, 0xfa, 0xce, 0xdb, 0xad, 0xde, 0xca, 0xf8, 0x88,
+    ];
+    let gcm_aad: [u8; 20] = [
+        0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef, 0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe,
+        0xef, 0xab, 0xad, 0xda, 0xd2,
+    ];
+    let gcm_pt: [u8; 60] = [
+        0xd9, 0x31, 0x32, 0x25, 0xf8, 0x84, 0x06, 0xe5, 0xa5, 0x59, 0x09, 0xc5, 0xaf, 0xf5, 0x26,
+        0x9a, 0x86, 0xa7, 0xa9, 0x53, 0x15, 0x34, 0xf7, 0xda, 0x2e, 0x4c, 0x30, 0x3d, 0x8a, 0x31,
+        0x8a, 0x72, 0x1c, 0x3c, 0x0c, 0x95, 0x95, 0x68, 0x09, 0x53, 0x2f, 0xcf, 0x0e, 0x24, 0x49,
+        0xa6, 0xb5, 0x25, 0xb1, 0x6a, 0xed, 0xf5, 0xaa, 0x0d, 0xe6, 0x57, 0xba, 0x63, 0x7b, 0x39,
+    ];
+    let gcm_ct: [u8; 60] = [
+        0x42, 0x83, 0x1e, 0xc2, 0x21, 0x77, 0x74, 0x24, 0x4b, 0x72, 0x21, 0xb7, 0x84, 0xd0, 0xd4,
+        0x9c, 0xe3, 0xaa, 0x21, 0x2f, 0x2c, 0x02, 0xa4, 0xe0, 0x35, 0xc1, 0x7e, 0x23, 0x29, 0xac,
+        0xa1, 0x2e, 0x21, 0xd5, 0x14, 0xb2, 0x54, 0x66, 0x93, 0x1c, 0x7d, 0x8f, 0x6a, 0x5a, 0xac,
+        0x84, 0xaa, 0x05, 0x1b, 0xa3, 0x0b, 0x39, 0x6a, 0x0a, 0xac, 0x97, 0x3d, 0x58, 0xe0, 0x91,
+    ];
+    let gcm_tag: [u8; 16] = [
+        0x5b, 0xc9, 0x4f, 0xbc, 0x32, 0x21, 0xa5, 0xdb, 0x94, 0xfa, 0xe9, 0x5a, 0xe7, 0x12, 0x1a,
+        0x47,
+    ];
+    let mut out = [0u8; 593];
+    let mut dec = [0u8; 577];
+    let n = aes128_gcm_encrypt(&gcm_key, &gcm_iv, &gcm_aad, &gcm_pt, &mut out[..76]);
+    assert!(n == 76 && out[..60] == gcm_ct && out[60..76] == gcm_tag);
+    assert!(
+        aes128_gcm_decrypt(&gcm_key, &gcm_iv, &gcm_aad, &out[..76], &mut dec[..60]) == Some(60)
+    );
+    assert!(dec[..60] == gcm_pt);
+    out[75] ^= 0x01;
+    assert!(aes128_gcm_decrypt(&gcm_key, &gcm_iv, &gcm_aad, &out[..76], &mut dec[..60]).is_none());
+
+    // 2. RFC 8439 §2.8.2 ChaCha20-Poly1305 AEAD KAT
+    let cc_key: [u8; 32] = [
+        0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e,
+        0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d,
+        0x9e, 0x9f,
+    ];
+    let cc_iv: [u8; 12] = [
+        0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+    ];
+    let cc_aad: [u8; 12] = [
+        0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
+    ];
+    let cc_pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    let cc_tag: [u8; 16] = [
+        0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a, 0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60, 0x06,
+        0x91,
+    ];
+    let cc_len = cc_pt.len();
+    let cn = chacha20_poly1305_encrypt(&cc_key, &cc_iv, &cc_aad, cc_pt, &mut out[..cc_len + 16]);
+    assert!(cn == cc_len + 16 && out[cc_len..cc_len + 16] == cc_tag);
+    assert!(
+        chacha20_poly1305_decrypt(
+            &cc_key,
+            &cc_iv,
+            &cc_aad,
+            &out[..cc_len + 16],
+            &mut dec[..cc_len],
+        ) == Some(cc_len)
+    );
+    assert!(dec[..cc_len] == cc_pt[..]);
+    out[cc_len + 15] ^= 0x80;
+    assert!(
+        chacha20_poly1305_decrypt(
+            &cc_key,
+            &cc_iv,
+            &cc_aad,
+            &out[..cc_len + 16],
+            &mut dec[..cc_len],
+        )
+        .is_none()
+    );
+
+    // 3. Multi-block 577 B round-trips exercising 4-block VPCLMUL GHASH & 8-block AVX2 ChaCha20
+    let mut pt577 = [0u8; 577];
+    let mut i = 0usize;
+    while i < pt577.len() {
+        pt577[i] = (i.wrapping_mul(37).wrapping_add(13)) as u8;
+        i += 1;
+    }
+    let gn = aes128_gcm_encrypt(&gcm_key, &gcm_iv, &gcm_aad, &pt577, &mut out);
+    assert!(gn == 593);
+    assert!(aes128_gcm_decrypt(&gcm_key, &gcm_iv, &gcm_aad, &out, &mut dec) == Some(577));
+    assert!(dec == pt577);
+    let qn = chacha20_poly1305_encrypt(&cc_key, &cc_iv, &cc_aad, &pt577, &mut out);
+    assert!(qn == 593);
+    assert!(chacha20_poly1305_decrypt(&cc_key, &cc_iv, &cc_aad, &out, &mut dec) == Some(577));
+    assert!(dec == pt577);
+
+    println!(
+        "uws: AEAD SIMD self-test OK (caps=",
+        serial::Hex(simd_caps & 0x0f),
+        " tls_caps=",
+        serial::Hex(uws_tls::tls_simd_caps()),
+        " AES-GCM+ChaCha20-Poly1305 KAT+577B)"
+    );
+}
+
+#[inline(never)]
+pub(crate) fn self_test_hs_simd(simd_caps: u64) {
+    use uws_tls::keccak::{keccak_f1600, keccak_f1600_x4};
+    use uws_tls::mlkem::ntt::{inv_ntt, multiply_ntts_acc, ntt};
+    use uws_tls::p384::{p384_ecdsa_sign_raw, p384_keygen_from_seed, p384_public_key_uncompressed};
+    use uws_tls::x25519::{fe_mul, fe_sq, fe_to_bytes, x25519, x25519_basepoint};
+
+    let active_caps = simd_caps & 0x0f;
+
+    // 1. RFC 7748 §6.1 X25519 KAT + maximal-limb carry-wrap differential check
+    let alice_priv: [u8; 32] = [
+        0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d, 0x3c, 0x16, 0xc1, 0x72, 0x51, 0xb2, 0x66,
+        0x45, 0xdf, 0x4c, 0x2f, 0x87, 0xeb, 0xc0, 0x99, 0x2a, 0xb1, 0x77, 0xfb, 0xa5, 0x1d, 0xb9,
+        0x2c, 0x2a,
+    ];
+    let bob_priv: [u8; 32] = [
+        0x5d, 0xab, 0x08, 0x7e, 0x62, 0x4a, 0x8a, 0x4b, 0x79, 0xe1, 0x7f, 0x8b, 0x83, 0x80, 0x0e,
+        0xe6, 0x6f, 0x3b, 0xb1, 0x29, 0x26, 0x18, 0xb6, 0xfd, 0x1c, 0x2f, 0x8b, 0x27, 0xff, 0x88,
+        0xe0, 0xeb,
+    ];
+    let expected_shared: [u8; 32] = [
+        0x4a, 0x5d, 0x9d, 0x5b, 0xa4, 0xce, 0x2d, 0xe1, 0x72, 0x8e, 0x3b, 0xf4, 0x80, 0x35, 0x0f,
+        0x25, 0xe0, 0x7e, 0x21, 0xc9, 0x47, 0xd1, 0x9e, 0x33, 0x76, 0xf0, 0x9b, 0x3c, 0x1e, 0x16,
+        0x17, 0x42,
+    ];
+    let alice_pub = x25519_basepoint(&alice_priv);
+    let bob_pub = x25519_basepoint(&bob_priv);
+    let shared_a = x25519(&alice_priv, &bob_pub);
+    let shared_b = x25519(&bob_priv, &alice_pub);
+    assert!(shared_a == expected_shared && shared_b == expected_shared);
+
+    // Maximal 53-bit limbs force 2^256 carry-wrap (`cmovc` +38) in `fe_mul` and `fe_sq`.
+    let edge_a = [0x001f_ffff_ffff_ffffu64; 5];
+    let edge_b = [
+        0x001f_ffff_ffff_ffedu64,
+        0x001f_ffff_ffff_ffffu64,
+        0x001f_ffff_ffff_ffffu64,
+        0x001f_ffff_ffff_ffffu64,
+        0x001f_ffff_ffff_ffffu64,
+    ];
+    let mul_simd = fe_to_bytes(&fe_mul(&edge_a, &edge_b));
+    let sq_simd = fe_to_bytes(&fe_sq(&edge_a));
+    uws_tls::set_tls_simd_caps(0);
+    let mul_sc = fe_to_bytes(&fe_mul(&edge_a, &edge_b));
+    let sq_sc = fe_to_bytes(&fe_sq(&edge_a));
+    uws_tls::set_tls_simd_caps(active_caps);
+    assert!(mul_simd == mul_sc && sq_simd == sq_sc);
+
+    // 2. P-384 pubkey + ECDSA sign scalar-vs-SIMD differential check
+    let p384_priv = p384_keygen_from_seed(&[0x5au8; 48]);
+    let p384_msg = [0xa5u8; 48];
+    let p384_pub_simd = p384_public_key_uncompressed(&p384_priv);
+    let p384_sig_simd = p384_ecdsa_sign_raw(&p384_priv, &p384_msg);
+    uws_tls::set_tls_simd_caps(0);
+    let p384_pub_sc = p384_public_key_uncompressed(&p384_priv);
+    let p384_sig_sc = p384_ecdsa_sign_raw(&p384_priv, &p384_msg);
+    uws_tls::set_tls_simd_caps(active_caps);
+    assert!(p384_pub_simd == p384_pub_sc && p384_sig_simd == p384_sig_sc);
+
+    // 3. ML-KEM-768 NTT / InvNTT / BaseMul scalar-vs-SIMD differential check
+    let mut f_simd = [0u16; 256];
+    let mut g_simd = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        f_simd[i] = ((i * 73 + 19) % 3329) as u16;
+        g_simd[i] = ((i * 131 + 7) % 3329) as u16;
+        i += 1;
+    }
+    let mut f_sc = f_simd;
+    let mut g_sc = g_simd;
+    let mut acc_simd = [0u16; 256];
+    let mut acc_sc = [0u16; 256];
+    ntt(&mut f_simd);
+    ntt(&mut g_simd);
+    multiply_ntts_acc(&mut acc_simd, &f_simd, &g_simd);
+    let mut inv_simd = acc_simd;
+    inv_ntt(&mut inv_simd);
+    uws_tls::set_tls_simd_caps(0);
+    ntt(&mut f_sc);
+    ntt(&mut g_sc);
+    multiply_ntts_acc(&mut acc_sc, &f_sc, &g_sc);
+    let mut inv_sc = acc_sc;
+    inv_ntt(&mut inv_sc);
+    uws_tls::set_tls_simd_caps(active_caps);
+    assert!(f_simd == f_sc && acc_simd == acc_sc && inv_simd == inv_sc);
+
+    // 4. 4-way Keccak-f[1600] AVX2 vs 4x scalar differential check (+ workspace zeroization)
+    let mut k_simd = [[0u64; 25]; 4];
+    let mut lane = 0usize;
+    while lane < 4 {
+        let mut j = 0usize;
+        while j < 25 {
+            k_simd[lane][j] =
+                ((lane as u64 + 1) << 56) ^ ((j as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            j += 1;
+        }
+        lane += 1;
+    }
+    let mut k_sc = k_simd;
+    let mut ws = [[0u64; 25]; 8];
+    keccak_f1600_x4(&mut k_simd, &mut ws);
+    let mut s = 0usize;
+    while s < 4 {
+        keccak_f1600(&mut k_sc[s]);
+        s += 1;
+    }
+    assert!(k_simd == k_sc);
+    let mut w = 0usize;
+    while w < 8 {
+        let mut j = 0usize;
+        while j < 25 {
+            assert!(ws[w][j] == 0);
+            j += 1;
+        }
+        w += 1;
+    }
+
+    println!(
+        "uws: Handshake SIMD self-test OK (caps=",
+        serial::Hex(active_caps),
+        " X25519-RFC7748+P384+MLKEM-NTT+Keccak-x4)"
+    );
+}

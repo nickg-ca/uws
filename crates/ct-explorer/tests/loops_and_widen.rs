@@ -440,6 +440,7 @@ fn test_compute_entry_killed_regs_flags_and_widen_dead_callee_saved() {
         abs_word_from_node(v_x),
     );
     let base_slot = BlockSlot {
+        entry_ymm: None,
         num_vars: 2,
         outer_vars: 2,
         header_vars: Vec::new(),
@@ -1462,6 +1463,7 @@ fn test_widen_header_slot_transfers_bounds_on_regval_demotion() {
     write_reg_local(&mut h_regs, 5, Width::W64, true, abs_word_from_node(h_rbp));
 
     let mut slot = BlockSlot {
+        entry_ymm: None,
         num_vars: 3,
         outer_vars: 2,
         header_vars: vec![HeaderVarKind::IterCount],
@@ -1554,6 +1556,7 @@ fn test_widen_header_slot_transfers_bounds_on_regval_demotion() {
         },
         dest_ovs: Vec::new(),
         dest_prs: Vec::new(),
+        dest_ymm: None,
     };
 
     let empty_written = HashSet::new();
@@ -1663,6 +1666,7 @@ fn test_failed_widen_sig_and_sym_nodes_struct_eq() {
         if_flag: AbsFlag::Const(false),
     };
     let mut slots = vec![BlockSlot {
+        entry_ymm: None,
         num_vars: 1,
         outer_vars: 1,
         header_vars: Vec::new(),
@@ -1799,6 +1803,7 @@ fn test_widen_slot_for_join_protects_must_pub_bytes() {
         if_flag: AbsFlag::Const(false),
     };
     let mut slots = vec![BlockSlot {
+        entry_ymm: None,
         num_vars: 1,
         outer_vars: 1,
         header_vars: Vec::new(),
@@ -1917,6 +1922,7 @@ fn test_plan_and_apply_widen_slot_preserves_untouched_rc_blocks() {
         })
     };
     let mk_slot = |rip: u64, blk: Rc<OwnedBlockCert>| BlockSlot {
+        entry_ymm: None,
         num_vars: 1,
         outer_vars: 1,
         header_vars: Vec::new(),
@@ -2189,6 +2195,7 @@ fn test_infer_slot_var_subst_prune_dead_assumps_and_bounded_call_args() {
 
     // 2. `slot_bounded_call_arg_mask` protects `%rbp` when it feeds a callee arg (`ptr_combine_deps`).
     let slot = BlockSlot {
+        entry_ymm: None,
         num_vars: s_dag.num_vars,
         outer_vars: 1,
         header_vars: Vec::new(),
@@ -2277,6 +2284,7 @@ fn test_plan_widen_preserves_ret_val_ub_on_jmp_to_ret() {
     write_reg_local(&mut s_regs, 4, Width::W64, true, abs_word_from_node(rsp_n));
     write_reg_local(&mut s_regs, 0, Width::W64, true, abs_word_from_node(v_ret));
     let slot = BlockSlot {
+        entry_ymm: None,
         num_vars: s_dag.num_vars,
         outer_vars: 1,
         header_vars: Vec::new(),
@@ -2500,6 +2508,7 @@ fn test_plan_widen_blocks_option_tag_gpr_with_bounded_stack_payload() {
 
     // Direction 1: `Some(n <= 1514)` slot widened by incoming `None` edge -> Blocked.
     let some_slot = BlockSlot {
+        entry_ymm: None,
         num_vars: 2,
         outer_vars: 1,
         header_vars: Vec::new(),
@@ -2545,6 +2554,7 @@ fn test_plan_widen_blocks_option_tag_gpr_with_bounded_stack_payload() {
 
     // Direction 2: `None` slot widened by incoming `Some(n <= 1514)` edge -> Blocked.
     let mut none_slot = BlockSlot {
+        entry_ymm: None,
         num_vars: 1,
         outer_vars: 1,
         header_vars: Vec::new(),
@@ -2809,6 +2819,7 @@ fn test_cmovcc_body_cmp_guard_and_widen_header_const_gpr_cap() {
     write_reg_local(&mut h_regs, 3, Width::W64, true, abs_word_const(0));
     write_reg_local(&mut h_regs, 9, Width::W64, true, abs_word_from_node(h_iter));
     let mut slot = BlockSlot {
+        entry_ymm: None,
         num_vars: 2,
         outer_vars: 1,
         header_vars: vec![HeaderVarKind::IterCount],
@@ -2873,6 +2884,7 @@ fn test_cmovcc_body_cmp_guard_and_widen_header_const_gpr_cap() {
         },
         dest_ovs: Vec::new(),
         dest_prs: Vec::new(),
+        dest_ymm: None,
     };
     let empty_written = HashSet::new();
     assert!(widen_header_slot(
@@ -2941,6 +2953,7 @@ fn test_widen_header_slot_regval8_m3_only() {
     write_reg_local(&mut h_regs, 11, Width::W64, true, abs_word_const(0));
 
     let base_slot = BlockSlot {
+        entry_ymm: None,
         num_vars: 2,
         outer_vars: 1,
         header_vars: vec![HeaderVarKind::IterCount],
@@ -2995,6 +3008,7 @@ fn test_widen_header_slot_regval8_m3_only() {
         },
         dest_ovs: Vec::new(),
         dest_prs: Vec::new(),
+        dest_ymm: None,
     };
     let empty_written = HashSet::new();
 
@@ -3257,6 +3271,7 @@ fn m3_widen_header_demotes_reg_val_to_reg_val8_preserving_public_low_byte() {
     write_reg_local(&mut h_regs, 13, Width::W64, true, abs_word_from_node(h_r13));
 
     let base_slot = BlockSlot {
+        entry_ymm: None,
         num_vars: 2,
         outer_vars: 1,
         header_vars: vec![HeaderVarKind::RegVal { reg: 13 }],
@@ -3302,6 +3317,7 @@ fn m3_widen_header_demotes_reg_val_to_reg_val8_preserving_public_low_byte() {
         },
         dest_ovs: Vec::new(),
         dest_prs: Vec::new(),
+        dest_ymm: None,
     };
     let empty_written = HashSet::new();
 

@@ -1575,7 +1575,7 @@ proof fn lemma_mont_mul_inner_post(
 #[verifier::rlimit(20)]
 #[inline(always)]
 #[allow(unused_variables)]
-fn u384x64_mont_mul_inner(a: &U384x64, b: &U384x64, m: &U384x64, m0_inv: u64) -> (out: U384x64)
+pub(crate) fn u384x64_mont_mul_scalar(a: &U384x64, b: &U384x64, m: &U384x64, m0_inv: u64) -> (out: U384x64)
     requires
         spec_u384x64_val(m) > 0,
         ((m@[0] as nat) * (m0_inv as nat) + 1) % pow_64() == 0,
@@ -1634,6 +1634,25 @@ fn u384x64_mont_mul_inner(a: &U384x64, b: &U384x64, m: &U384x64, m0_inv: u64) ->
         }
     }
     out
+}
+
+#[inline(always)]
+fn u384x64_mont_mul_inner(a: &U384x64, b: &U384x64, m: &U384x64, m0_inv: u64) -> (out: U384x64)
+    requires
+        spec_u384x64_val(m) > 0,
+        ((m@[0] as nat) * (m0_inv as nat) + 1) % pow_64() == 0,
+    ensures
+        spec_u384x64_val(b) < spec_u384x64_val(m) ==> (
+            spec_u384x64_val(&out) < spec_u384x64_val(m)
+            && (spec_u384x64_val(&out) * pow_384()) % spec_u384x64_val(m)
+                == (spec_u384x64_val(a) * spec_u384x64_val(b)) % spec_u384x64_val(m)
+        ),
+{
+    if (crate::simd_hs::hs_simd_caps() & crate::simd_hs::SIMD_CAP_BMI2_ADX) != 0 {
+        crate::simd_hs::u384_mont_mul_bmi2_adx(a, b, m, m0_inv)
+    } else {
+        u384x64_mont_mul_scalar(a, b, m, m0_inv)
+    }
 }
 
 proof fn lemma_mont_from_mul(out_v: nat, a_v: nat, b_v: nat, m: nat, r: nat, rinv: nat)

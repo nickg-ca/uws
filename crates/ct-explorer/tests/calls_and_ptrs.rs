@@ -2179,6 +2179,9 @@ fn test_analyze_callee_region_usage_proven_dyn_end_tight_len() {
             exit_core: entry_core,
             exit_overrides: Vec::new(),
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: Vec::new(),
+            exit_ymm: None,
             blocks: vec![OwnedBlockCert {
                 num_vars: 2,
                 num_entry_vars: 2,
@@ -2401,6 +2404,9 @@ fn test_analyze_callee_region_usage_rep_tight_len() {
         exit_core: entry_core,
         exit_overrides: Vec::new(),
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: Vec::new(),
+        exit_ymm: None,
         blocks: vec![OwnedBlockCert {
             num_vars: 4,
             num_entry_vars: 4,
@@ -4323,4 +4329,625 @@ fn test_verify_cert_chain_nested_subslice_ptr_bounds() {
         &assumps2,
         &ctx2.steps
     ));
+}
+
+#[test]
+fn test_scalar_caller_to_looping_avx2_leaf_m1_m2_m3() {
+    use std::collections::HashMap;
+    use uws_ct_dag::dag::{REG_RCX, REG_RSP, write_reg_local};
+    use uws_ct_explorer::explorer::{
+        BundleBuilder, OwnedSteadyStateLayout, SafetyExplorerConfig, SecrecyExplorerConfig,
+        check_owned_bundle, check_owned_safety_bundle, check_owned_secrecy_bundle,
+        diagnose_owned_bundle, diagnose_owned_secrecy_bundle,
+    };
+
+    on_large_stack(|| {
+        let code_base = 0x1_0000u64;
+        let rdata_base = 0x2_0000u64;
+        let buf_base = 0x3_0000u64;
+        let buf_len = 64u64;
+        let stack_base = 0x10_0000u64;
+        let stack_len = 512 * 1024u64;
+        let stack_top = stack_base + stack_len;
+        let sentinel_rip = 0x9_0000u64;
+
+        let mut code = vec![0xCCu8; 0x98];
+        // +0x00: scalar_caller_m1 (ret, IF=Secret; exercises M1 caller -> SIMD leaf)
+        let caller_m1: [u8; 19] = [
+            0x48, 0x83, 0xEC, 0x20, // sub rsp, 0x20
+            0xE8, 0x37, 0x00, 0x00, 0x00, // call +0x40
+            0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+            0x48, 0x83, 0xC4, 0x20, // add rsp, 0x20
+            0xC3, // ret
+        ];
+        code[..caller_m1.len()].copy_from_slice(&caller_m1);
+
+        // +0x20: scalar_caller_m2m3 (hlt loop, IF=false)
+        let caller_m2m3: [u8; 25] = [
+            0x48, 0x83, 0xEC, 0x20, // sub rsp, 0x20
+            0xE8, 0x17, 0x00, 0x00, 0x00, // call +0x40
+            0x31, 0xC0, // xor eax, eax
+            0x8A, 0x01, // mov al, [rcx]
+            0x84, 0xC0, // test al, al
+            0x74, 0x05, // je +0x36
+            0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+            0xF4, // hlt
+            0xEB, 0xFD, // jmp -3 (back to hlt)
+        ];
+        code[0x20..0x20 + caller_m2m3.len()].copy_from_slice(&caller_m2m3);
+
+        // +0x40: avx2_leaf: spills xmm6 to [rsp], leaves xmm7..15 untouched,
+        // clobbers ymm6 inside a jb loop reading/XORing/writing a PubUnknown buffer,
+        // restores xmm6, zeroes ymm0..5, executes vzeroupper, returns.
+        let avx2_leaf: [u8; 80] = [
+            0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
+            0xC5, 0xFA, 0x7F, 0x34, 0x24, // vmovdqu [rsp], xmm6
+            0x31, 0xC0, // xor eax, eax
+            // loop_hdr (+0x0B):
+            0xC5, 0xFE, 0x6F, 0x31, // vmovdqu ymm6, [rcx] (clobbers ymm6 inside loop)
+            0xC5, 0xFE, 0x6F, 0x0C, 0x01, // vmovdqu ymm1, [rcx + rax]
+            0xC5, 0xF5, 0xEF, 0xCE, // vpxor ymm1, ymm1, ymm6
+            0xC5, 0xFE, 0x7F, 0x0C, 0x01, // vmovdqu [rcx + rax], ymm1
+            0x48, 0x83, 0xC0, 0x20, // add rax, 32
+            0x48, 0x83, 0xF8, 0x21, // cmp rax, 33 (2 iterations: rax = 0, 32)
+            0x72, 0xE4, // jb loop_hdr (-28 -> +0x0B)
+            0xC5, 0xFA, 0x6F, 0x34, 0x24, // vmovdqu xmm6, [rsp]
+            0xC5, 0xFD, 0xEF, 0xC0, // vpxor ymm0, ymm0, ymm0
+            0xC5, 0xF5, 0xEF, 0xC9, // vpxor ymm1, ymm1, ymm1
+            0xC5, 0xED, 0xEF, 0xD2, // vpxor ymm2, ymm2, ymm2
+            0xC5, 0xE5, 0xEF, 0xDB, // vpxor ymm3, ymm3, ymm3
+            0xC5, 0xDD, 0xEF, 0xE4, // vpxor ymm4, ymm4, ymm4
+            0xC5, 0xD5, 0xEF, 0xED, // vpxor ymm5, ymm5, ymm5
+            0xC5, 0xF8, 0x77, // vzeroupper
+            0x48, 0x83, 0xC4, 0x28, // add rsp, 0x28
+            0xC3, // ret
+            0xCC, 0xCC, 0xCC, 0xCC, // padding (keeps code length 0x90)
+        ];
+        code[0x40..0x40 + avx2_leaf.len()].copy_from_slice(&avx2_leaf);
+        // +0x90: minimal `iretq` stub ISR (`isr_scratch_bytes = 0`) for M2 `check_irq_cert_idx_exec`.
+        code[0x90] = 0x48;
+        code[0x91] = 0xCF;
+        let isr_rip = code_base + 0x90;
+
+        let symbols: Vec<(u64, String)> = vec![
+            (code_base, "scalar_caller_m1".to_string()),
+            (code_base + 0x20, "scalar_caller_m2m3".to_string()),
+            (code_base + 0x40, "avx2_leaf".to_string()),
+            (isr_rip, "stub_isr".to_string()),
+        ];
+
+        let make_entry = |rip: u64, if_flag: AbsFlag| {
+            let mut dag = SymDag::new(0);
+            let sb_n = dag.const_u64(stack_base + 128);
+            let sl_n = dag.const_u64(stack_len - 128 - 8);
+            let bb_n = dag.const_u64(buf_base);
+            let bl_n = dag.const_u64(buf_len);
+            let rsp_n = dag.const_u64(stack_top - 8);
+            let eight_n = dag.const_u64(8);
+            let ret_n = dag.const_u64(sentinel_rip);
+            let rb_n = dag.const_u64(rdata_base);
+            let rl_n = dag.const_u64(0);
+            // Pre-intern nodes used by `certify_function_inner` so `func_nodes` matches `layout.func_nodes`.
+            let _rsp_plus_8 = dag.addr_offset(rsp_n, 8);
+            let _stack_top_c = dag.const_u64(stack_top);
+            let _zero_c = dag.const_u64(0);
+            let _one_c = dag.const_u64(1);
+            let regions = vec![
+                MemRegionSpec {
+                    base_node: sb_n,
+                    len_node: sl_n,
+                    kind: RegionKind::StackFrame,
+                    default_class: RegionDefault::Secret,
+                    is_dma: false,
+                    is_sink: false,
+                },
+                MemRegionSpec {
+                    base_node: rsp_n,
+                    len_node: eight_n,
+                    kind: RegionKind::StackRetAddr { ret_node: ret_n },
+                    default_class: RegionDefault::Secret,
+                    is_dma: false,
+                    is_sink: false,
+                },
+                MemRegionSpec {
+                    base_node: rb_n,
+                    len_node: rl_n,
+                    kind: RegionKind::ImageRdata,
+                    default_class: RegionDefault::Secret,
+                    is_dma: false,
+                    is_sink: false,
+                },
+                MemRegionSpec {
+                    base_node: bb_n,
+                    len_node: bl_n,
+                    kind: RegionKind::BufferRw,
+                    default_class: RegionDefault::PubUnknown,
+                    is_dma: false,
+                    is_sink: false,
+                },
+            ];
+            let mut regs = [AbsByte::Secret; 128];
+            write_reg_local(
+                &mut regs,
+                REG_RSP,
+                Width::W64,
+                true,
+                abs_word_from_node(rsp_n),
+            );
+            write_reg_local(
+                &mut regs,
+                REG_RCX,
+                Width::W64,
+                true,
+                abs_word_from_node(bb_n),
+            );
+            let ovs: Vec<TrackedMemByte> = Vec::new();
+            let mut preconditions: Vec<Constraint> = Vec::new();
+            for r in &regions {
+                if !matches!(
+                    r.kind,
+                    RegionKind::ImageRdata | RegionKind::StackRetAddr { .. }
+                ) {
+                    preconditions.push(Constraint::RegionValid {
+                        base: r.base_node,
+                        len: r.len_node,
+                    });
+                }
+                preconditions.push(Constraint::NoOverflowAdd {
+                    a: r.base_node,
+                    b: r.len_node,
+                });
+            }
+            for i in 0..regions.len() {
+                for j in (i + 1)..regions.len() {
+                    preconditions.push(Constraint::Disjoint {
+                        b1: regions[i].base_node,
+                        l1: regions[i].len_node,
+                        b2: regions[j].base_node,
+                        l2: regions[j].len_node,
+                    });
+                }
+            }
+            let core = SymCoreState {
+                regs,
+                flags: SymFlags {
+                    cf: AbsFlag::Secret,
+                    pf: AbsFlag::Secret,
+                    af: AbsFlag::Secret,
+                    zf: AbsFlag::Secret,
+                    sf: AbsFlag::Secret,
+                    of: AbsFlag::Secret,
+                    df: AbsFlag::Const(false),
+                    if_flag,
+                },
+                rip,
+            };
+            (dag, ret_n, preconditions, regions, core, ovs)
+        };
+
+        // 1) M1: scalar caller (IF=Secret, ret) -> looping AVX2 leaf -> check_m1_cert_bundle.
+        let (dag1, ret1, pre1, regions1, core1, ovs1) = make_entry(code_base, AbsFlag::Secret);
+        let mut b1 = BundleBuilder::new(code_base, &code, rdata_base, &[], &symbols);
+        let root1 = b1
+            .certify_function(
+                "scalar_caller_m1".to_string(),
+                code_base,
+                dag1,
+                ret1,
+                pre1,
+                regions1,
+                core1,
+                ovs1,
+            )
+            .expect("M1 scalar_caller_m1 -> avx2_leaf certification failed");
+        let mut bundle1 = b1.finalize_bundle(root1);
+        for f in &mut bundle1 {
+            f.expected_irq_rip = None;
+        }
+        assert!(
+            !bundle1[0].uses_simd
+                && bundle1
+                    .iter()
+                    .any(|f| f.entry_rip == code_base + 0x40 && f.uses_simd),
+            "expected scalar root and SIMD leaf in M1 bundle"
+        );
+        assert!(
+            check_owned_bundle(code_base, &code, rdata_base, &[], sentinel_rip, &bundle1),
+            "check_m1_cert_bundle failed: {}",
+            diagnose_owned_bundle(code_base, &code, rdata_base, &[], sentinel_rip, &bundle1)
+        );
+
+        // 2) M2: scalar caller (IF=false, hlt loop) -> looping AVX2 leaf -> check_m2_bundle.
+        let build_stub_isr = |rip: u64| -> uws_ct_explorer::explorer::OwnedFuncCert {
+            use uws_x86_ct::isa::model::{KERNEL_CS_SEL, KERNEL_SS_SEL};
+            use uws_x86_ct::symbolic::step::{MemAccessCert, PubOpHint};
+            let isr_fn_nodes = vec![
+                SymNode::Var(0),
+                SymNode::Var(1),
+                SymNode::Var(2),
+                SymNode::Const(0),
+                SymNode::AddrVal {
+                    base: Some(1),
+                    index: None,
+                    scale: 1,
+                    disp: 0,
+                    mask: u64::MAX,
+                },
+                SymNode::Const(40),
+                SymNode::Const(KERNEL_CS_SEL),
+                SymNode::Const(KERNEL_SS_SEL),
+            ];
+            let isr_preconds = vec![
+                Constraint::RegionValid { base: 4, len: 3 },
+                Constraint::RegionValid { base: 1, len: 5 },
+                Constraint::Disjoint {
+                    b1: 4,
+                    l1: 3,
+                    b2: 1,
+                    l2: 5,
+                },
+            ];
+            let isr_precond_steps: Vec<VerifiedStep> = isr_preconds
+                .iter()
+                .enumerate()
+                .map(|(i, &out)| VerifiedStep {
+                    out,
+                    rule: ProofRule::Premise { idx: i as u16 },
+                })
+                .collect();
+            let isr_regions = vec![
+                MemRegionSpec {
+                    kind: RegionKind::StackFrame,
+                    base_node: 4,
+                    len_node: 3,
+                    default_class: RegionDefault::Secret,
+                    is_sink: false,
+                    is_dma: false,
+                },
+                MemRegionSpec {
+                    kind: RegionKind::StackArgRo,
+                    base_node: 1,
+                    len_node: 5,
+                    default_class: RegionDefault::Secret,
+                    is_sink: false,
+                    is_dma: false,
+                },
+            ];
+            let isr_entry_regs: [AbsByte; 128] = core::array::from_fn(|i| {
+                if (32..40).contains(&i) {
+                    AbsByte::PubExpr {
+                        node: 1,
+                        byte_idx: (i - 32) as u8,
+                    }
+                } else {
+                    AbsByte::Param(i as u8)
+                }
+            });
+            let isr_exit_regs: [AbsByte; 128] = core::array::from_fn(|i| {
+                if (32..40).contains(&i) {
+                    AbsByte::PubExpr {
+                        node: 2,
+                        byte_idx: (i - 32) as u8,
+                    }
+                } else {
+                    AbsByte::Param(i as u8)
+                }
+            });
+            let isr_flags_in = SymFlags {
+                cf: AbsFlag::Secret,
+                pf: AbsFlag::Secret,
+                af: AbsFlag::Secret,
+                zf: AbsFlag::Secret,
+                sf: AbsFlag::Secret,
+                of: AbsFlag::Secret,
+                df: AbsFlag::Const(false),
+                if_flag: AbsFlag::Const(false),
+            };
+            let isr_flags_out = SymFlags {
+                if_flag: AbsFlag::Const(true),
+                ..isr_flags_in
+            };
+            let isr_entry_core = SymCoreState {
+                regs: isr_entry_regs,
+                flags: isr_flags_in,
+                rip,
+            };
+            let isr_exit_core = SymCoreState {
+                regs: isr_exit_regs,
+                flags: isr_flags_out,
+                rip: 0,
+            };
+            let isr_entry_ovs: Vec<TrackedMemByte> = (0..32usize)
+                .map(|idx| {
+                    if idx < 8 {
+                        TrackedMemByte {
+                            region_idx: 1,
+                            off: idx as u32,
+                            val: AbsByte::PubExpr {
+                                node: 0,
+                                byte_idx: idx as u8,
+                            },
+                        }
+                    } else if idx < 16 {
+                        TrackedMemByte {
+                            region_idx: 1,
+                            off: idx as u32,
+                            val: AbsByte::PubExpr {
+                                node: 6,
+                                byte_idx: (idx - 8) as u8,
+                            },
+                        }
+                    } else if idx < 24 {
+                        TrackedMemByte {
+                            region_idx: 1,
+                            off: (idx + 8) as u32,
+                            val: AbsByte::PubExpr {
+                                node: 2,
+                                byte_idx: (idx - 16) as u8,
+                            },
+                        }
+                    } else {
+                        TrackedMemByte {
+                            region_idx: 1,
+                            off: (idx + 8) as u32,
+                            val: AbsByte::PubExpr {
+                                node: 7,
+                                byte_idx: (idx - 24) as u8,
+                            },
+                        }
+                    }
+                })
+                .collect();
+            let mut isr_b0_nodes = isr_fn_nodes.clone();
+            for disp in [0u64, 8, 16, 24, 32] {
+                isr_b0_nodes.push(SymNode::AddrVal {
+                    base: Some(1),
+                    index: None,
+                    scale: 1,
+                    disp,
+                    mask: u64::MAX,
+                });
+            }
+            let frame_slot = |addr_node: u16, off: u32| MemAccessCert {
+                base_node: Some(1),
+                index_node: None,
+                raw_addr_node: addr_node,
+                addr_node,
+                addr_eq_step: None,
+                region_idx: 1,
+                const_off: Some(off),
+                off_node: 0,
+                off_add_node: addr_node,
+                off_eq_step: None,
+                wb_add_node: 0,
+                no_ovf_step: None,
+                bound_step: None,
+                load_pub_node: None,
+                sub_range: None,
+                stride_slot: None,
+                inv_val_cert: None,
+            };
+            let b0 = uws_ct_explorer::explorer::OwnedBlockCert {
+                num_vars: 3,
+                num_entry_vars: 3,
+                num_entry_assumptions: 3,
+                fresh_vars: Vec::new(),
+                entry_node_len: 8,
+                nodes: isr_b0_nodes,
+                assumptions: isr_preconds.clone(),
+                entry_core: isr_entry_core,
+                entry_overrides: isr_entry_ovs.clone(),
+                steps: isr_precond_steps.clone(),
+                inst_hints: Vec::new(),
+                term: uws_ct_explorer::explorer::OwnedTermCert::Iretq(Box::new(
+                    uws_ct_explorer::explorer::OwnedIretqCert {
+                        rsp_hint: PubOpHint {
+                            node: 1,
+                            eq_step: None,
+                        },
+                        cs_const_node: 6,
+                        ss_const_node: 7,
+                        frame_rip_mem: frame_slot(1, 0),
+                        rip_val_eq_step: None,
+                        frame_cs_mem: frame_slot(9, 8),
+                        cs_val_eq_step: None,
+                        frame_rflags_mem: frame_slot(10, 16),
+                        frame_rsp_mem: frame_slot(11, 24),
+                        new_rsp_hint: PubOpHint {
+                            node: 2,
+                            eq_step: None,
+                        },
+                        frame_ss_mem: frame_slot(12, 32),
+                        ss_val_eq_step: None,
+                        exit_postcond_proofs: Vec::new(),
+                        exit_reg_eq_steps: [None; 128],
+                        exit_flag_eq_steps: [None; 8],
+                        exit_ov_eq_steps: Vec::new(),
+                    },
+                )),
+            };
+            uws_ct_explorer::explorer::OwnedFuncCert {
+                name: "stub_isr".to_string(),
+                entry_rip: rip,
+                expected_irq_rip: None,
+                isr_frame_region: Some(1),
+                num_func_vars: 3,
+                num_exit_vars: 3,
+                entry_func_node_len: 8,
+                ret_addr_node: 0,
+                func_nodes: isr_fn_nodes,
+                preconditions: isr_preconds,
+                precond_steps: isr_precond_steps,
+                postconditions: Vec::new(),
+                regions: isr_regions,
+                region_invs: Vec::new(),
+                entry_core: isr_entry_core,
+                entry_overrides: isr_entry_ovs,
+                exit_core: isr_exit_core,
+                exit_overrides: Vec::new(),
+                alt_exit: None,
+                blocks: vec![b0],
+                uses_simd: false,
+                block_entry_ymms: Vec::new(),
+                exit_ymm: None,
+            }
+        };
+        let (dag_m2, ret_m2, pre_m2, mut regions_m2, core_m2, ovs_m2) =
+            make_entry(code_base + 0x20, AbsFlag::Const(false));
+        // Real M2 (`check_m2_bundle`) requires root StackFrame = PubUnknown.
+        regions_m2[0].default_class = RegionDefault::PubUnknown;
+        let layout_m2 = OwnedSteadyStateLayout {
+            stack_top,
+            run_network_rip: code_base + 0x20,
+            isr_entry_rip: isr_rip,
+            sentinel_rip,
+            num_func_vars: dag_m2.num_vars,
+            func_nodes: dag_m2.nodes.clone(),
+            preconditions: pre_m2.clone(),
+            regions: regions_m2.clone(),
+            region_invs: Vec::new(),
+            entry_core: core_m2,
+            entry_overrides: ovs_m2.clone(),
+        };
+        let mut bm2 = BundleBuilder::new(code_base, &code, rdata_base, &[], &symbols);
+        bm2.m2 = Some(SafetyExplorerConfig {
+            stack_top,
+            nic_base: uws_ct_dag::pe::NIC_STRUCT_BASE,
+            isr_entry_rip: isr_rip,
+            isr_postorder_idx: 0,
+            isr_scratch_bytes: 0,
+            single_trace_pub_rng: false,
+            verbose: false,
+            func_static_refs: HashMap::new(),
+        });
+        let root_m2 = bm2
+            .certify_function(
+                "scalar_caller_m2".to_string(),
+                code_base + 0x20,
+                dag_m2,
+                ret_m2,
+                pre_m2,
+                regions_m2,
+                core_m2,
+                ovs_m2,
+            )
+            .expect("M2 scalar_caller_m2 -> avx2_leaf certification failed");
+        let mut funcs_m2 = bm2.finalize_bundle(root_m2);
+        let isr_idx = funcs_m2.len() as u16;
+        funcs_m2.push(build_stub_isr(isr_rip));
+        let pe_m2 = PeSections {
+            image_base: code_base,
+            code_base,
+            code: code.clone(),
+            rdata_base,
+            rdata: Vec::new(),
+            entry_point: code_base + 0x20,
+            reloc_ranges: Vec::new(),
+            rw_ranges: Vec::new(),
+            section_rvas: Vec::new(),
+        };
+        for f in &mut funcs_m2 {
+            uws_ct_explorer::contracts::rsp_bounds::ensure_safety_rsp_bounds_in_func(&pe_m2, f)
+                .expect("ensure_safety_rsp_bounds_in_func failed");
+        }
+        assert!(
+            !funcs_m2[0].uses_simd
+                && funcs_m2
+                    .iter()
+                    .any(|f| f.entry_rip == code_base + 0x40 && f.uses_simd),
+            "expected scalar root and SIMD leaf in M2 bundle"
+        );
+        assert!(
+            check_owned_safety_bundle(
+                code_base,
+                &code,
+                rdata_base,
+                &[],
+                &layout_m2,
+                &funcs_m2,
+                Some(isr_idx),
+            ),
+            "check_m2_bundle failed: {}",
+            diagnose_owned_bundle(code_base, &code, rdata_base, &[], sentinel_rip, &funcs_m2),
+        );
+
+        // 3) M3: scalar caller (IF=false, hlt loop) -> looping AVX2 leaf -> check_m3_bundle.
+        let (dag2, ret2, pre2, regions2, core2, ovs2) =
+            make_entry(code_base + 0x20, AbsFlag::Const(false));
+        let layout = OwnedSteadyStateLayout {
+            stack_top,
+            run_network_rip: code_base + 0x20,
+            isr_entry_rip: 0,
+            sentinel_rip,
+            num_func_vars: dag2.num_vars,
+            func_nodes: dag2.nodes.clone(),
+            preconditions: pre2.clone(),
+            regions: regions2.clone(),
+            region_invs: Vec::new(),
+            entry_core: core2,
+            entry_overrides: ovs2.clone(),
+        };
+        let mut b2 = BundleBuilder::new(code_base, &code, rdata_base, &[], &symbols);
+        b2.m2 = Some(SafetyExplorerConfig {
+            stack_top,
+            nic_base: uws_ct_dag::pe::NIC_STRUCT_BASE,
+            isr_entry_rip: 0,
+            isr_postorder_idx: 0,
+            isr_scratch_bytes: 0,
+            single_trace_pub_rng: false,
+            verbose: false,
+            func_static_refs: HashMap::new(),
+        });
+        b2.m3 = Some(SecrecyExplorerConfig {
+            rps: Vec::new(),
+            rps_by_rip: HashMap::new(),
+        });
+        let (root2, root2_m3) = b2
+            .certify_secrecy_function_with_entry_prs(
+                "scalar_caller_m2m3".to_string(),
+                code_base + 0x20,
+                dag2,
+                ret2,
+                pre2,
+                regions2,
+                Vec::new(),
+                core2,
+                ovs2,
+                Vec::new(),
+            )
+            .expect("M2/M3 scalar_caller_m2m3 -> avx2_leaf certification failed");
+        let (funcs2, m3_funcs2, _) = b2.finalize_secrecy_bundle(root2, root2_m3);
+        assert!(
+            !funcs2[0].uses_simd
+                && funcs2
+                    .iter()
+                    .any(|f| f.entry_rip == code_base + 0x40 && f.uses_simd),
+            "expected scalar root and SIMD leaf in M2/M3 bundle"
+        );
+        assert!(
+            check_owned_secrecy_bundle(
+                code_base,
+                &code,
+                rdata_base,
+                &[],
+                &layout,
+                &[],
+                &funcs2,
+                &m3_funcs2,
+                None,
+            ),
+            "check_m3_bundle failed: {}",
+            diagnose_owned_secrecy_bundle(
+                code_base,
+                &code,
+                rdata_base,
+                &[],
+                &layout,
+                &[],
+                &funcs2,
+                &m3_funcs2,
+                None,
+            )
+        );
+    });
 }

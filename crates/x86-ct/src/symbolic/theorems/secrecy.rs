@@ -358,6 +358,9 @@ pub proof fn lemma_h_boot_1_m3_pair_non_vacuous()
         exit_core: entry_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &[],
     };
     let layout = SteadyStateLayout {
@@ -396,6 +399,7 @@ pub proof fn lemma_h_boot_1_m3_pair_non_vacuous()
     let regs_zero: Seq<u8> = Seq::new(128, |_i: int| 0u8);
     let s1 = SpecConcreteState {
         regs: regs_zero,
+        ymm: Seq::new(512, |_i: int| 0u8),
         flags: arch_flags,
         if_flag: false,
         rip: run_network_rip,
@@ -730,6 +734,9 @@ pub open spec fn spec_m3_nonvac_funcs() -> &'static [FuncCert<'static>] { &[Func
         },
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &[BlockCert {
             num_vars: 0u16,
             num_entry_vars: 0u16,
@@ -1075,6 +1082,7 @@ pub proof fn lemma_m3_theorem_non_vacuous()
     let regs_zero: Seq<u8> = Seq::new(128, |_i: int| 0u8);
     let s1 = SpecConcreteState {
         regs: regs_zero,
+        ymm: Seq::new(512, |_i: int| 0u8),
         flags: arch_flags,
         if_flag: false,
         rip: run_network_rip,

@@ -1182,6 +1182,9 @@ fn diagnose_safety_bundle_failure(
             exit_overrides: &f.exit_overrides,
             alt_exit: f.alt_exit.as_ref().map(OwnedAltExitSpec::as_cert_ref),
             blocks: blks,
+            uses_simd: f.uses_simd,
+            block_entry_ymms: &f.block_entry_ymms,
+            exit_ymm: f.exit_ymm,
         })
         .collect();
     for (fi, fref) in func_refs.iter().enumerate() {
@@ -1194,18 +1197,34 @@ fn diagnose_safety_bundle_failure(
     }
     for (fi, fref) in func_refs.iter().enumerate() {
         for bi in 0..fref.blocks.len() {
-            if !check_symbolic_block_cert(
-                &func_refs,
-                None,
-                fi,
-                bi,
-                &[],
-                &pe.code,
-                pe.code_base,
-                pe.rdata_base,
-                &pe.rdata,
-                SymbolicPolicy::M2,
-            ) {
+            let ok = if fref.uses_simd {
+                uws_x86_ct::symbolic::simd_block::check_simd_leaf_block_cert(
+                    &func_refs,
+                    None,
+                    fi,
+                    bi,
+                    &[],
+                    &pe.code,
+                    pe.code_base,
+                    pe.rdata_base,
+                    &pe.rdata,
+                    SymbolicPolicy::M2,
+                )
+            } else {
+                check_symbolic_block_cert(
+                    &func_refs,
+                    None,
+                    fi,
+                    bi,
+                    &[],
+                    &pe.code,
+                    pe.code_base,
+                    pe.rdata_base,
+                    &pe.rdata,
+                    SymbolicPolicy::M2,
+                )
+            };
+            if !ok {
                 return format!(
                     "check_block_cert_mode(M2) failed on func[{fi}] `{}` block[{bi}] @ {:#x}",
                     merged[fi].name, merged[fi].blocks[bi].entry_core.rip

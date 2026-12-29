@@ -3605,7 +3605,7 @@ class QemuSession:
             "-machine",
             "q35",
             "-cpu",
-            "qemu64,+rdrand,+rdseed,+smep,+smap",
+            "Broadwell,+rdrand,+rdseed,+smep,+smap",
             "-m",
             "256M",
             "-display",

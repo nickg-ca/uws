@@ -28,6 +28,9 @@ use uws_x86_ct::isa::model::{
     AluOp, ArchFlags, MemAddr, MulForm, Operand, PortOperand, RegOrMem, RelFlags, SecBit, SecByte,
     ShiftCount, ShiftOp, UnaryOp, Width, X86Inst, compute_alu, width_mask,
 };
+use uws_x86_ct::isa::simd::{
+    SimdAluOp, SimdBinImmOp, SimdElemWidth, SimdInst, SimdShiftImmOp, SimdShuffleImmOp,
+};
 
 use crate::{
     PeSections, QEMU_SUCCESS_STATUS, Result, build_dir, extract_pe32_plus_sections,
@@ -225,6 +228,78 @@ fn parse_reg(tok: &str) -> Option<(u8, Width, bool)> {
         _ => return None,
     };
     Some((reg, w, hr))
+}
+
+fn parse_vec_reg(tok: &str) -> Option<(u8, bool)> {
+    let t = tok.trim();
+    if let Some(rest) = t.strip_prefix("ymm") {
+        let idx: u8 = rest.parse().ok()?;
+        if idx < 16 {
+            return Some((idx, true));
+        }
+    } else if let Some(rest) = t.strip_prefix("xmm") {
+        let idx: u8 = rest.parse().ok()?;
+        if idx < 16 {
+            return Some((idx, false));
+        }
+    }
+    None
+}
+
+fn dummy_mem_addr() -> MemAddr {
+    MemAddr {
+        base: None,
+        index: None,
+        disp: 0,
+        rip_rel: false,
+    }
+}
+
+fn parse_vec_mem(tok: &str) -> Result<MemAddr> {
+    let t = tok.trim();
+    let rest = if let Some(r) = t.strip_prefix("YMMWORD PTR") {
+        r
+    } else if let Some(r) = t.strip_prefix("XMMWORD PTR") {
+        r
+    } else if let Some(r) = t.strip_prefix("OWORD PTR") {
+        r
+    } else if let Some(r) = t.strip_prefix("QWORD PTR") {
+        r
+    } else if let Some(r) = t.strip_prefix("DWORD PTR") {
+        r
+    } else if let Some(r) = t.strip_prefix("WORD PTR") {
+        r
+    } else if let Some(r) = t.strip_prefix("BYTE PTR") {
+        r
+    } else {
+        t
+    };
+    let mut s = rest.trim();
+    for seg in ["cs:", "ds:", "es:", "ss:"] {
+        if let Some(after) = s.strip_prefix(seg) {
+            s = after.trim();
+        }
+    }
+    if !s.starts_with('[') && (s.starts_with("0x") || s.starts_with("0X") || s.starts_with("-0x")) {
+        let disp = parse_signed_int(s)? as i64;
+        return Ok(MemAddr {
+            base: None,
+            index: None,
+            disp,
+            rip_rel: false,
+        });
+    }
+    parse_mem_expr(rest)
+}
+
+fn parse_vec_rm(tok: &str) -> Result<(bool, bool, u8, MemAddr)> {
+    if let Some((r, is_256)) = parse_vec_reg(tok) {
+        Ok((is_256, false, r, dummy_mem_addr()))
+    } else {
+        let m = parse_vec_mem(tok)?;
+        let is_256 = tok.trim().starts_with("YMMWORD PTR");
+        Ok((is_256, true, 0, m))
+    }
 }
 
 fn is_seg_or_ctrl_reg(tok: &str) -> bool {
@@ -512,7 +587,17 @@ fn parse_objdump_inst(asm: &str, raw_bytes: &[u8]) -> Result<RefInst> {
 
     if matches!(
         mnem,
-        "int3" | "lgdt" | "lidt" | "ltr" | "invlpg" | "retfq" | "rdmsr" | "wrmsr"
+        "int3"
+            | "lgdt"
+            | "lidt"
+            | "ltr"
+            | "invlpg"
+            | "retfq"
+            | "rdmsr"
+            | "wrmsr"
+            | "ldmxcsr"
+            | "xgetbv"
+            | "xsetbv"
     ) {
         return Ok(RefInst::Unmodeled(mnem.to_string()));
     }
@@ -1006,6 +1091,345 @@ fn parse_objdump_inst(asm: &str, raw_bytes: &[u8]) -> Result<RefInst> {
             let (dst_reg, width, _) =
                 parse_reg(ops[0]).ok_or_else(|| format!("bad rdseed `{asm}`"))?;
             X86Inst::Rdseed { width, dst_reg }
+        }
+        "mulx" => {
+            if ops.len() != 3 {
+                return Err(format!("bad mulx `{asm}`"));
+            }
+            let (dst_hi, w0, _) =
+                parse_reg(ops[0]).ok_or_else(|| format!("bad mulx dst_hi `{asm}`"))?;
+            let (dst_lo, w1, _) =
+                parse_reg(ops[1]).ok_or_else(|| format!("bad mulx dst_lo `{asm}`"))?;
+            let (w2, _, src) = parse_rm(ops[2])?;
+            let width = w2.unwrap_or(w0);
+            if w0 != w1 || w0 != width || !matches!(width, Width::W32 | Width::W64) {
+                return Err(format!("bad mulx widths `{asm}`"));
+            }
+            X86Inst::Mulx {
+                width,
+                dst_hi,
+                dst_lo,
+                src,
+            }
+        }
+        "adcx" => {
+            if ops.len() != 2 {
+                return Err(format!("bad adcx `{asm}`"));
+            }
+            let (dst_reg, w0, _) =
+                parse_reg(ops[0]).ok_or_else(|| format!("bad adcx dst `{asm}`"))?;
+            let (_, _, src) = parse_rm(ops[1])?;
+            X86Inst::Adcx {
+                width: w0,
+                dst_reg,
+                src,
+            }
+        }
+        "adox" => {
+            if ops.len() != 2 {
+                return Err(format!("bad adox `{asm}`"));
+            }
+            let (dst_reg, w0, _) =
+                parse_reg(ops[0]).ok_or_else(|| format!("bad adox dst `{asm}`"))?;
+            let (_, _, src) = parse_rm(ops[1])?;
+            X86Inst::Adox {
+                width: w0,
+                dst_reg,
+                src,
+            }
+        }
+        "pxor" => {
+            if ops.len() != 2 {
+                return Err(format!("bad pxor `{asm}`"));
+            }
+            let (dst, d256) = parse_vec_reg(ops[0]).ok_or_else(|| format!("bad pxor `{asm}`"))?;
+            let (src, s256) = parse_vec_reg(ops[1]).ok_or_else(|| format!("bad pxor `{asm}`"))?;
+            if d256 || s256 {
+                return Ok(RefInst::Unmodeled(format!("pxor non-xmm `{asm}`")));
+            }
+            X86Inst::Simd(SimdInst::PxorSse { dst, src })
+        }
+        "vzeroupper" => X86Inst::Simd(SimdInst::Vzeroupper),
+        "vzeroall" => X86Inst::Simd(SimdInst::Vzeroall),
+        "vmovdqu" | "vmovdqa" => {
+            if ops.len() != 2 {
+                return Err(format!("bad {mnem} `{asm}`"));
+            }
+            let aligned = mnem == "vmovdqa";
+            if let Some((dst, is_256)) = parse_vec_reg(ops[0]) {
+                let (_, is_m, sr, sm) = parse_vec_rm(ops[1])?;
+                let si = match (aligned, is_m) {
+                    (false, false) => SimdInst::VmovdquReg {
+                        is_256,
+                        dst,
+                        src: sr,
+                    },
+                    (false, true) => SimdInst::VmovdquLoad {
+                        is_256,
+                        dst,
+                        src: sm,
+                    },
+                    (true, false) => SimdInst::VmovdqaReg {
+                        is_256,
+                        dst,
+                        src: sr,
+                    },
+                    (true, true) => SimdInst::VmovdqaLoad {
+                        is_256,
+                        dst,
+                        src: sm,
+                    },
+                };
+                X86Inst::Simd(si)
+            } else {
+                let dst = parse_vec_mem(ops[0])?;
+                let (src, is_256) =
+                    parse_vec_reg(ops[1]).ok_or_else(|| format!("bad {mnem} src `{asm}`"))?;
+                let si = if aligned {
+                    SimdInst::VmovdqaStore { is_256, dst, src }
+                } else {
+                    SimdInst::VmovdquStore { is_256, dst, src }
+                };
+                X86Inst::Simd(si)
+            }
+        }
+        "vmovd" => {
+            if ops.len() != 2 {
+                return Err(format!("bad vmovd `{asm}`"));
+            }
+            if let Some((dst, _)) = parse_vec_reg(ops[0]) {
+                let (_, _, src) = parse_rm(ops[1])?;
+                X86Inst::Simd(SimdInst::VmovdToXmm { dst, src })
+            } else {
+                let (_, _, dst) = parse_rm(ops[0])?;
+                let (src, _) = parse_vec_reg(ops[1]).ok_or_else(|| format!("bad vmovd `{asm}`"))?;
+                X86Inst::Simd(SimdInst::VmovdFromXmm { dst, src })
+            }
+        }
+        "vmovq" => {
+            if ops.len() != 2 {
+                return Err(format!("bad vmovq `{asm}`"));
+            }
+            if let Some((dst, _)) = parse_vec_reg(ops[0]) {
+                let (_, _, src) = parse_rm(ops[1])?;
+                X86Inst::Simd(SimdInst::VmovqToXmm { dst, src })
+            } else {
+                let (_, _, dst) = parse_rm(ops[0])?;
+                let (src, _) = parse_vec_reg(ops[1]).ok_or_else(|| format!("bad vmovq `{asm}`"))?;
+                X86Inst::Simd(SimdInst::VmovqFromXmm { dst, src })
+            }
+        }
+        "vpbroadcastb" | "vpbroadcastw" | "vpbroadcastd" | "vpbroadcastq" => {
+            if ops.len() != 2 {
+                return Err(format!("bad {mnem} `{asm}`"));
+            }
+            let (dst, is_256) =
+                parse_vec_reg(ops[0]).ok_or_else(|| format!("bad {mnem} `{asm}`"))?;
+            let elem = match mnem {
+                "vpbroadcastb" => SimdElemWidth::B8,
+                "vpbroadcastw" => SimdElemWidth::W16,
+                "vpbroadcastd" => SimdElemWidth::D32,
+                _ => SimdElemWidth::Q64,
+            };
+            let (_, is_m, sr, sm) = parse_vec_rm(ops[1])?;
+            X86Inst::Simd(SimdInst::Vpbroadcast {
+                is_256,
+                elem,
+                dst,
+                src_is_mem: is_m,
+                src_reg: sr,
+                src_mem: sm,
+            })
+        }
+        "vbroadcasti128" => {
+            if ops.len() != 2 {
+                return Err(format!("bad vbroadcasti128 `{asm}`"));
+            }
+            let (dst, _) =
+                parse_vec_reg(ops[0]).ok_or_else(|| format!("bad vbroadcasti128 `{asm}`"))?;
+            let src = parse_vec_mem(ops[1])?;
+            X86Inst::Simd(SimdInst::Vbroadcasti128 { dst, src })
+        }
+        "vextracti128" => {
+            if ops.len() != 3 {
+                return Err(format!("bad vextracti128 `{asm}`"));
+            }
+            let (_, is_m, dr, dm) = parse_vec_rm(ops[0])?;
+            let (src, _) =
+                parse_vec_reg(ops[1]).ok_or_else(|| format!("bad vextracti128 `{asm}`"))?;
+            let imm = parse_imm_u64(ops[2], Some(Width::W8))? as u8;
+            X86Inst::Simd(SimdInst::Vextracti128 {
+                dst_is_mem: is_m,
+                dst_reg: dr,
+                dst_mem: dm,
+                src,
+                imm,
+            })
+        }
+        "vpxor" | "vpand" | "vpandn" | "vpor" | "vpaddb" | "vpaddw" | "vpaddd" | "vpaddq"
+        | "vpsubb" | "vpsubw" | "vpsubd" | "vpsubq" | "vpmullw" | "vpmulhw" | "vpmulhuw"
+        | "vpmuludq" | "vpcmpgtw" | "vpcmpeqb" | "vpcmpeqw" | "vpcmpeqd" | "vpshufb"
+        | "vpunpcklbw" | "vpunpcklwd" | "vpunpckldq" | "vpunpcklqdq" | "vpunpckhbw"
+        | "vpunpckhwd" | "vpunpckhdq" | "vpunpckhqdq" | "vpermd" | "vaesenc" | "vaesenclast" => {
+            if ops.len() != 3 {
+                return Err(format!("bad {mnem} `{asm}`"));
+            }
+            let alu_op = match mnem {
+                "vpxor" => SimdAluOp::Vpxor,
+                "vpand" => SimdAluOp::Vpand,
+                "vpandn" => SimdAluOp::Vpandn,
+                "vpor" => SimdAluOp::Vpor,
+                "vpaddb" => SimdAluOp::Vpaddb,
+                "vpaddw" => SimdAluOp::Vpaddw,
+                "vpaddd" => SimdAluOp::Vpaddd,
+                "vpaddq" => SimdAluOp::Vpaddq,
+                "vpsubb" => SimdAluOp::Vpsubb,
+                "vpsubw" => SimdAluOp::Vpsubw,
+                "vpsubd" => SimdAluOp::Vpsubd,
+                "vpsubq" => SimdAluOp::Vpsubq,
+                "vpmullw" => SimdAluOp::Vpmullw,
+                "vpmulhw" => SimdAluOp::Vpmulhw,
+                "vpmulhuw" => SimdAluOp::Vpmulhuw,
+                "vpmuludq" => SimdAluOp::Vpmuludq,
+                "vpcmpgtw" => SimdAluOp::Vpcmpgtw,
+                "vpcmpeqb" => SimdAluOp::Vpcmpeqb,
+                "vpcmpeqw" => SimdAluOp::Vpcmpeqw,
+                "vpcmpeqd" => SimdAluOp::Vpcmpeqd,
+                "vpshufb" => SimdAluOp::Vpshufb,
+                "vpunpcklbw" => SimdAluOp::Vpunpcklbw,
+                "vpunpcklwd" => SimdAluOp::Vpunpcklwd,
+                "vpunpckldq" => SimdAluOp::Vpunpckldq,
+                "vpunpcklqdq" => SimdAluOp::Vpunpcklqdq,
+                "vpunpckhbw" => SimdAluOp::Vpunpckhbw,
+                "vpunpckhwd" => SimdAluOp::Vpunpckhwd,
+                "vpunpckhdq" => SimdAluOp::Vpunpckhdq,
+                "vpunpckhqdq" => SimdAluOp::Vpunpckhqdq,
+                "vpermd" => SimdAluOp::Vpermd,
+                "vaesenc" => SimdAluOp::Vaesenc,
+                _ => SimdAluOp::Vaesenclast,
+            };
+            let (dst, is_256) =
+                parse_vec_reg(ops[0]).ok_or_else(|| format!("bad {mnem} `{asm}`"))?;
+            let (src1, _) = parse_vec_reg(ops[1]).ok_or_else(|| format!("bad {mnem} `{asm}`"))?;
+            let (_, is_m, sr, sm) = parse_vec_rm(ops[2])?;
+            X86Inst::Simd(SimdInst::SimdBin {
+                op: alu_op,
+                is_256,
+                dst,
+                src1,
+                src2_is_mem: is_m,
+                src2_reg: sr,
+                src2_mem: sm,
+            })
+        }
+        "vpsllw" | "vpslld" | "vpsllq" | "vpsrlw" | "vpsrld" | "vpsrlq" | "vpsraw" | "vpsrad"
+        | "vpslldq" | "vpsrldq" => {
+            if ops.len() != 3
+                || !ops[2].trim().starts_with("0x") && ops[2].trim().parse::<u8>().is_err()
+            {
+                return Ok(RefInst::Unmodeled(format!("non-imm shift `{asm}`")));
+            }
+            let sh_op = match mnem {
+                "vpsllw" => SimdShiftImmOp::Vpsllw,
+                "vpslld" => SimdShiftImmOp::Vpslld,
+                "vpsllq" => SimdShiftImmOp::Vpsllq,
+                "vpsrlw" => SimdShiftImmOp::Vpsrlw,
+                "vpsrld" => SimdShiftImmOp::Vpsrld,
+                "vpsrlq" => SimdShiftImmOp::Vpsrlq,
+                "vpsraw" => SimdShiftImmOp::Vpsraw,
+                "vpsrad" => SimdShiftImmOp::Vpsrad,
+                "vpslldq" => SimdShiftImmOp::Vpslldq,
+                _ => SimdShiftImmOp::Vpsrldq,
+            };
+            let (dst, is_256) =
+                parse_vec_reg(ops[0]).ok_or_else(|| format!("bad {mnem} `{asm}`"))?;
+            let (src, _) = parse_vec_reg(ops[1]).ok_or_else(|| format!("bad {mnem} `{asm}`"))?;
+            let imm = parse_imm_u64(ops[2], Some(Width::W8))? as u8;
+            X86Inst::Simd(SimdInst::SimdShiftImm {
+                op: sh_op,
+                is_256,
+                dst,
+                src,
+                imm,
+            })
+        }
+        "vpshufd" | "vpshuflw" | "vpshufhw" | "vpermq" | "vaeskeygenassist" => {
+            if ops.len() != 3 {
+                return Err(format!("bad {mnem} `{asm}`"));
+            }
+            let sh_op = match mnem {
+                "vpshufd" => SimdShuffleImmOp::Vpshufd,
+                "vpshuflw" => SimdShuffleImmOp::Vpshuflw,
+                "vpshufhw" => SimdShuffleImmOp::Vpshufhw,
+                "vpermq" => SimdShuffleImmOp::Vpermq,
+                _ => SimdShuffleImmOp::Vaeskeygenassist,
+            };
+            let (dst, is_256) =
+                parse_vec_reg(ops[0]).ok_or_else(|| format!("bad {mnem} `{asm}`"))?;
+            let (_, is_m, sr, sm) = parse_vec_rm(ops[1])?;
+            let imm = parse_imm_u64(ops[2], Some(Width::W8))? as u8;
+            X86Inst::Simd(SimdInst::SimdShuffleImm {
+                op: sh_op,
+                is_256,
+                dst,
+                src_is_mem: is_m,
+                src_reg: sr,
+                src_mem: sm,
+                imm,
+            })
+        }
+        "vpalignr" | "vperm2i128" | "vinserti128" | "vpblendd" | "vpblendw" | "vpclmulqdq" => {
+            if ops.len() != 4 {
+                return Err(format!("bad {mnem} `{asm}`"));
+            }
+            let bi_op = match mnem {
+                "vpalignr" => SimdBinImmOp::Vpalignr,
+                "vperm2i128" => SimdBinImmOp::Vperm2i128,
+                "vinserti128" => SimdBinImmOp::Vinserti128,
+                "vpblendd" => SimdBinImmOp::Vpblendd,
+                "vpblendw" => SimdBinImmOp::Vpblendw,
+                _ => SimdBinImmOp::Vpclmulqdq,
+            };
+            let (dst, is_256) =
+                parse_vec_reg(ops[0]).ok_or_else(|| format!("bad {mnem} `{asm}`"))?;
+            let (src1, _) = parse_vec_reg(ops[1]).ok_or_else(|| format!("bad {mnem} `{asm}`"))?;
+            let (_, is_m, sr, sm) = parse_vec_rm(ops[2])?;
+            let imm = parse_imm_u64(ops[3], Some(Width::W8))? as u8;
+            X86Inst::Simd(SimdInst::SimdBinImm {
+                op: bi_op,
+                is_256,
+                dst,
+                src1,
+                src2_is_mem: is_m,
+                src2_reg: sr,
+                src2_mem: sm,
+                imm,
+            })
+        }
+        "vpclmullqlqdq" | "vpclmulhqlqdq" | "vpclmullqhqdq" | "vpclmulhqhqdq" => {
+            if ops.len() != 3 {
+                return Err(format!("bad {mnem} `{asm}`"));
+            }
+            let imm = match mnem {
+                "vpclmullqlqdq" => 0x00u8,
+                "vpclmulhqlqdq" => 0x01u8,
+                "vpclmullqhqdq" => 0x10u8,
+                _ => 0x11u8,
+            };
+            let (dst, is_256) =
+                parse_vec_reg(ops[0]).ok_or_else(|| format!("bad {mnem} `{asm}`"))?;
+            let (src1, _) = parse_vec_reg(ops[1]).ok_or_else(|| format!("bad {mnem} `{asm}`"))?;
+            let (_, is_m, sr, sm) = parse_vec_rm(ops[2])?;
+            X86Inst::Simd(SimdInst::SimdBinImm {
+                op: SimdBinImmOp::Vpclmulqdq,
+                is_256,
+                dst,
+                src1,
+                src2_is_mem: is_m,
+                src2_reg: sr,
+                src2_mem: sm,
+                imm,
+            })
         }
         "xchg" => {
             if (ops.as_slice() == ["ax", "ax"] || ops.as_slice() == ["rax", "rax"])
@@ -1678,6 +2102,60 @@ fn build_decoder_fuzz_cases(num_random: usize, seed: u64) -> Vec<(String, Vec<u8
             &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
         ),
         ("nop_0f_1f_ext1_fail", &[0x0f, 0x1f, 0x08]),
+        // BMI2/ADX & VEX 128/256-bit SIMD corner cases
+        ("mulx_64_rr", &[0xc4, 0xe2, 0xf3, 0xf6, 0xc1]),
+        ("mulx_32_rr", &[0xc4, 0xe2, 0x73, 0xf6, 0xc1]),
+        ("mulx_64_mem", &[0xc4, 0xe2, 0xf3, 0xf6, 0x01]),
+        ("mulx_l1_fail", &[0xc4, 0xe2, 0xf7, 0xf6, 0xc1]),
+        ("adcx_32", &[0x66, 0x0f, 0x38, 0xf6, 0xc1]),
+        ("adcx_64", &[0x66, 0x48, 0x0f, 0x38, 0xf6, 0xc1]),
+        ("adox_32", &[0xf3, 0x0f, 0x38, 0xf6, 0xc1]),
+        ("adox_64", &[0xf3, 0x48, 0x0f, 0x38, 0xf6, 0xc1]),
+        (
+            "adx_both_66_f3_fail",
+            &[0x66, 0xf3, 0x48, 0x0f, 0x38, 0xf6, 0xc1],
+        ),
+        ("pxor_sse_rr", &[0x66, 0x0f, 0xef, 0xc1]),
+        ("pxor_sse_mem_fail", &[0x66, 0x0f, 0xef, 0x01]),
+        ("vzeroupper", &[0xc5, 0xf8, 0x77]),
+        ("vzeroall", &[0xc5, 0xfc, 0x77]),
+        ("vpxor_128_c5", &[0xc5, 0xf9, 0xef, 0xc1]),
+        ("vpxor_256_c5", &[0xc5, 0xfd, 0xef, 0xc1]),
+        ("vpxor_256_c4_r15", &[0xc4, 0x41, 0x05, 0xef, 0xff]),
+        ("vmovdqa_128_ld", &[0xc5, 0xf9, 0x6f, 0x00]),
+        ("vmovdqa_256_st", &[0xc5, 0xfd, 0x7f, 0x00]),
+        ("vmovdqu_128_ld", &[0xc5, 0xfa, 0x6f, 0x00]),
+        ("vmovdqu_256_st", &[0xc5, 0xfe, 0x7f, 0x00]),
+        ("vmovd_to_xmm", &[0xc5, 0xf9, 0x6e, 0xc1]),
+        ("vmovq_to_xmm_w1", &[0xc4, 0xe1, 0xf9, 0x6e, 0xc1]),
+        ("vmovq_from_xmm_d6", &[0xc5, 0xf9, 0xd6, 0x00]),
+        ("vmovq_to_xmm_f3_7e", &[0xc5, 0xfa, 0x7e, 0x00]),
+        ("vpshufd_256", &[0xc5, 0xfd, 0x70, 0xc1, 0x1b]),
+        ("vpshuflw_128", &[0xc5, 0xfb, 0x70, 0xc1, 0x4e]),
+        ("vpshufhw_256", &[0xc5, 0xfe, 0x70, 0xc1, 0xb1]),
+        ("vpslld_imm_256", &[0xc5, 0xf5, 0x72, 0xf1, 0x07]),
+        ("vpsrldq_imm_128", &[0xc5, 0xf1, 0x73, 0xd9, 0x04]),
+        ("vpslldq_imm_256", &[0xc5, 0xf5, 0x73, 0xf9, 0x03]),
+        ("vpshufb_256", &[0xc4, 0xe2, 0x75, 0x00, 0xc2]),
+        ("vpermd_256", &[0xc4, 0xe2, 0x75, 0x36, 0xc2]),
+        ("vpermd_128_fail", &[0xc4, 0xe2, 0x71, 0x36, 0xc2]),
+        ("vpbroadcastb_256", &[0xc4, 0xe2, 0x7d, 0x78, 0xc1]),
+        ("vpbroadcastq_128", &[0xc4, 0xe2, 0x79, 0x59, 0xc1]),
+        ("vbroadcasti128", &[0xc4, 0xe2, 0x7d, 0x5a, 0x00]),
+        ("vaesenc_128", &[0xc4, 0xe2, 0x71, 0xdc, 0xc2]),
+        ("vaesenclast_128", &[0xc4, 0xe2, 0x71, 0xdd, 0xc2]),
+        ("vaeskeygenassist", &[0xc4, 0xe3, 0x79, 0xdf, 0xc1, 0x01]),
+        ("vpclmulqdq_00", &[0xc4, 0xe3, 0x71, 0x44, 0xc2, 0x00]),
+        ("vpclmulqdq_11", &[0xc4, 0xe3, 0x71, 0x44, 0xc2, 0x11]),
+        ("vpalignr_256", &[0xc4, 0xe3, 0x75, 0x0f, 0xc2, 0x04]),
+        ("vinserti128_1", &[0xc4, 0xe3, 0x75, 0x38, 0xc2, 0x01]),
+        ("vextracti128_1", &[0xc4, 0xe3, 0x7d, 0x39, 0xc1, 0x01]),
+        ("vperm2i128", &[0xc4, 0xe3, 0x75, 0x46, 0xc2, 0x31]),
+        ("vpermq", &[0xc4, 0xe3, 0xfd, 0x00, 0xc1, 0xe4]),
+        ("vpblendd_256", &[0xc4, 0xe3, 0x75, 0x02, 0xc2, 0x55]),
+        ("vpblendw_128", &[0xc4, 0xe3, 0x71, 0x0e, 0xc2, 0xaa]),
+        ("vex_with_66_prefix_fail", &[0x66, 0xc5, 0xfd, 0xef, 0xc1]),
+        ("vex_with_rex_prefix_fail", &[0x48, 0xc5, 0xfd, 0xef, 0xc1]),
     ];
     for &(name, bs) in prefix_corners {
         cases.push((name.to_string(), bs.to_vec()));
@@ -2119,6 +2597,7 @@ fn eval_model_on_snap(
         }
         let mut cpu = RelCpu {
             regs: flat_regs,
+            ymm: uws_x86_ct::concrete::verifier::init_ms_x64_ymm(),
             flags: pub_flags(pre.flags),
             rip: inst_rip,
         };
@@ -2129,6 +2608,8 @@ fn eval_model_on_snap(
         let cfg = MemLayout {
             rdata: &[],
             rdata_base: 0x1000,
+            extra_pub: &[],
+            extra_pub_base: 0,
             stack_base: scratch_base,
             stack_perm: &stack_perm,
             arena_base: scratch_base.wrapping_add(0x10000),
@@ -4303,6 +4784,1281 @@ pub fn verify_semantics_against_qemu() -> Result<usize> {
     Ok(cases.len())
 }
 
+// ============================================================================
+// Part C: Broadwell TCG Differential Semantics Check for BMI2/ADX & VEX SIMD
+// ============================================================================
+
+#[cfg(test)]
+#[derive(Clone)]
+struct SimdSemCase {
+    name: String,
+    inst_bytes: Vec<u8>,
+    gprs: [u64; 6], // rax, rbx, rcx, rdx, rsi, rdi
+    ptr_reg: Option<(u8, usize)>,
+    flags: ArchFlags,
+    scratch: [u8; 64],
+    ymm0_3: [[u8; 32]; 4],
+    ymm15: [u8; 32],
+}
+
+#[cfg(test)]
+fn enc_vex2(vvvv: u8, l: u8, pp: u8, op: u8, tail: &[u8]) -> Vec<u8> {
+    let mut v = vec![
+        0xc5,
+        0x80 | ((!vvvv & 0x0f) << 3) | ((l & 1) << 2) | (pp & 3),
+        op,
+    ];
+    v.extend_from_slice(tail);
+    v
+}
+
+#[cfg(test)]
+fn enc_vex3(map: u8, w: u8, vvvv: u8, l: u8, pp: u8, op: u8, tail: &[u8]) -> Vec<u8> {
+    let mut v = vec![
+        0xc4,
+        0xe0 | (map & 0x1f),
+        ((w & 1) << 7) | ((!vvvv & 0x0f) << 3) | ((l & 1) << 2) | (pp & 3),
+        op,
+    ];
+    v.extend_from_slice(tail);
+    v
+}
+
+#[cfg(test)]
+fn build_simd_qemu_test_cases() -> Vec<SimdSemCase> {
+    let mut rng = SplitMix64(0x5349_4d44_4354_0002);
+    let mut cases: Vec<SimdSemCase> = Vec::new();
+    let rand_bytes = |r: &mut SplitMix64, out: &mut [u8]| {
+        for chunk in out.chunks_mut(8) {
+            let w = r.next_u64().to_le_bytes();
+            let n = chunk.len();
+            chunk.copy_from_slice(&w[..n]);
+        }
+    };
+    let mut make_case =
+        |name: String, inst_bytes: Vec<u8>, ptr_reg: Option<(u8, usize)>, flags: ArchFlags| {
+            let mut gprs = [0u64; 6];
+            for g in &mut gprs {
+                *g = rng.next_u64();
+            }
+            let mut scratch = [0u8; 64];
+            rand_bytes(&mut rng, &mut scratch);
+            let mut ymm0_3 = [[0u8; 32]; 4];
+            for y in &mut ymm0_3 {
+                rand_bytes(&mut rng, y);
+            }
+            let mut ymm15 = [0u8; 32];
+            rand_bytes(&mut rng, &mut ymm15);
+            SimdSemCase {
+                name,
+                inst_bytes,
+                gprs,
+                ptr_reg,
+                flags,
+                scratch,
+                ymm0_3,
+                ymm15,
+            }
+        };
+
+    let f_zero = ArchFlags {
+        cf: false,
+        pf: false,
+        af: false,
+        zf: false,
+        sf: false,
+        of: false,
+        df: false,
+    };
+    let f_cf = ArchFlags {
+        cf: true,
+        pf: false,
+        af: false,
+        zf: false,
+        sf: false,
+        of: false,
+        df: false,
+    };
+    let f_of = ArchFlags {
+        cf: false,
+        pf: false,
+        af: false,
+        zf: false,
+        sf: false,
+        of: true,
+        df: false,
+    };
+    let f_all = ArchFlags {
+        cf: true,
+        pf: true,
+        af: true,
+        zf: true,
+        sf: true,
+        of: true,
+        df: false,
+    };
+    let flags_set = [f_zero, f_cf, f_of, f_all];
+
+    // 1. BMI2 `MULX` (32/64-bit, reg & mem, `dst_hi == dst_lo`, dual-flag preservation)
+    let mulx_edges: &[(u64, u64)] = &[
+        (0, 0),
+        (1, 1),
+        (u64::MAX, u64::MAX),
+        (0x8000_0000_0000_0000, 2),
+        (0xffff_ffff, 0xffff_ffff),
+        (0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3211),
+        (0x0000_0001_0000_0000, 0x0000_0001_0000_0000),
+        (0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff),
+    ];
+    for &(rdx_v, src_v) in mulx_edges {
+        for &fl in &flags_set {
+            // mulx rax, rbx, rcx (W=1) & mulx eax, ebx, ecx (W=0)
+            for w in [0u8, 1u8] {
+                let mut c = make_case(
+                    format!("mulx_w{w}_rr_{rdx_v:#x}_{src_v:#x}"),
+                    enc_vex3(2, w, 3, 0, 3, 0xf6, &[0xc1]),
+                    None,
+                    fl,
+                );
+                c.gprs[2] = src_v;
+                c.gprs[3] = rdx_v;
+                cases.push(c);
+            }
+            // mulx rax, rax, rcx (dst_hi == dst_lo)
+            let mut cs = make_case(
+                format!("mulx_same_dst_{rdx_v:#x}_{src_v:#x}"),
+                enc_vex3(2, 1, 0, 0, 3, 0xf6, &[0xc1]),
+                None,
+                fl,
+            );
+            cs.gprs[2] = src_v;
+            cs.gprs[3] = rdx_v;
+            cases.push(cs);
+            // mulx rax, rbx, [rdi]
+            let mut cm = make_case(
+                format!("mulx_mem_{rdx_v:#x}"),
+                enc_vex3(2, 1, 3, 0, 3, 0xf6, &[0x07]),
+                Some((5, 0)),
+                fl,
+            );
+            cm.gprs[3] = rdx_v;
+            cm.scratch[0..8].copy_from_slice(&src_v.to_le_bytes());
+            cases.push(cm);
+        }
+    }
+
+    // 2. ADX `ADCX` & `ADOX` (32/64-bit, reg & mem, proving CF/OF independence!)
+    let adx_edges: &[(u64, u64)] = &[
+        (0, 0),
+        (u64::MAX, 0),
+        (u64::MAX, 1),
+        (u64::MAX, u64::MAX),
+        (0xffff_ffff, 1),
+        (0xffff_ffff, 0xffff_ffff),
+        (0x7fff_ffff_ffff_ffff, 1),
+        (0x8000_0000_0000_0000, 0x8000_0000_0000_0000),
+    ];
+    for &(a_v, b_v) in adx_edges {
+        for &fl in &flags_set {
+            for (name, pfx) in [("adcx", 0x66u8), ("adox", 0xf3u8)] {
+                for is_64 in [false, true] {
+                    let bytes = if is_64 {
+                        vec![pfx, 0x48, 0x0f, 0x38, 0xf6, 0xc3] // dst=rax, src=rbx
+                    } else {
+                        vec![pfx, 0x0f, 0x38, 0xf6, 0xc3]
+                    };
+                    let mut c = make_case(
+                        format!("{name}_64_{is_64}_{a_v:#x}_{b_v:#x}"),
+                        bytes,
+                        None,
+                        fl,
+                    );
+                    c.gprs[0] = a_v;
+                    c.gprs[1] = b_v;
+                    cases.push(c);
+                }
+                let mut cm = make_case(
+                    format!("{name}_mem_{a_v:#x}"),
+                    vec![pfx, 0x48, 0x0f, 0x38, 0xf6, 0x07],
+                    Some((5, 0)),
+                    fl,
+                );
+                cm.gprs[0] = a_v;
+                cm.scratch[0..8].copy_from_slice(&b_v.to_le_bytes());
+                cases.push(cm);
+            }
+        }
+    }
+
+    // 3. `PXOR` (SSE2 upper-128 preservation!), `VZEROUPPER`, `VZEROALL`
+    for i in 0..16usize {
+        cases.push(make_case(
+            format!("pxor_xmm0_xmm1_{i}"),
+            vec![0x66, 0x0f, 0xef, 0xc1],
+            None,
+            f_all,
+        ));
+        cases.push(make_case(
+            format!("pxor_xmm0_xmm0_{i}"),
+            vec![0x66, 0x0f, 0xef, 0xc0],
+            None,
+            f_cf,
+        ));
+        cases.push(make_case(
+            format!("vzeroupper_{i}"),
+            enc_vex2(0, 0, 0, 0x77, &[]),
+            None,
+            f_of,
+        ));
+        cases.push(make_case(
+            format!("vzeroall_{i}"),
+            enc_vex2(0, 1, 0, 0x77, &[]),
+            None,
+            f_all,
+        ));
+    }
+
+    // 4. Moves & Broadcasts (checking VEX.L=0 upper-128 zeroing!)
+    for l in [0u8, 1u8] {
+        for i in 0..12usize {
+            cases.push(make_case(
+                format!("vmovdqa_reg_l{l}_{i}"),
+                enc_vex2(0, l, 1, 0x6f, &[0xc1]),
+                None,
+                f_zero,
+            ));
+            cases.push(make_case(
+                format!("vmovdqu_reg_l{l}_{i}"),
+                enc_vex2(0, l, 2, 0x6f, &[0xc1]),
+                None,
+                f_zero,
+            ));
+            cases.push(make_case(
+                format!("vmovdqa_ld_l{l}_{i}"),
+                enc_vex2(0, l, 1, 0x6f, &[0x07]),
+                Some((5, 0)),
+                f_cf,
+            ));
+            cases.push(make_case(
+                format!("vmovdqu_ld_l{l}_{i}"),
+                enc_vex2(0, l, 2, 0x6f, &[0x07]),
+                Some((5, 0)),
+                f_of,
+            ));
+            cases.push(make_case(
+                format!("vmovdqa_st_l{l}_{i}"),
+                enc_vex2(0, l, 1, 0x7f, &[0x07]),
+                Some((5, 0)),
+                f_all,
+            ));
+            cases.push(make_case(
+                format!("vmovdqu_st_l{l}_{i}"),
+                enc_vex2(0, l, 2, 0x7f, &[0x07]),
+                Some((5, 0)),
+                f_zero,
+            ));
+            for (bn, bop) in [("b", 0x78u8), ("w", 0x79), ("d", 0x58), ("q", 0x59)] {
+                cases.push(make_case(
+                    format!("vpbroadcast{bn}_reg_l{l}_{i}"),
+                    enc_vex3(2, 0, 0, l, 1, bop, &[0xc1]),
+                    None,
+                    f_zero,
+                ));
+                cases.push(make_case(
+                    format!("vpbroadcast{bn}_mem_l{l}_{i}"),
+                    enc_vex3(2, 0, 0, l, 1, bop, &[0x07]),
+                    Some((5, 0)),
+                    f_zero,
+                ));
+            }
+        }
+    }
+    for i in 0..16usize {
+        cases.push(make_case(
+            format!("vmovd_to_r_{i}"),
+            enc_vex2(0, 0, 1, 0x6e, &[0xc0]),
+            None,
+            f_zero,
+        ));
+        cases.push(make_case(
+            format!("vmovd_to_m_{i}"),
+            enc_vex2(0, 0, 1, 0x6e, &[0x07]),
+            Some((5, 0)),
+            f_zero,
+        ));
+        cases.push(make_case(
+            format!("vmovd_from_r_{i}"),
+            enc_vex2(0, 0, 1, 0x7e, &[0xc0]),
+            None,
+            f_zero,
+        ));
+        cases.push(make_case(
+            format!("vmovd_from_m_{i}"),
+            enc_vex2(0, 0, 1, 0x7e, &[0x07]),
+            Some((5, 0)),
+            f_zero,
+        ));
+        cases.push(make_case(
+            format!("vmovq_to_r_{i}"),
+            enc_vex3(1, 1, 0, 0, 1, 0x6e, &[0xc0]),
+            None,
+            f_zero,
+        ));
+        cases.push(make_case(
+            format!("vmovq_to_m_f3_{i}"),
+            enc_vex2(0, 0, 2, 0x7e, &[0x07]),
+            Some((5, 0)),
+            f_zero,
+        ));
+        cases.push(make_case(
+            format!("vmovq_from_r_{i}"),
+            enc_vex3(1, 1, 0, 0, 1, 0x7e, &[0xc0]),
+            None,
+            f_zero,
+        ));
+        cases.push(make_case(
+            format!("vmovq_from_m_d6_{i}"),
+            enc_vex2(0, 0, 1, 0xd6, &[0x07]),
+            Some((5, 0)),
+            f_zero,
+        ));
+        cases.push(make_case(
+            format!("vbroadcasti128_{i}"),
+            enc_vex3(2, 0, 0, 1, 1, 0x5a, &[0x07]),
+            Some((5, 0)),
+            f_zero,
+        ));
+    }
+
+    // 5. All map1 66 ALU ops (128 & 256, reg & mem, plus self-op zero-idioms)
+    let map1_alu: &[(&str, u8)] = &[
+        ("vpunpcklbw", 0x60),
+        ("vpunpcklwd", 0x61),
+        ("vpunpckldq", 0x62),
+        ("vpcmpgtw", 0x65),
+        ("vpunpckhbw", 0x68),
+        ("vpunpckhwd", 0x69),
+        ("vpunpckhdq", 0x6a),
+        ("vpunpcklqdq", 0x6c),
+        ("vpunpckhqdq", 0x6d),
+        ("vpcmpeqb", 0x74),
+        ("vpcmpeqw", 0x75),
+        ("vpcmpeqd", 0x76),
+        ("vpaddq", 0xd4),
+        ("vpmullw", 0xd5),
+        ("vpand", 0xdb),
+        ("vpandn", 0xdf),
+        ("vpmulhuw", 0xe4),
+        ("vpmulhw", 0xe5),
+        ("vpor", 0xeb),
+        ("vpxor", 0xef),
+        ("vpmuludq", 0xf4),
+        ("vpsubb", 0xf8),
+        ("vpsubw", 0xf9),
+        ("vpsubd", 0xfa),
+        ("vpsubq", 0xfb),
+        ("vpaddb", 0xfc),
+        ("vpaddw", 0xfd),
+        ("vpaddd", 0xfe),
+    ];
+    for &(name, op) in map1_alu {
+        for l in [0u8, 1u8] {
+            for i in 0..8usize {
+                cases.push(make_case(
+                    format!("{name}_l{l}_rr_{i}"),
+                    enc_vex2(1, l, 1, op, &[0xc2]),
+                    None,
+                    f_cf,
+                ));
+                if i < 2 {
+                    cases.push(make_case(
+                        format!("{name}_l{l}_mem_{i}"),
+                        enc_vex2(1, l, 1, op, &[0x07]),
+                        Some((5, 0)),
+                        f_of,
+                    ));
+                }
+                if i == 0 {
+                    // Self-operand zero/identity idiom check
+                    cases.push(make_case(
+                        format!("{name}_l{l}_self"),
+                        enc_vex2(1, l, 1, op, &[0xc1]),
+                        None,
+                        f_all,
+                    ));
+                }
+            }
+        }
+    }
+
+    // 6. Map2 66: `VPSHUFB` (128/256 + high-bit zero mask), `VPERMD` (256), `VAESENC`/`VAESENCLAST` (128)
+    for l in [0u8, 1u8] {
+        for i in 0..24usize {
+            let mut c = make_case(
+                format!("vpshufb_l{l}_{i}"),
+                enc_vex3(2, 0, 1, l, 1, 0x00, &[0xc2]),
+                None,
+                f_zero,
+            );
+            if i == 0 {
+                // Force 0x80 high-bit zeroing lanes across ymm2
+                for b in (0..32).step_by(2) {
+                    c.ymm0_3[2][b] |= 0x80;
+                }
+            }
+            cases.push(c);
+        }
+    }
+    for i in 0..24usize {
+        cases.push(make_case(
+            format!("vpermd_{i}"),
+            enc_vex3(2, 0, 1, 1, 1, 0x36, &[0xc2]),
+            None,
+            f_zero,
+        ));
+        cases.push(make_case(
+            format!("vaesenc_rr_{i}"),
+            enc_vex3(2, 0, 1, 0, 1, 0xdc, &[0xc2]),
+            None,
+            f_zero,
+        ));
+        cases.push(make_case(
+            format!("vaesenclast_rr_{i}"),
+            enc_vex3(2, 0, 1, 0, 1, 0xdd, &[0xc2]),
+            None,
+            f_zero,
+        ));
+    }
+    for i in 0..6usize {
+        cases.push(make_case(
+            format!("vaesenc_mem_{i}"),
+            enc_vex3(2, 0, 1, 0, 1, 0xdc, &[0x07]),
+            Some((5, 0)),
+            f_zero,
+        ));
+        cases.push(make_case(
+            format!("vaesenclast_mem_{i}"),
+            enc_vex3(2, 0, 1, 0, 1, 0xdd, &[0x07]),
+            Some((5, 0)),
+            f_zero,
+        ));
+    }
+
+    // 7. Immediate shifts (all 10 variants, 128/256, boundary & out-of-range imm8)
+    let shifts: &[(&str, u8, u8, &[u8])] = &[
+        ("vpsrlw", 0x71, 2, &[0, 1, 7, 15, 16, 255]),
+        ("vpsraw", 0x71, 4, &[0, 1, 7, 15, 16, 255]),
+        ("vpsllw", 0x71, 6, &[0, 1, 7, 15, 16, 255]),
+        ("vpsrld", 0x72, 2, &[0, 1, 13, 31, 32, 255]),
+        ("vpsrad", 0x72, 4, &[0, 1, 13, 31, 32, 255]),
+        ("vpslld", 0x72, 6, &[0, 1, 13, 31, 32, 255]),
+        ("vpsrlq", 0x73, 2, &[0, 1, 19, 63, 64, 255]),
+        ("vpsllq", 0x73, 6, &[0, 1, 19, 63, 64, 255]),
+        ("vpsrldq", 0x73, 3, &[0, 1, 8, 15, 16, 255]),
+        ("vpslldq", 0x73, 7, &[0, 1, 8, 15, 16, 255]),
+    ];
+    for &(name, op, ext, imms) in shifts {
+        for l in [0u8, 1u8] {
+            for &imm in imms {
+                let modrm = 0xc0 | (ext << 3) | 1; // src = ymm1, dst = ymm0 (vvvv = 0)
+                let mut c = make_case(
+                    format!("{name}_l{l}_imm{imm}"),
+                    enc_vex2(0, l, 1, op, &[modrm, imm]),
+                    None,
+                    f_zero,
+                );
+                if name.starts_with("vpsra") {
+                    c.ymm0_3[1][3] |= 0x80; // negative lane sign-fill check
+                    c.ymm0_3[1][19] |= 0x80;
+                }
+                cases.push(c);
+            }
+        }
+    }
+
+    // 8. Immediate shuffles / permutes / AES keygen assist
+    for l in [0u8, 1u8] {
+        for &imm in &[0x00u8, 0x1b, 0x39, 0x4e, 0x93, 0xb1, 0xd8, 0xe4, 0xff] {
+            cases.push(make_case(
+                format!("vpshufd_l{l}_{imm:#x}"),
+                enc_vex2(0, l, 1, 0x70, &[0xc1, imm]),
+                None,
+                f_zero,
+            ));
+            cases.push(make_case(
+                format!("vpshuflw_l{l}_{imm:#x}"),
+                enc_vex2(0, l, 3, 0x70, &[0xc1, imm]),
+                None,
+                f_zero,
+            ));
+            cases.push(make_case(
+                format!("vpshufhw_l{l}_{imm:#x}"),
+                enc_vex2(0, l, 2, 0x70, &[0xc1, imm]),
+                None,
+                f_zero,
+            ));
+        }
+    }
+    for &imm in &[0x00u8, 0x1b, 0x39, 0x4e, 0x93, 0xb1, 0xd8, 0xe4, 0xff] {
+        cases.push(make_case(
+            format!("vpermq_{imm:#x}"),
+            enc_vex3(3, 1, 0, 1, 1, 0x00, &[0xc1, imm]),
+            None,
+            f_zero,
+        ));
+    }
+    for imm in [
+        0x01u8, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36, 0x6c, 0xd8,
+    ] {
+        cases.push(make_case(
+            format!("vaeskeygenassist_r_{imm:#x}"),
+            enc_vex3(3, 0, 0, 0, 1, 0xdf, &[0xc1, imm]),
+            None,
+            f_zero,
+        ));
+        cases.push(make_case(
+            format!("vaeskeygenassist_m_{imm:#x}"),
+            enc_vex3(3, 0, 0, 0, 1, 0xdf, &[0x07, imm]),
+            Some((5, 0)),
+            f_zero,
+        ));
+    }
+
+    // 9. `SimdBinImmOp` & `VEXTRACTI128` (`VPCLMULQDQ`, `VPALIGNR`, `VPERM2I128`, `VINSERTI128`, `VPBLENDD`, `VPBLENDW`)
+    for &imm in &[0x00u8, 0x01, 0x10, 0x11] {
+        for i in 0..8usize {
+            cases.push(make_case(
+                format!("vpclmulqdq_r_{imm:#x}_{i}"),
+                enc_vex3(3, 0, 1, 0, 1, 0x44, &[0xc2, imm]),
+                None,
+                f_zero,
+            ));
+            if i < 2 {
+                cases.push(make_case(
+                    format!("vpclmulqdq_m_{imm:#x}_{i}"),
+                    enc_vex3(3, 0, 1, 0, 1, 0x44, &[0x07, imm]),
+                    Some((5, 0)),
+                    f_zero,
+                ));
+            }
+        }
+    }
+    for l in [0u8, 1u8] {
+        for &imm in &[0u8, 1, 4, 8, 15, 16, 20, 31, 32, 255] {
+            cases.push(make_case(
+                format!("vpalignr_l{l}_{imm}"),
+                enc_vex3(3, 0, 1, l, 1, 0x0f, &[0xc2, imm]),
+                None,
+                f_zero,
+            ));
+        }
+        for &imm in &[0x00u8, 0x55, 0xaa, 0x0f, 0xf0, 0x3c, 0xc3, 0xff] {
+            cases.push(make_case(
+                format!("vpblendd_l{l}_{imm:#x}"),
+                enc_vex3(3, 0, 1, l, 1, 0x02, &[0xc2, imm]),
+                None,
+                f_zero,
+            ));
+            cases.push(make_case(
+                format!("vpblendw_l{l}_{imm:#x}"),
+                enc_vex3(3, 0, 1, l, 1, 0x0e, &[0xc2, imm]),
+                None,
+                f_zero,
+            ));
+        }
+    }
+    for &imm in &[
+        0x00u8, 0x01, 0x02, 0x03, 0x12, 0x20, 0x21, 0x30, 0x31, 0x08, 0x80, 0x88, 0x3f,
+    ] {
+        cases.push(make_case(
+            format!("vperm2i128_{imm:#x}"),
+            enc_vex3(3, 0, 1, 1, 1, 0x46, &[0xc2, imm]),
+            None,
+            f_zero,
+        ));
+    }
+    for &imm in &[0u8, 1, 2, 3, 0xfe, 0xff] {
+        cases.push(make_case(
+            format!("vinserti128_r_{imm:#x}"),
+            enc_vex3(3, 0, 1, 1, 1, 0x38, &[0xc2, imm]),
+            None,
+            f_zero,
+        ));
+        cases.push(make_case(
+            format!("vinserti128_m_{imm:#x}"),
+            enc_vex3(3, 0, 1, 1, 1, 0x38, &[0x07, imm]),
+            Some((5, 0)),
+            f_zero,
+        ));
+        cases.push(make_case(
+            format!("vextracti128_r_{imm:#x}"),
+            enc_vex3(3, 0, 0, 1, 1, 0x39, &[0xc1, imm]),
+            None,
+            f_zero,
+        ));
+        cases.push(make_case(
+            format!("vextracti128_m_{imm:#x}"),
+            enc_vex3(3, 0, 0, 1, 1, 0x39, &[0x07, imm]),
+            Some((5, 0)),
+            f_zero,
+        ));
+    }
+
+    // 10. Extra deterministic fuzz sweep across VEX ALU / shifts / shuffles / crypto to clear 1,500+ vectors cleanly
+    let mut fuzz_rng = SplitMix64(0x5349_4d44_4655_5a5a);
+    let extra_ops: &[u8] = &[
+        0xef, 0xdb, 0xdf, 0xeb, 0xfc, 0xfd, 0xfe, 0xd4, 0xf8, 0xf9, 0xfa, 0xfb, 0xd5, 0xe4, 0xe5,
+        0xf4, 0x65, 0x74, 0x75, 0x76,
+    ];
+    for i in 0..420usize {
+        let pick = i % 6;
+        let l = (i as u8) & 1;
+        let c = match pick {
+            0 => {
+                let op = extra_ops[(fuzz_rng.next_u64() as usize) % extra_ops.len()];
+                make_case(
+                    format!("fuzz_alu_{i}"),
+                    enc_vex2(1, l, 1, op, &[0xc2]),
+                    None,
+                    flags_set[i % 4],
+                )
+            }
+            1 => make_case(
+                format!("fuzz_vpshufb_{i}"),
+                enc_vex3(2, 0, 1, l, 1, 0x00, &[0xc2]),
+                None,
+                f_zero,
+            ),
+            2 => make_case(
+                format!("fuzz_vaesenc_{i}"),
+                enc_vex3(2, 0, 1, 0, 1, 0xdc, &[0xc2]),
+                None,
+                f_zero,
+            ),
+            3 => {
+                let imm = fuzz_rng.next_u64() as u8;
+                make_case(
+                    format!("fuzz_vpclmul_{i}"),
+                    enc_vex3(3, 0, 1, 0, 1, 0x44, &[0xc2, imm & 0x11]),
+                    None,
+                    f_zero,
+                )
+            }
+            4 => {
+                let imm = fuzz_rng.next_u64() as u8;
+                make_case(
+                    format!("fuzz_vpalignr_{i}"),
+                    enc_vex3(3, 0, 1, l, 1, 0x0f, &[0xc2, imm & 0x3f]),
+                    None,
+                    f_zero,
+                )
+            }
+            _ => {
+                let imm = fuzz_rng.next_u64() as u8;
+                make_case(
+                    format!("fuzz_vpshufd_{i}"),
+                    enc_vex2(0, l, 1, 0x70, &[0xc1, imm]),
+                    None,
+                    f_zero,
+                )
+            }
+        };
+        cases.push(c);
+    }
+
+    cases
+}
+
+#[cfg(test)]
+fn build_simd_qemu_harness_efi(cases: &[SimdSemCase]) -> Vec<u8> {
+    const TEXT_RVA: u32 = 0x1000;
+    const TEXT_SIZE: usize = 0x10000; // 64 KiB plenty for loop + stubs!
+    let data_rva: u32 = TEXT_RVA + (TEXT_SIZE as u32);
+    // Input record layout (288 B, 32-byte aligned):
+    //   +0x000: stub_off (u32), ptr_reg (u8), ptr_off (u8), pad (u16)
+    //   +0x008..+0x038: gprs[0..6] (rax, rbx, rcx, rdx, rsi, rdi)
+    //   +0x038..+0x040: rflags (u64)
+    //   +0x040..+0x080: scratch[64]
+    //   +0x080..+0x100: ymm0..ymm3 (4 * 32 = 128 B)
+    //   +0x100..+0x120: ymm15 (32 B)
+    const REC_IN_SIZE: usize = 288;
+    let table_size_aligned = ((cases.len() * REC_IN_SIZE) + 0xfff) & !0xfff;
+    let data_size: usize = 0x1000 + table_size_aligned;
+    let reloc_rva: u32 = data_rva + (data_size as u32);
+    const RELOC_SIZE: usize = 0x1000;
+    let image_size: u32 = reloc_rva + (RELOC_SIZE as u32);
+
+    // Fixed `.data` header (32-byte aligned):
+    let scratch_rva: u32 = data_rva; // 64 B aligned
+    let out_rva: u32 = data_rva + 0x080; // 280 B output record (regs 48 + rflags 8 + scratch 64 + ymm0..3 128 + ymm15 32)
+    let saved_rsp_rva: u32 = data_rva + 0x200;
+    let saved_idx_rva: u32 = data_rva + 0x208;
+    let saved_ptr_rva: u32 = data_rva + 0x210;
+    let cur_stub_rva: u32 = data_rva + 0x218;
+    let mxcsr_rva: u32 = data_rva + 0x220;
+    let stubs_base_rva: u32 = TEXT_RVA + 0x1000;
+    let table_rva: u32 = data_rva + 0x1000;
+
+    // Deduplicate instruction stubs inside `.text` starting at `stubs_base_rva` (offset 0x1000).
+    let mut stub_map: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
+    let mut stubs_buf: Vec<u8> = Vec::new();
+    let mut case_stub_offs: Vec<u32> = Vec::with_capacity(cases.len());
+    for tc in cases {
+        let off = *stub_map.entry(tc.inst_bytes.clone()).or_insert_with(|| {
+            let o = stubs_buf.len() as u32;
+            stubs_buf.extend_from_slice(&tc.inst_bytes);
+            stubs_buf.push(0xc3); // ret
+            o
+        });
+        case_stub_offs.push(off);
+    }
+    assert!(
+        0x1000 + stubs_buf.len() <= TEXT_SIZE,
+        "SIMD stubs overflow TEXT_SIZE"
+    );
+
+    let mut text: Vec<u8> = Vec::with_capacity(TEXT_SIZE);
+    text.extend_from_slice(&[0xe9, 0, 0, 0, 0]); // jmp entry
+
+    // putc_al
+    let putc_rva = TEXT_RVA + (text.len() as u32);
+    text.extend_from_slice(&[
+        0x88, 0xc4, 0xba, 0xfd, 0x03, 0x00, 0x00, 0xec, 0xa8, 0x20, 0x74, 0xfb, 0x88, 0xe0, 0xba,
+        0xf8, 0x03, 0x00, 0x00, 0xee, 0xc3,
+    ]);
+
+    // dump_hex (RSI = ptr, RCX = len)
+    let dump_hex_rva = TEXT_RVA + (text.len() as u32);
+    let loop_top = text.len();
+    text.extend_from_slice(&[0x48, 0x85, 0xc9]);
+    let jz_nl = text.len();
+    text.extend_from_slice(&[0x74, 0x00]);
+    text.extend_from_slice(&[
+        0x0f, 0xb6, 0x1e, 0x89, 0xd8, 0xc0, 0xe8, 0x04, 0x3c, 0x0a, 0x72, 0x02, 0x04, 0x27, 0x04,
+        0x30,
+    ]);
+    emit_call_rel32(&mut text, TEXT_RVA, putc_rva);
+    text.extend_from_slice(&[
+        0x89, 0xd8, 0x24, 0x0f, 0x3c, 0x0a, 0x72, 0x02, 0x04, 0x27, 0x04, 0x30,
+    ]);
+    emit_call_rel32(&mut text, TEXT_RVA, putc_rva);
+    text.extend_from_slice(&[0x48, 0xff, 0xc6, 0x48, 0xff, 0xc9]);
+    let jb_disp = (loop_top as isize - (text.len() as isize + 2)) as i8;
+    text.extend_from_slice(&[0xeb, jb_disp as u8]);
+    let nl = text.len();
+    text[jz_nl + 1] = (nl - (jz_nl + 2)) as u8;
+    text.extend_from_slice(&[0xb0, b'\n']);
+    emit_call_rel32(&mut text, TEXT_RVA, putc_rva);
+    text.push(0xc3);
+
+    // Entry point
+    let entry_off = text.len();
+    text[1..5].copy_from_slice(&((entry_off as i32) - 5).to_le_bytes());
+    text.push(0xfa); // cli
+    text.push(0xfc); // cld
+    emit_mov_to_rip_mem(&mut text, TEXT_RVA, 4, saved_rsp_rva);
+
+    // Enable SSE2 + OSFXSR + OSXMMEXCPT + OSXSAVE + LDMXCSR 0x1F80 + XCR0[2:1]=0b11
+    text.extend_from_slice(&[
+        0x0f, 0x20, 0xc0, // mov rax, cr0
+        0x48, 0x83, 0xe0, 0xfb, // and rax, -5 (clear EM)
+        0x48, 0x83, 0xc8, 0x02, // or rax, 2 (set MP)
+        0x0f, 0x22, 0xc0, // mov cr0, rax
+        0x0f, 0x20, 0xe0, // mov rax, cr4
+        0x48, 0x0d, 0x00, 0x06, 0x04, 0x00, // or rax, (1<<9)|(1<<10)|(1<<18)
+        0x0f, 0x22, 0xe0, // mov cr4, rax
+    ]);
+    // ldmxcsr [rip + mxcsr_rva]
+    let ldmx_disp = (mxcsr_rva as i32) - ((TEXT_RVA as i32) + (text.len() as i32) + 7);
+    text.extend_from_slice(&[0x0f, 0xae, 0x15]);
+    text.extend_from_slice(&ldmx_disp.to_le_bytes());
+    text.extend_from_slice(&[
+        0x31, 0xc9, // xor ecx, ecx
+        0x0f, 0x01, 0xd0, // xgetbv
+        0x83, 0xc8, 0x06, // or eax, 6
+        0x0f, 0x01, 0xd1, // xsetbv
+    ]);
+
+    // Emit `BASE <scratch_ptr>\n`
+    for &ch in b"BASE " {
+        text.extend_from_slice(&[0xb0, ch]);
+        emit_call_rel32(&mut text, TEXT_RVA, putc_rva);
+    }
+    emit_lea_rip(&mut text, TEXT_RVA, 0, scratch_rva);
+    emit_mov_to_rip_mem(&mut text, TEXT_RVA, 0, out_rva);
+    emit_lea_rip(&mut text, TEXT_RVA, 6, out_rva);
+    emit_movabs(&mut text, 1, 8);
+    emit_call_rel32(&mut text, TEXT_RVA, dump_hex_rva);
+
+    // Initialize loop state: idx = 0, ptr = table_rva
+    emit_movabs(&mut text, 0, 0);
+    emit_mov_to_rip_mem(&mut text, TEXT_RVA, 0, saved_idx_rva);
+    emit_lea_rip(&mut text, TEXT_RVA, 0, table_rva);
+    emit_mov_to_rip_mem(&mut text, TEXT_RVA, 0, saved_ptr_rva);
+
+    let main_loop_rva = TEXT_RVA + (text.len() as u32);
+    emit_mov_from_rip_mem(&mut text, TEXT_RVA, 0, saved_idx_rva);
+    emit_movabs(&mut text, 1, cases.len() as u64);
+    text.extend_from_slice(&[0x48, 0x39, 0xc8]); // cmp rax, rcx
+    let jge_done_pos = text.len();
+    text.extend_from_slice(&[0x0f, 0x8d, 0, 0, 0, 0]); // jge .done
+
+    // Load `r14 = cur_input_ptr`, compute `cur_stub_rva = stubs_base + *(u32*)(r14+0)`
+    emit_mov_from_rip_mem(&mut text, TEXT_RVA, 14, saved_ptr_rva);
+    text.extend_from_slice(&[0x41, 0x8b, 0x06]); // mov eax, [r14]
+    emit_lea_rip(&mut text, TEXT_RVA, 1, stubs_base_rva);
+    text.extend_from_slice(&[0x48, 0x01, 0xc8]); // add rax, rcx
+    emit_mov_to_rip_mem(&mut text, TEXT_RVA, 0, cur_stub_rva);
+
+    // Copy scratch[0..64] from [r14 + 0x40] into aligned scratch_rva
+    text.extend_from_slice(&[0x49, 0x8d, 0x76, 0x40]); // lea rsi, [r14 + 0x40]
+    emit_lea_rip(&mut text, TEXT_RVA, 7, scratch_rva);
+    emit_movabs(&mut text, 1, 8);
+    text.extend_from_slice(&[0xfc, 0xf3, 0x48, 0xa5]); // cld; rep movsq
+
+    // Load ymm0..3 from [r14 + 0x80..0x100] and ymm15 from [r14 + 0x100..0x120]
+    for r in 0u8..4 {
+        let off = 0x80u32 + (r as u32) * 32;
+        text.extend_from_slice(&[0xc4, 0xc1, 0x7e, 0x6f, 0x86 | (r << 3)]); // vmovdqu ymm{r}, [r14 + disp32]
+        text.extend_from_slice(&off.to_le_bytes());
+    }
+    text.extend_from_slice(&[0xc4, 0x41, 0x7e, 0x6f, 0xbe]); // vmovdqu ymm15, [r14 + 0x100]
+    text.extend_from_slice(&0x100u32.to_le_bytes());
+
+    // Load rflags from [r14 + 0x38]
+    emit_mov_from_rip_mem(&mut text, TEXT_RVA, 4, saved_rsp_rva);
+    text.extend_from_slice(&[0x49, 0x8b, 0x46, 0x38, 0x50, 0x9d]); // mov rax, [r14+0x38]; push rax; popfq
+
+    // Load gprs rax..rdi (0..6) from [r14 + 8..0x38]; note rdi (5) loaded last!
+    // If ptr_reg (`byte [r14+4]`) < 6, replace that GPR with `scratch_base + byte [r14+5]`.
+    text.extend_from_slice(&[
+        0x49, 0x8b, 0x46, 0x08, // mov rax, [r14+0x08]
+        0x49, 0x8b, 0x5e, 0x10, // mov rbx, [r14+0x10]
+        0x49, 0x8b, 0x4e, 0x18, // mov rcx, [r14+0x18]
+        0x49, 0x8b, 0x56, 0x20, // mov rdx, [r14+0x20]
+        0x49, 0x8b, 0x76, 0x28, // mov rsi, [r14+0x28]
+        0x49, 0x8b, 0x7e, 0x30, // mov rdi, [r14+0x30]
+        0x45, 0x0f, 0xb6, 0x7e, 0x04, // movzx r15d, byte [r14+4]
+        0x41, 0x83, 0xff, 0x05, // cmp r15d, 5
+    ]);
+    let jne_no_ptr_pos = text.len();
+    text.extend_from_slice(&[0x75, 0x00]); // jne .no_ptr (patched)
+    emit_lea_rip(&mut text, TEXT_RVA, 7, scratch_rva);
+    let no_ptr_pos = text.len();
+    text[jne_no_ptr_pos + 1] = (no_ptr_pos - (jne_no_ptr_pos + 2)) as u8;
+    // Note: `cmp r15d, 5` above modified flags, so always reload rflags + rax here!
+    text.extend_from_slice(&[0x49, 0x8b, 0x46, 0x38, 0x50, 0x9d]); // reload rflags
+    text.extend_from_slice(&[0x49, 0x8b, 0x46, 0x08]); // reload rax
+    // Call stub (`call [rip + cur_stub_rva]`)
+    let call_disp = (cur_stub_rva as i32) - ((TEXT_RVA as i32) + (text.len() as i32) + 6);
+    text.extend_from_slice(&[0xff, 0x15]);
+    text.extend_from_slice(&call_disp.to_le_bytes());
+
+    // Save rax, rbx, rcx, rdx, rsi, rdi into out_rva + 0..48 (flags untouched!)
+    for (i, &r) in [0u8, 3, 1, 2, 6, 7].iter().enumerate() {
+        emit_mov_to_rip_mem(&mut text, TEXT_RVA, r, out_rva + (i as u32) * 8);
+    }
+    emit_mov_from_rip_mem(&mut text, TEXT_RVA, 4, saved_rsp_rva);
+    text.extend_from_slice(&[0x9c, 0x58, 0xfc]); // pushfq; pop rax; cld
+    emit_mov_to_rip_mem(&mut text, TEXT_RVA, 0, out_rva + 48);
+
+    // Save scratch[0..64] -> out_rva + 56
+    emit_lea_rip(&mut text, TEXT_RVA, 6, scratch_rva);
+    emit_lea_rip(&mut text, TEXT_RVA, 7, out_rva + 56);
+    emit_movabs(&mut text, 1, 8);
+    text.extend_from_slice(&[0xf3, 0x48, 0xa5]);
+
+    // Save ymm0..3 -> out_rva + 120..248, ymm15 -> out_rva + 248..280
+    emit_lea_rip(&mut text, TEXT_RVA, 7, out_rva + 120);
+    for r in 0u8..4 {
+        text.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x47 | (r << 3), (r * 32)]); // vmovdqu [rdi + r*32], ymm{r}
+    }
+    text.extend_from_slice(&[0xc5, 0x7e, 0x7f, 0xbf]); // vmovdqu [rdi + 128], ymm15
+    text.extend_from_slice(&128u32.to_le_bytes());
+
+    // Emit `TC <280 B hex>\n`
+    for &ch in b"TC " {
+        text.extend_from_slice(&[0xb0, ch]);
+        emit_call_rel32(&mut text, TEXT_RVA, putc_rva);
+    }
+    emit_lea_rip(&mut text, TEXT_RVA, 6, out_rva);
+    emit_movabs(&mut text, 1, 280);
+    emit_call_rel32(&mut text, TEXT_RVA, dump_hex_rva);
+
+    // Advance idx & ptr, loop back
+    emit_mov_from_rip_mem(&mut text, TEXT_RVA, 0, saved_idx_rva);
+    text.extend_from_slice(&[0x48, 0xff, 0xc0]); // inc rax
+    emit_mov_to_rip_mem(&mut text, TEXT_RVA, 0, saved_idx_rva);
+    emit_mov_from_rip_mem(&mut text, TEXT_RVA, 0, saved_ptr_rva);
+    text.extend_from_slice(&[0x48, 0x05]);
+    text.extend_from_slice(&(REC_IN_SIZE as u32).to_le_bytes());
+    emit_mov_to_rip_mem(&mut text, TEXT_RVA, 0, saved_ptr_rva);
+    let back_disp = (main_loop_rva as i32) - ((TEXT_RVA as i32) + (text.len() as i32) + 5);
+    text.push(0xe9);
+    text.extend_from_slice(&back_disp.to_le_bytes());
+
+    let done_pos = text.len();
+    let jge_disp = (done_pos as i32) - ((jge_done_pos + 6) as i32);
+    text[jge_done_pos + 2..jge_done_pos + 6].copy_from_slice(&jge_disp.to_le_bytes());
+
+    for &ch in b"DONE\n" {
+        text.extend_from_slice(&[0xb0, ch]);
+        emit_call_rel32(&mut text, TEXT_RVA, putc_rva);
+    }
+    text.extend_from_slice(&[0xb0, 0x10, 0xe6, 0xf4, 0xf4]);
+    assert!(
+        text.len() <= 0x1000,
+        "SIMD harness loop ({}) exceeded 0x1000",
+        text.len()
+    );
+
+    // Build PE32+ image
+    let hdr_size = 0x400usize;
+    let total_file_size = hdr_size + TEXT_SIZE + data_size + RELOC_SIZE;
+    let mut pe = vec![0u8; total_file_size];
+    pe[0..2].copy_from_slice(b"MZ");
+    pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    let coff = 0x84usize;
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    pe[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+    pe[coff + 2..coff + 4].copy_from_slice(&3u16.to_le_bytes());
+    pe[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+    pe[coff + 18..coff + 20].copy_from_slice(&0x0022u16.to_le_bytes());
+    let opt = coff + 20;
+    pe[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes());
+    pe[opt + 4..opt + 8].copy_from_slice(&(TEXT_SIZE as u32).to_le_bytes());
+    pe[opt + 8..opt + 12].copy_from_slice(&((data_size + RELOC_SIZE) as u32).to_le_bytes());
+    pe[opt + 16..opt + 20].copy_from_slice(&TEXT_RVA.to_le_bytes());
+    pe[opt + 20..opt + 24].copy_from_slice(&TEXT_RVA.to_le_bytes());
+    pe[opt + 24..opt + 32].copy_from_slice(&0x0000_0001_4000_0000u64.to_le_bytes());
+    pe[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+    pe[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+    pe[opt + 56..opt + 60].copy_from_slice(&image_size.to_le_bytes());
+    pe[opt + 60..opt + 64].copy_from_slice(&(hdr_size as u32).to_le_bytes());
+    pe[opt + 68..opt + 70].copy_from_slice(&10u16.to_le_bytes());
+    pe[opt + 72..opt + 80].copy_from_slice(&0x100000u64.to_le_bytes());
+    pe[opt + 80..opt + 88].copy_from_slice(&0x10000u64.to_le_bytes());
+    pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+    let reloc_dd = opt + 112 + 5 * 8;
+    pe[reloc_dd..reloc_dd + 4].copy_from_slice(&reloc_rva.to_le_bytes());
+    pe[reloc_dd + 4..reloc_dd + 8].copy_from_slice(&8u32.to_le_bytes());
+
+    let write_sec = |buf: &mut [u8],
+                     idx: usize,
+                     name: &[u8; 8],
+                     vsize: u32,
+                     vaddr: u32,
+                     rsize: u32,
+                     rptr: u32,
+                     chars: u32| {
+        let sh = opt + 240 + idx * 40;
+        buf[sh..sh + 8].copy_from_slice(name);
+        buf[sh + 8..sh + 12].copy_from_slice(&vsize.to_le_bytes());
+        buf[sh + 12..sh + 16].copy_from_slice(&vaddr.to_le_bytes());
+        buf[sh + 16..sh + 20].copy_from_slice(&rsize.to_le_bytes());
+        buf[sh + 20..sh + 24].copy_from_slice(&rptr.to_le_bytes());
+        buf[sh + 36..sh + 40].copy_from_slice(&chars.to_le_bytes());
+    };
+    let text_fo = hdr_size;
+    let data_fo = text_fo + TEXT_SIZE;
+    let reloc_fo = data_fo + data_size;
+    write_sec(
+        &mut pe,
+        0,
+        b".text\0\0\0",
+        TEXT_SIZE as u32,
+        TEXT_RVA,
+        TEXT_SIZE as u32,
+        text_fo as u32,
+        0x6000_0020,
+    );
+    write_sec(
+        &mut pe,
+        1,
+        b".data\0\0\0",
+        data_size as u32,
+        data_rva,
+        data_size as u32,
+        data_fo as u32,
+        0xc000_0040,
+    );
+    write_sec(
+        &mut pe,
+        2,
+        b".reloc\0\0",
+        RELOC_SIZE as u32,
+        reloc_rva,
+        RELOC_SIZE as u32,
+        reloc_fo as u32,
+        0x4200_0040,
+    );
+
+    pe[text_fo..text_fo + text.len()].copy_from_slice(&text);
+    pe[text_fo + 0x1000..text_fo + 0x1000 + stubs_buf.len()].copy_from_slice(&stubs_buf);
+    // Write `0x1F80u32` MXCSR default at `mxcsr_rva`
+    pe[data_fo + 0x220..data_fo + 0x224].copy_from_slice(&0x1f80u32.to_le_bytes());
+    // Write table records
+    for (idx, tc) in cases.iter().enumerate() {
+        let base = data_fo + 0x1000 + idx * REC_IN_SIZE;
+        pe[base..base + 4].copy_from_slice(&case_stub_offs[idx].to_le_bytes());
+        let (pr, po) = match tc.ptr_reg {
+            Some((r, o)) => (r, o as u8),
+            None => (0xff, 0),
+        };
+        pe[base + 4] = pr;
+        pe[base + 5] = po;
+        for g in 0..6 {
+            pe[base + 8 + g * 8..base + 16 + g * 8].copy_from_slice(&tc.gprs[g].to_le_bytes());
+        }
+        pe[base + 56..base + 64].copy_from_slice(&pack_arch_flags(tc.flags).to_le_bytes());
+        pe[base + 64..base + 128].copy_from_slice(&tc.scratch);
+        for y in 0..4 {
+            pe[base + 128 + y * 32..base + 160 + y * 32].copy_from_slice(&tc.ymm0_3[y]);
+        }
+        pe[base + 256..base + 288].copy_from_slice(&tc.ymm15);
+    }
+    pe[reloc_fo..reloc_fo + 4].copy_from_slice(&TEXT_RVA.to_le_bytes());
+    pe[reloc_fo + 4..reloc_fo + 8].copy_from_slice(&8u32.to_le_bytes());
+    pe
+}
+
+/// Runs 1,500+ BMI2/ADX & VEX 128/256-bit SIMD differential vectors on QEMU `-cpu Broadwell`
+/// (with `OSFXSR`, `OSXMMEXCPT`, `OSXSAVE`, `LDMXCSR 0x1F80`, `XCR0[2:1]=0b11`) and compares
+/// GPRs, defined `RFLAGS`, 64-byte aligned scratch memory, `YMM0..YMM3`, and `YMM15`
+/// byte-for-byte against `uws_x86_ct::concrete::verifier::step_inst_ct_exec`.
+#[cfg(test)]
+pub fn verify_simd_semantics_against_qemu() -> Result<usize> {
+    let cases = build_simd_qemu_test_cases();
+    assert!(
+        cases.len() >= 1_500,
+        "expected >=1,500 SIMD vectors, got {}",
+        cases.len()
+    );
+    for tc in &cases {
+        let (_, dec_len) = decode_x86_64(&tc.inst_bytes, 0, 0x1000).ok_or_else(|| {
+            format!(
+                "pre-flight decode_x86_64 rejected SIMD case `{}` ({:02x?})",
+                tc.name, tc.inst_bytes
+            )
+        })?;
+        if dec_len != tc.inst_bytes.len() {
+            return Err(format!(
+                "SIMD decode length mismatch on `{}`: got {dec_len}, expected {}",
+                tc.name,
+                tc.inst_bytes.len()
+            ));
+        }
+    }
+
+    let efi_bytes = build_simd_qemu_harness_efi(&cases);
+    let work_dir = build_dir().join("simd-sem-check");
+    fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+    let disk_raw = work_dir.join("simd-disk.raw");
+    let log_path = work_dir.join("simd-qemu.log");
+    write_gpt_fat16_disk(&disk_raw, &efi_bytes)?;
+
+    let mut cmd = qemu_base_command(&disk_raw, "user,id=n0")?;
+    let log_file = fs::File::create(&log_path).map_err(|e| e.to_string())?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(log_file.try_clone().map_err(|e| e.to_string())?)
+        .stderr(log_file)
+        .spawn()
+        .map_err(|e| format!("spawn qemu for SIMD semantics check: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            break Some(s);
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let output = fs::read_to_string(&log_path).unwrap_or_default();
+    match status {
+        Some(s) if s.code() == Some(QEMU_SUCCESS_STATUS) => {}
+        other => {
+            return Err(format!(
+                "QEMU SIMD semantics harness failed ({other:?}); log at {}",
+                log_path.display()
+            ));
+        }
+    }
+
+    let mut scratch_base_opt: Option<u64> = None;
+    let mut records: Vec<Vec<u8>> = Vec::with_capacity(cases.len());
+    let mut saw_done = false;
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r').trim();
+        if let Some(rest) = line.strip_prefix("BASE ") {
+            let raw = decode_hex_exact(rest, 8)?;
+            scratch_base_opt = Some(u64::from_le_bytes(raw.try_into().unwrap()));
+        } else if let Some(rest) = line.strip_prefix("TC ") {
+            records.push(decode_hex_exact(rest, 280)?);
+        } else if line == "DONE" {
+            saw_done = true;
+        }
+    }
+    let scratch_base = scratch_base_opt.ok_or("missing `BASE` in QEMU SIMD harness")?;
+    if !saw_done || records.len() != cases.len() {
+        return Err(format!(
+            "incomplete QEMU SIMD output: saw_done={saw_done}, got {} for {}",
+            records.len(),
+            cases.len()
+        ));
+    }
+
+    const GPR_MAP: [usize; 6] = [0, 3, 1, 2, 6, 7]; // rax, rbx, rcx, rdx, rsi, rdi
+    let empty_rdata: [u8; 0] = [];
+    for (tc, qrec) in cases.iter().zip(records.iter()) {
+        let (inst, dec_len) = decode_x86_64(&tc.inst_bytes, 0, 0x1000).unwrap();
+        let mut regs = [SecByte::Public(0); 128];
+        for (gi, &xreg) in GPR_MAP.iter().enumerate() {
+            let val = if tc.ptr_reg == Some((gi as u8, 0)) {
+                scratch_base
+            } else {
+                tc.gprs[gi]
+            };
+            let bs = val.to_le_bytes();
+            for b in 0..8 {
+                regs[xreg * 8 + b] = SecByte::Public(bs[b]);
+            }
+        }
+        let mut ymm = [SecByte::Public(0xa5); 512];
+        for r in 0..4 {
+            for b in 0..32 {
+                ymm[r * 32 + b] = SecByte::Public(tc.ymm0_3[r][b]);
+            }
+        }
+        for b in 0..32 {
+            ymm[15 * 32 + b] = SecByte::Public(tc.ymm15[b]);
+        }
+        let mut cpu = RelCpu {
+            regs,
+            ymm,
+            flags: RelFlags {
+                cf: SecBit::Public(tc.flags.cf),
+                pf: SecBit::Public(tc.flags.pf),
+                af: SecBit::Public(tc.flags.af),
+                zf: SecBit::Public(tc.flags.zf),
+                sf: SecBit::Public(tc.flags.sf),
+                of: SecBit::Public(tc.flags.of),
+                df: SecBit::Public(tc.flags.df),
+            },
+            rip: 0x1000,
+        };
+        let mut stack = vec![SecByte::Public(0); 64];
+        let mut arena: Vec<SecByte> = tc.scratch.iter().map(|&b| SecByte::Public(b)).collect();
+        let stack_perm = [3u8; 64];
+        let arena_perm = [3u8; 64];
+        let layout = MemLayout {
+            rdata_base: 0x2000_0000,
+            rdata: &empty_rdata,
+            extra_pub_base: 0,
+            extra_pub: &[],
+            stack_base: 0x1000_0000,
+            stack_perm: &stack_perm,
+            arena_base: scratch_base,
+            arena_perm: &arena_perm,
+        };
+        step_inst_ct_exec(&mut cpu, &layout, &mut stack, &mut arena, inst, dec_len).map_err(
+            |e| {
+                format!(
+                    "step_inst_ct_exec failed on SIMD case `{}` ({inst:?}): {e:?}",
+                    tc.name
+                )
+            },
+        )?;
+
+        for (gi, &xreg) in GPR_MAP.iter().enumerate() {
+            let mut got = [0u8; 8];
+            for (b, slot) in got.iter_mut().enumerate() {
+                *slot = match cpu.regs[xreg * 8 + b] {
+                    SecByte::Public(v) => v,
+                    other => return Err(format!("{}: gpr {xreg}[{b}] became {other:?}", tc.name)),
+                };
+            }
+            let exp = &qrec[gi * 8..gi * 8 + 8];
+            if got != exp {
+                return Err(format!(
+                    "{}: gpr {xreg} mismatch: model={:02x?} qemu={:02x?}",
+                    tc.name, got, exp
+                ));
+            }
+        }
+        let qf = unpack_arch_flags(u64::from_le_bytes(qrec[48..56].try_into().unwrap()));
+        for (fname, mbit, qbit) in [
+            ("cf", cpu.flags.cf, qf.cf),
+            ("pf", cpu.flags.pf, qf.pf),
+            ("af", cpu.flags.af, qf.af),
+            ("zf", cpu.flags.zf, qf.zf),
+            ("sf", cpu.flags.sf, qf.sf),
+            ("of", cpu.flags.of, qf.of),
+            ("df", cpu.flags.df, qf.df),
+        ] {
+            if let SecBit::Public(mb) = mbit
+                && mb != qbit
+            {
+                return Err(format!(
+                    "{}: flag {fname} mismatch: model={mb} qemu={qbit}",
+                    tc.name
+                ));
+            }
+        }
+        for i in 0..64 {
+            let mb = match arena[i] {
+                SecByte::Public(v) => v,
+                other => return Err(format!("{}: mem[{i}] became {other:?}", tc.name)),
+            };
+            if mb != qrec[56 + i] {
+                return Err(format!(
+                    "{}: mem[{i}] mismatch: model={mb:#04x} qemu={:#04x}",
+                    tc.name,
+                    qrec[56 + i]
+                ));
+            }
+        }
+        for r in 0..4 {
+            for b in 0..32 {
+                let mb = match cpu.ymm[r * 32 + b] {
+                    SecByte::Public(v) => v,
+                    other => return Err(format!("{}: ymm{r}[{b}] became {other:?}", tc.name)),
+                };
+                let qb = qrec[120 + r * 32 + b];
+                if mb != qb {
+                    return Err(format!(
+                        "{}: ymm{r}[{b}] mismatch: model={mb:#04x} qemu={qb:#04x}",
+                        tc.name
+                    ));
+                }
+            }
+        }
+        for b in 0..32 {
+            let mb = match cpu.ymm[15 * 32 + b] {
+                SecByte::Public(v) => v,
+                other => return Err(format!("{}: ymm15[{b}] became {other:?}", tc.name)),
+            };
+            let qb = qrec[248 + b];
+            if mb != qb {
+                return Err(format!(
+                    "{}: ymm15[{b}] mismatch: model={mb:#04x} qemu={qb:#04x}",
+                    tc.name
+                ));
+            }
+        }
+    }
+
+    eprintln!(
+        "xtask: PASS: QEMU Broadwell TCG SIMD/BMI2/ADX differential check verified {} vectors (GPR/flags/mem/YMM0..3/YMM15)",
+        cases.len(),
+    );
+    Ok(cases.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4596,5 +6352,12 @@ mod tests {
         assert!(stats.total_cases >= 12_000);
         assert!(stats.accepted_cases > 1_000);
         assert!(stats.rejected_cases > 1_000);
+    }
+
+    #[test]
+    fn test_simd_semantics_against_qemu() {
+        let count = verify_simd_semantics_against_qemu()
+            .expect("QEMU Broadwell SIMD/BMI2/ADX differential check failed");
+        assert!(count >= 1_500);
     }
 }

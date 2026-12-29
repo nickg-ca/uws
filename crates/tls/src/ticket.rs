@@ -144,7 +144,7 @@ pub proof fn lemma_ticket_seal_open_roundtrip(
 /// under `ticket_key` and `nonce` using `ChaCha20-Poly1305` (`AAD = "uws-tls13-nst-v1"`),
 /// producing a 70-byte self-authenticating ticket (`nonce[12] || ciphertext[42] || tag[16]`).
 #[inline(never)]
-/// @ct_contract(id = TlsSealTicket, secret(ticket_key, nonce, resumption_psk))
+/// @ct_contract(id = TlsSealTicket, secret(ticket_key, nonce, resumption_psk), m2_secret(out_ticket))
 pub fn seal_resumption_ticket(
     ticket_key: &[u8; 32],
     nonce: &[u8; 12],

@@ -650,6 +650,77 @@ fn compute_entry_dead_regs_cfg_with_rp_mask(
                     mark_rm(base, width, true, &mut read, kill);
                     mark_op(bit_off, width, true, &mut read, kill);
                 }
+                X86Inst::Mulx {
+                    width,
+                    dst_hi,
+                    dst_lo,
+                    src,
+                } => {
+                    mark_r(REG_RDX, &mut read, kill);
+                    mark_rm(src, width, true, &mut read, kill);
+                    if matches!(width, Width::W32 | Width::W64) {
+                        mark_k(dst_lo, read, &mut kill);
+                        mark_k(dst_hi, read, &mut kill);
+                    }
+                }
+                X86Inst::Adcx {
+                    width,
+                    dst_reg,
+                    src,
+                }
+                | X86Inst::Adox {
+                    width,
+                    dst_reg,
+                    src,
+                } => {
+                    mark_r(dst_reg, &mut read, kill);
+                    mark_rm(src, width, true, &mut read, kill);
+                }
+                X86Inst::Simd(si) => {
+                    use uws_x86_ct::isa::simd::SimdInst;
+                    match si {
+                        SimdInst::VmovdquLoad { src: a, .. }
+                        | SimdInst::VmovdqaLoad { src: a, .. }
+                        | SimdInst::Vbroadcasti128 { src: a, .. }
+                        | SimdInst::VmovdquStore { dst: a, .. }
+                        | SimdInst::VmovdqaStore { dst: a, .. } => mark_a(a, &mut read, kill),
+                        SimdInst::Vextracti128 {
+                            dst_is_mem: true,
+                            dst_mem: a,
+                            ..
+                        }
+                        | SimdInst::Vpbroadcast {
+                            src_is_mem: true,
+                            src_mem: a,
+                            ..
+                        }
+                        | SimdInst::SimdBin {
+                            src2_is_mem: true,
+                            src2_mem: a,
+                            ..
+                        }
+                        | SimdInst::SimdShuffleImm {
+                            src_is_mem: true,
+                            src_mem: a,
+                            ..
+                        }
+                        | SimdInst::SimdBinImm {
+                            src2_is_mem: true,
+                            src2_mem: a,
+                            ..
+                        } => mark_a(a, &mut read, kill),
+                        SimdInst::VmovdToXmm { src, .. } | SimdInst::VmovqToXmm { src, .. } => {
+                            mark_rm(src, Width::W64, true, &mut read, kill)
+                        }
+                        SimdInst::VmovdFromXmm { dst, .. } | SimdInst::VmovqFromXmm { dst, .. } => {
+                            match dst {
+                                RegOrMem::Reg(r) => mark_k(r, read, &mut kill),
+                                RegOrMem::Mem(a) => mark_a(a, &mut read, kill),
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 X86Inst::Mul { width, form, .. } => match form {
                     MulForm::OneOp { src } => {
                         mark_r(REG_RAX, &mut read, kill);
@@ -2072,7 +2143,7 @@ pub fn stack_cmp_discriminant_mismatch(
                     any_pub = true;
                     all_const = false;
                 }
-                AbsByte::Param(_) | AbsByte::Secret => {
+                AbsByte::Param(_) | AbsByte::CallerXmm(_) | AbsByte::Secret => {
                     all_const = false;
                 }
             }

@@ -25,6 +25,7 @@ pub open spec fn spec_mapped_exit_reg_byte(
         AbsByte::Secret => res_b == AbsByte::Secret,
         AbsByte::Const(c) => res_b == AbsByte::Const(c),
         AbsByte::Param(slot) => slot < 128 && res_b == post_push_regs[slot as int],
+        AbsByte::CallerXmm(_) => false,
         AbsByte::PubExpr { node: cn, byte_idx } =>
             res_b == (AbsByte::PubExpr { node: full_cal_nm[cn as int], byte_idx }),
     }
@@ -104,6 +105,7 @@ pub(crate) fn map_callee_exit_regs_exec(
                 }
                 post_push_core.regs[slot as usize]
             }
+            AbsByte::CallerXmm(_) => return None,
             AbsByte::PubExpr { node: cn, byte_idx } => {
                 let mn = full_cal_nm[cn as usize];
                 proof {
@@ -199,6 +201,7 @@ pub(crate) fn apply_callee_mem_transfers_exec(
                                         && (hb as int) + qo == (cb as int) + c_off_t
                                         && cal_opt.is_some()
                                         && !(cal_opt.unwrap() is Param)
+                                && !(cal_opt.unwrap() is CallerXmm)
                                         && spec_instantiate_byte(caller_nodes@, cur_opt.unwrap(), env_ret)
                                             == spec_instantiate_byte(callee.func_nodes@, cal_opt.unwrap(), exit_cal_env)
                                 }))
@@ -277,6 +280,7 @@ pub(crate) fn apply_callee_mem_transfers_exec(
                                         && (hb as int) + qo == (cb as int) + c_off_t
                                         && cal_opt.is_some()
                                         && !(cal_opt.unwrap() is Param)
+                                && !(cal_opt.unwrap() is CallerXmm)
                                         && spec_instantiate_byte(caller_nodes@, cur_opt.unwrap(), env_ret)
                                             == spec_instantiate_byte(callee.func_nodes@, cal_opt.unwrap(), exit_cal_env)
                                 }))
@@ -305,7 +309,7 @@ pub(crate) fn apply_callee_mem_transfers_exec(
         let caller_val = match cov.val {
             AbsByte::Secret => AbsByte::Secret,
             AbsByte::Const(v) => AbsByte::Const(v),
-            AbsByte::Param(_) => return false,
+            AbsByte::Param(_) | AbsByte::CallerXmm(_) => return false,
             AbsByte::PubExpr { node: cn, byte_idx } => {
                 let mn = full_cal_nm[cn as usize];
                 proof {
@@ -390,6 +394,7 @@ pub(crate) fn apply_callee_mem_transfers_exec(
                                         && (hb as int) + qo == (cb as int) + c_off_t
                                         && cal_opt.is_some()
                                         && !(cal_opt.unwrap() is Param)
+                                && !(cal_opt.unwrap() is CallerXmm)
                                         && spec_instantiate_byte(caller_nodes@, cur_opt.unwrap(), env_ret)
                                             == spec_instantiate_byte(callee.func_nodes@, cal_opt.unwrap(), exit_cal_env)
                                 }))
@@ -652,6 +657,7 @@ pub(crate) proof fn lemma_callee_ret_single_addr_matches(
                                 && (hb as int) + qo == (cb as int) + c_off_t
                                 && cal_opt.is_some()
                                 && !(cal_opt.unwrap() is Param)
+                                && !(cal_opt.unwrap() is CallerXmm)
                                 && spec_instantiate_byte(caller_nodes, cur_opt.unwrap(), env_ret)
                                     == spec_instantiate_byte(callee.func_nodes@, cal_opt.unwrap(), exit_cal_env)
                         }))
@@ -858,6 +864,7 @@ pub(crate) proof fn lemma_callee_ret_single_addr_matches(
                                     && (hb_u as int) + qo == (cb as int) + c_off_t
                                     && cal_opt.is_some()
                                     && !(cal_opt.unwrap() is Param)
+                                && !(cal_opt.unwrap() is CallerXmm)
                                     && spec_instantiate_byte(caller_nodes, cur_opt_u.unwrap(), env_ret)
                                         == spec_instantiate_byte(callee.func_nodes@, cal_opt.unwrap(), exit_cal_env)
                             });
@@ -879,7 +886,7 @@ pub(crate) proof fn lemma_callee_ret_single_addr_matches(
                         );
                         assert((a as int) - (cb as int) == c_off_t);
                         assert(rel_cal_out.mem[a] == spec_instantiate_byte(callee.func_nodes@, cal_ab, exit_cal_env));
-                        assert(!(rel_cal_out.mem[a] is Param));
+                        assert(!(rel_cal_out.mem[a] is Param) && !(rel_cal_out.mem[a] is CallerXmm));
                         assert(rel_res.mem[a] == rel_cal_out.mem[a]);
                         assert(sec_byte_matches(rel_cal_out.mem[a], s1_m.regs, s1_cal_ret.mem[a]));
                         assert(sec_byte_matches(rel_cal_out.mem[a], s2_m.regs, s2_cal_ret.mem[a]));

@@ -26,6 +26,7 @@ impl<'a> BundleBuilder<'a> {
         ancestors: &mut Vec<(Option<u16>, u64, Option<BlockEntrySnap>)>,
         slots: &mut Vec<BlockSlot>,
         ret_sites: &mut Vec<RetSite>,
+        dest_ymm: Option<&uws_x86_ct::symbolic::simd::SymYmmState>,
     ) -> Result<
         (
             OwnedRepCert,
@@ -37,6 +38,7 @@ impl<'a> BundleBuilder<'a> {
         ),
         String,
     > {
+        let san_dest_ymm = dest_ymm.map(|y| sanitize_ymm_for_entry(y, func_nodes.len() as u16));
         let df_b = match core.flags.df {
             AbsFlag::Const(b) => b,
             _ => {
@@ -145,6 +147,7 @@ impl<'a> BundleBuilder<'a> {
                     ret_sites,
                     &mut done_prs,
                     None,
+                    dest_ymm,
                 )?;
                 Ok((
                     OwnedRepCert {
@@ -205,6 +208,7 @@ impl<'a> BundleBuilder<'a> {
                     ancestors,
                     slots,
                     ret_sites,
+                    dest_ymm,
                 )
             }
             RepStrategy::Inductive { .. } if is_rep_header => {
@@ -255,6 +259,7 @@ impl<'a> BundleBuilder<'a> {
                     ancestors,
                     slots,
                     ret_sites,
+                    dest_ymm,
                 )
             }
             RepStrategy::Inductive { .. } => {
@@ -697,6 +702,7 @@ impl<'a> BundleBuilder<'a> {
                     failed_widens: Vec::new(),
                     explored: false,
                     entry_pub_ranges: after_prs,
+                    entry_ymm: san_dest_ymm.map(Box::new),
                     final_block: None,
                 });
                 let zero_done_slot = if use_vlen_after {
@@ -767,6 +773,7 @@ impl<'a> BundleBuilder<'a> {
                         failed_widens: Vec::new(),
                         explored: false,
                         entry_pub_ranges: z_prs,
+                        entry_ymm: san_dest_ymm.map(Box::new),
                         final_block: None,
                     });
                     Some(z_idx)
@@ -814,6 +821,7 @@ impl<'a> BundleBuilder<'a> {
                     failed_widens: Vec::new(),
                     explored: false,
                     entry_pub_ranges: h_prs_comp,
+                    entry_ymm: san_dest_ymm.map(Box::new),
                     final_block: None,
                 });
 
@@ -867,6 +875,7 @@ impl<'a> BundleBuilder<'a> {
                     ancestors,
                     slots,
                     ret_sites,
+                    dest_ymm,
                 )?;
 
                 self.explore_block_dfs(
@@ -929,6 +938,7 @@ impl<'a> BundleBuilder<'a> {
         ancestors: &mut Vec<(Option<u16>, u64, Option<BlockEntrySnap>)>,
         slots: &mut Vec<BlockSlot>,
         ret_sites: &mut Vec<RetSite>,
+        dest_ymm: Option<&uws_x86_ct::symbolic::simd::SymYmmState>,
     ) -> Result<
         (
             OwnedRepCert,
@@ -1051,6 +1061,7 @@ impl<'a> BundleBuilder<'a> {
                     ret_sites,
                     &mut done_prs,
                     None,
+                    dest_ymm,
                 )?;
                 (Some(e), maps)
             }
@@ -1641,6 +1652,7 @@ impl<'a> BundleBuilder<'a> {
                 ret_sites,
                 &mut loop_prs_arg,
                 None,
+                dest_ymm,
             )?
         };
         if let (Some(ref mut de), Some(w0)) = (done_edge.as_mut(), done_w0) {

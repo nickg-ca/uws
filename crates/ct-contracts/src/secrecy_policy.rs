@@ -43,14 +43,14 @@ pub const LIVE_NET_HEAD_BYTES: u64 = 0x68;
 /// Number of `TlsTcpConn` slots in `LIVE_NET.tls`.
 pub const LIVE_NET_TLS_POOL_SLOTS: u32 = 128;
 /// Exact `size_of::<TlsTcpConn>()` stride (`LIVE_NET.tls`).
-pub const LIVE_NET_TLS_CONN_STRIDE: u32 = 0xa2d8;
-/// Exact byte length of `LIVE_NET.tls` (`128 * 0xa2d8`).
+pub const LIVE_NET_TLS_CONN_STRIDE: u32 = 0xa2e8;
+/// Exact byte length of `LIVE_NET.tls` (`128 * 0xa2e8`).
 pub const LIVE_NET_TLS_BYTES: u64 =
     (LIVE_NET_TLS_POOL_SLOTS as u64) * (LIVE_NET_TLS_CONN_STRIDE as u64);
 /// Exact `size_of::<FastKeyErasureDrbg>()` (`LIVE_DRBG`) pinned by kernel `const _: ()` asserts.
 pub const LIVE_DRBG_BYTES: u64 = 48;
 /// Exact `size_of::<NetState>()` (`LIVE_NET`) pinned by kernel `const _: ()` asserts.
-pub const LIVE_NET_BYTES: u64 = 0x520178;
+pub const LIVE_NET_BYTES: u64 = 0x520978;
 /// Expected total initial static Secret byte count (`64 + 240 + 32 + 32 + 2_142_720`).
 pub const EXPECTED_TOTAL_SECRET_BYTES: u64 = 2_143_088;
 
@@ -414,8 +414,38 @@ pub const M3_RELEASE_POINTS: &[ReleasePointPolicy] = &[
         trigger: RpTriggerKind::BarrierCallSite {
             callee: "ct_release_bool",
         },
-        expected_count: 4,
-        what_released: "TLS 1.3 AEAD tag-verification bool (AES-GCM/ChaCha20) & Option non-zero ContentType found bool (incl. loop-unswitched fast path)",
+        expected_count: 2,
+        what_released: "TLS 1.3 Option non-zero ContentType found bool (AES-GCM/ChaCha20)",
+        shape: PolicyReleaseShape::ScalarReg {
+            reg: REG_RCX,
+            width: Width::W8,
+        },
+    },
+    ReleasePointPolicy {
+        rp_id: ReleaseId::Rp2,
+        rp_name: "RP-2",
+        contract_ref: "§6 RP-2(a)",
+        symbol: "aes128_gcm_decrypt",
+        trigger: RpTriggerKind::BarrierCallSite {
+            callee: "ct_release_bool",
+        },
+        expected_count: 1,
+        what_released: "TLS 1.3 AES-128-GCM AEAD tag-verification bool",
+        shape: PolicyReleaseShape::ScalarReg {
+            reg: REG_RCX,
+            width: Width::W8,
+        },
+    },
+    ReleasePointPolicy {
+        rp_id: ReleaseId::Rp2,
+        rp_name: "RP-2",
+        contract_ref: "§6 RP-2(a)",
+        symbol: "chacha20_poly1305_decrypt",
+        trigger: RpTriggerKind::BarrierCallSite {
+            callee: "ct_release_bool",
+        },
+        expected_count: 1,
+        what_released: "TLS 1.3 ChaCha20-Poly1305 AEAD tag-verification bool",
         shape: PolicyReleaseShape::ScalarReg {
             reg: REG_RCX,
             width: Width::W8,
@@ -2996,6 +3026,16 @@ pub const BOOT_HANDOFF_GLOBALS: &[BootHandoffGlobalPolicy] = &[
         justification: "Cached CPUID RDRAND/RDSEED capability flags probed once at boot.",
     },
     BootHandoffGlobalPolicy {
+        symbol_name: "CPU_SIMD_CAPS",
+        class: BootGlobalHandoffClass::PublicByDesign,
+        justification: "Cached CPUID BMI2/ADX/AES-NI/PCLMULQDQ/AVX2 capability flags probed once at boot.",
+    },
+    BootHandoffGlobalPolicy {
+        symbol_name: "TLS_SIMD_CAPS",
+        class: BootGlobalHandoffClass::PublicByDesign,
+        justification: "Optional cached TLS SIMD dispatch capability mask mirrored from CPU_SIMD_CAPS once at boot.",
+    },
+    BootHandoffGlobalPolicy {
         symbol_name: "OUTBOUND_RNG_SEQ",
         class: BootGlobalHandoffClass::PublicByDesign,
         justification: "Monotonic public domain-separation counter for outbound RNG.",
@@ -3128,9 +3168,64 @@ pub fn verify_boot_to_serve_handoff(
                     X86Inst::Movzx { src, .. }
                     | X86Inst::Movsx { src, .. }
                     | X86Inst::Cmovcc { src, .. }
-                    | X86Inst::Div { src, .. } => {
+                    | X86Inst::Div { src, .. }
+                    | X86Inst::Mulx { src, .. }
+                    | X86Inst::Adcx { src, .. }
+                    | X86Inst::Adox { src, .. } => {
                         if let RegOrMem::Mem(a) = src {
                             record_ea(a, next)?;
+                        }
+                    }
+                    X86Inst::Simd(si) => {
+                        use uws_x86_ct::isa::simd::SimdInst;
+                        match si {
+                            SimdInst::VmovdquLoad { src: a, .. }
+                            | SimdInst::VmovdqaLoad { src: a, .. }
+                            | SimdInst::Vbroadcasti128 { src: a, .. }
+                            | SimdInst::VmovdquStore { dst: a, .. }
+                            | SimdInst::VmovdqaStore { dst: a, .. } => record_ea(a, next)?,
+                            SimdInst::Vextracti128 {
+                                dst_is_mem: true,
+                                dst_mem: a,
+                                ..
+                            }
+                            | SimdInst::Vpbroadcast {
+                                src_is_mem: true,
+                                src_mem: a,
+                                ..
+                            }
+                            | SimdInst::SimdBin {
+                                src2_is_mem: true,
+                                src2_mem: a,
+                                ..
+                            }
+                            | SimdInst::SimdShuffleImm {
+                                src_is_mem: true,
+                                src_mem: a,
+                                ..
+                            }
+                            | SimdInst::SimdBinImm {
+                                src2_is_mem: true,
+                                src2_mem: a,
+                                ..
+                            } => record_ea(a, next)?,
+                            SimdInst::VmovdToXmm {
+                                src: RegOrMem::Mem(a),
+                                ..
+                            }
+                            | SimdInst::VmovqToXmm {
+                                src: RegOrMem::Mem(a),
+                                ..
+                            }
+                            | SimdInst::VmovdFromXmm {
+                                dst: RegOrMem::Mem(a),
+                                ..
+                            }
+                            | SimdInst::VmovqFromXmm {
+                                dst: RegOrMem::Mem(a),
+                                ..
+                            } => record_ea(a, next)?,
+                            _ => {}
                         }
                     }
                     X86Inst::Mul { form, .. } => {
@@ -3232,6 +3327,10 @@ pub fn verify_boot_to_serve_handoff(
                     | X86Inst::Lfence
                     | X86Inst::Cld
                     | X86Inst::Std
+                    | X86Inst::Mulx { .. }
+                    | X86Inst::Adcx { .. }
+                    | X86Inst::Adox { .. }
+                    | X86Inst::Simd(_)
                     | X86Inst::Mov { .. }
                     | X86Inst::Movzx { .. }
                     | X86Inst::Movsx { .. }

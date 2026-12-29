@@ -114,13 +114,15 @@ pub use udp::{
 
 pub use tcp::{
     CLIENT_OOO_MTU, CLIENT_OOO_SLOTS, CLIENT_OOO_WINDOW, ClientTcpAssembler, MAX_TLS_CONNS,
-    MAX_TX_FRAME_LEN, OooSlot, TCP_ADV_WND, TCP_RCV_WND, TCP_SEND_WND, TLS_POOL_SIZE, TcpConn,
-    TcpSegment, build_gso_segment_from_superframe, clamp_peer_mss, compute_syn_cookie,
-    compute_syn_cookie_v6, is_valid_unicast_ipv4, seq_add, seq_in_rcv_window, seq_sub,
-    tcp_ipv4_checksum, tcp_ipv4_checksum_valid, tcp_ipv4_pseudo_sum, tcp_ipv6_checksum,
-    tcp_ipv6_checksum_valid, tcp_ipv6_pseudo_sum, verify_syn_cookie, verify_syn_cookie_v6,
-    write_closed_rst_reply, write_closed_rst_reply_v6, write_tcp_ipv4_frame,
-    write_tcp_ipv4_frame_ex, write_tcp_ipv6_frame, write_tcp_ipv6_frame_ex,
+    MAX_TX_FRAME_LEN, OooSlot, SYN_COOKIE_WSCALE_NONE, TCP_ADV_WND, TCP_INIT_CWND, TCP_MAX_WSCALE,
+    TCP_MIN_MSS, TCP_RCV_WND, TCP_SEND_WND, TLS_POOL_SIZE, TcpConn, TcpSegment,
+    build_gso_segment_from_superframe, clamp_peer_mss, compute_syn_cookie, compute_syn_cookie_v6,
+    decode_syn_cookie_data6, encode_syn_cookie_data6, is_valid_unicast_ipv4, seq_add,
+    seq_in_rcv_window, seq_sub, tcp_ipv4_checksum, tcp_ipv4_checksum_valid, tcp_ipv4_pseudo_sum,
+    tcp_ipv6_checksum, tcp_ipv6_checksum_valid, tcp_ipv6_pseudo_sum, verify_syn_cookie,
+    verify_syn_cookie_v6, write_closed_rst_reply, write_closed_rst_reply_v6, write_tcp_ipv4_frame,
+    write_tcp_ipv4_frame_ex, write_tcp_ipv4_frame_syn_opts, write_tcp_ipv6_frame,
+    write_tcp_ipv6_frame_ex, write_tcp_ipv6_frame_syn_opts,
 };
 #[cfg(verus_only)]
 pub use tcp::{spec_seq_add, spec_seq_sub};

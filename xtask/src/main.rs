@@ -17,6 +17,7 @@
 //! flags: --release        optimised kernel
 //!        --test           (qemu) headless with timeout; succeed iff the kernel reports success
 //!        --legacy-virtio  (qemu) force legacy I/O virtio-net-pci (`disable-modern=on`)
+//!        --scalar-cpu     (qemu) boot with baseline `qemu64,+rdrand,+rdseed,+smep,+smap` (no AVX2/AES-NI)
 //!        --policy-only    (verify-m3) enforce & print M3-B policy gate without M3-C bundle synthesis
 //!        --iters=N        (fuzz) total adversarial inputs to run
 //!        --seed=S         (fuzz) deterministic PRNG seed (decimal or 0x hex)
@@ -76,6 +77,7 @@ struct Opts {
     release: bool,
     test: bool,
     legacy_virtio: bool,
+    scalar_cpu: bool,
     #[allow(dead_code)]
     force: bool,
     staging: bool,
@@ -152,6 +154,7 @@ fn main() -> ExitCode {
         release: args.iter().any(|a| a == "--release"),
         test: args.iter().any(|a| a == "--test"),
         legacy_virtio: args.iter().any(|a| a == "--legacy-virtio"),
+        scalar_cpu: args.iter().any(|a| a == "--scalar-cpu"),
         force: args.iter().any(|a| a == "--force"),
         staging: args.iter().any(|a| a == "--staging"),
         policy_only: args.iter().any(|a| a == "--policy-only"),

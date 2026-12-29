@@ -44,6 +44,8 @@ pub(super) fn finish_spec_entry(
         is_probestack: _,
         m2_est_budget: _,
         is_m3,
+        target_uses_simd,
+        target_is_pub_simd,
         target_sym,
     } = *env;
     let CalleeSpecRegions {
@@ -324,7 +326,11 @@ pub(super) fn finish_spec_entry(
         let Some(c_off) = region_binds[cr_idx as usize].const_sub_off else {
             continue;
         };
-        let ov_scan = sub_len.min(512);
+        let ov_scan = if target_is_pub_simd {
+            sub_len.min(1024)
+        } else {
+            sub_len.min(512)
+        };
         let needed_pub_offs = refinements
             .and_then(|rs| rs.get(cr_idx as usize))
             .and_then(|re| re.needed_pub_offs.as_deref());
@@ -1469,7 +1475,10 @@ pub(super) fn finish_spec_entry(
                 || target_sym.ends_with("::memcpy")
                 || target_sym == "memset"
                 || target_sym.ends_with("::memset");
-            if matches!(c_reg.default_class, RegionDefault::Secret)
+            if (matches!(c_reg.default_class, RegionDefault::Secret)
+                || (target_is_pub_simd
+                    && !target_uses_simd
+                    && matches!(c_reg.kind, RegionKind::BufferRw)))
                 && !c_reg.is_dma
                 && (callee_has_writable_strided || !is_mem_op)
             {
@@ -2483,7 +2492,7 @@ pub(super) fn finish_spec_entry(
         }
     }
 
-    let c_entry_core = SymCoreState {
+    let mut c_entry_core = SymCoreState {
         regs: c_entry_regs,
         flags: SymFlags {
             cf: AbsFlag::Secret,
@@ -2507,6 +2516,62 @@ pub(super) fn finish_spec_entry(
         },
         rip: target,
     };
+
+    // Promote zero-extended argument registers `[PubExpr(cn, 0..wb), Const(0)*(8-wb)]` to full
+    // 64-bit `PubExpr(cn, 0..8)` when `c_preconds` already bounds `cn <= wb_max`, so callees like
+    // `memcpy` (`cmp r8, rcx`) preserve the precondition bounds on `r8` instead of allocating a
+    // fresh unbounded variable.
+    for r in 0usize..16usize {
+        if r == (REG_RSP as usize) {
+            continue;
+        }
+        let rbase = r * 8;
+        let AbsByte::PubExpr {
+            node: cn,
+            byte_idx: 0,
+        } = c_entry_core.regs[rbase]
+        else {
+            continue;
+        };
+        for wb in [4usize, 2, 1] {
+            let matches_zext = (1..wb).all(|k| {
+                c_entry_core.regs[rbase + k]
+                    == AbsByte::PubExpr {
+                        node: cn,
+                        byte_idx: k as u8,
+                    }
+            }) && (wb..8)
+                .all(|k| c_entry_core.regs[rbase + k] == AbsByte::Const(0));
+            if matches_zext {
+                let wb_max = if wb == 4 {
+                    u32::MAX as u64
+                } else if wb == 2 {
+                    u16::MAX as u64
+                } else {
+                    u8::MAX as u64
+                };
+                let bounded = c_preconds.iter().any(|c| match *c {
+                    Constraint::Ule { a, b } => {
+                        a == cn && c_dag.const_of(b).is_some_and(|v| v <= wb_max)
+                    }
+                    _ => false,
+                });
+                if bounded {
+                    for k in wb..8 {
+                        c_entry_core.regs[rbase + k] = AbsByte::PubExpr {
+                            node: cn,
+                            byte_idx: k as u8,
+                        };
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    if target_uses_simd {
+        c_entry_prs.clear();
+    }
 
     let m3_shape_suffix = if is_m3 {
         format!(";m3_prs={c_entry_prs:?}")

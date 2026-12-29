@@ -13,9 +13,13 @@ use uws_ct_dag::pe::PeSections;
 use uws_ct_explorer::explorer::OwnedSteadyStateLayout;
 use uws_x86_ct::isa::decoder::decode_x86_64;
 use uws_x86_ct::isa::model::{
-    AluOp, ArchFlags, MemAddr, MulForm, Operand, RegOrMem, ShiftCount, Width, X86Inst, compute_alu,
-    compute_div, compute_double_shift, compute_mul128, compute_shift, compute_unary, parity8,
-    sign_extend_val, width_mask,
+    AluOp, ArchFlags, MemAddr, MulForm, Operand, RegOrMem, ShiftCount, Width, X86Inst,
+    compute_adcx_adox_exec, compute_alu, compute_div, compute_double_shift, compute_mul128,
+    compute_shift, compute_unary, parity8, sign_extend_val, width_mask,
+};
+use uws_x86_ct::isa::simd::{
+    SimdAluOp, SimdBinImmOp, SimdElemWidth, SimdInst, eval_simd_bin_exec, eval_simd_bin_imm_exec,
+    eval_simd_shift_imm_exec, eval_simd_shuffle_imm_exec,
 };
 use uws_x86_ct::symbolic::domain::{
     AbsByte, AbsFlag, AbsFlagPub, Constraint, FlagId, MemRegionSpec, RegionDefault, RegionKind,
@@ -46,6 +50,7 @@ pub struct WitnessPubEnv {
 pub enum WitnessSecByte {
     Public(u8),
     Param(u8),
+    CallerXmm(u8),
     Secret,
 }
 
@@ -55,6 +60,11 @@ impl WitnessSecByte {
             WitnessSecByte::Public(v) => cb == v,
             WitnessSecByte::Param(slot) => {
                 (slot as usize) < param_env.len() && cb == param_env[slot as usize]
+            }
+            WitnessSecByte::CallerXmm(slot) => {
+                (slot as usize) < 160
+                    && (slot as usize) + 128 < param_env.len()
+                    && cb == param_env[(slot as usize) + 128]
             }
             WitnessSecByte::Secret => true,
         }
@@ -81,6 +91,7 @@ pub struct WitnessConcreteState {
     pub rip: u64,
     pub irq_handler_rip: u64,
     pub regs: [u8; 128],
+    pub ymm: [u8; 512],
     pub flags: ArchFlags,
     pub if_flag: bool,
     pub mem_readable: BTreeSet<u64>,
@@ -592,6 +603,7 @@ fn eval_abs_byte(nodes: &[SymNode], ab: AbsByte, env: &WitnessPubEnv) -> Witness
         AbsByte::Secret => WitnessSecByte::Secret,
         AbsByte::Const(v) => WitnessSecByte::Public(v),
         AbsByte::Param(slot) => WitnessSecByte::Param(slot),
+        AbsByte::CallerXmm(slot) => WitnessSecByte::CallerXmm(slot),
         AbsByte::PubExpr { node, byte_idx } => {
             let val = eval_sym_node(nodes, node as usize, env);
             WitnessSecByte::Public(((val >> (8 * (byte_idx as usize))) & 0xff) as u8)
@@ -623,7 +635,7 @@ fn region_default_byte(
     env: &WitnessPubEnv,
 ) -> WitnessSecByte {
     match reg.kind {
-        RegionKind::ImageRdata => {
+        RegionKind::ImageRdata | RegionKind::PublicRo => {
             WitnessSecByte::Public(env.pub_mem.get(&addr).copied().unwrap_or(0))
         }
         RegionKind::StackRetAddr { ret_node } => {
@@ -669,7 +681,7 @@ fn region_default_byte(
 /// `StridedSecretRanges` secret slot, or `RegionKind::SecretRo`.
 fn region_byte_class_is_secret(reg: &MemRegionSpec, off: u64) -> bool {
     match reg.kind {
-        RegionKind::ImageRdata | RegionKind::StackRetAddr { .. } => false,
+        RegionKind::ImageRdata | RegionKind::PublicRo | RegionKind::StackRetAddr { .. } => false,
         RegionKind::SecretRo => true,
         _ => match reg.default_class {
             RegionDefault::Secret => true,
@@ -864,6 +876,7 @@ fn build_and_verify_layout_pair_internal(
     for (k, &b) in rdata.iter().enumerate() {
         pub_mem.insert(rdata_base + (k as u64), b);
     }
+    populate_fixed_public_ro_caps(&layout.func_nodes, &layout.regions, &mut pub_mem);
     let env = WitnessPubEnv {
         vars: vec![0u64; layout.num_func_vars as usize],
         pub_mem,
@@ -990,6 +1003,14 @@ fn build_and_verify_layout_pair_internal(
                     mem2.insert(addr, b);
                 }
             }
+            RegionKind::PublicRo => {
+                for k in 0..len {
+                    let addr = base + k;
+                    let b = env.pub_mem.get(&addr).copied().unwrap_or(0);
+                    mem1.insert(addr, b);
+                    mem2.insert(addr, b);
+                }
+            }
             RegionKind::StackFrame => {
                 if check_pair_secret_diff && matches!(reg.default_class, RegionDefault::Secret) {
                     // Record concrete differing secret witness bytes at the top & bottom of StackFrame
@@ -1068,7 +1089,7 @@ fn build_and_verify_layout_pair_internal(
                 mem1.insert(addr, v);
                 mem2.insert(addr, v);
             }
-            WitnessSecByte::Param(_) => {
+            WitnessSecByte::Param(_) | WitnessSecByte::CallerXmm(_) => {
                 mem1.insert(addr, 0x11);
                 mem2.insert(addr, 0x11);
             }
@@ -1177,8 +1198,8 @@ fn build_and_verify_layout_pair_internal(
     } else {
         [0x5au8; 128]
     };
-    let param_env1 = [0x11u8; 64];
-    let param_env2 = [0x11u8; 64];
+    let param_env1 = [0x11u8; 288];
+    let param_env2 = [0x11u8; 288];
     for i in 0..128 {
         let sb = eval_abs_byte(&layout.func_nodes, layout.entry_core.regs[i], &env);
         match sb {
@@ -1186,7 +1207,7 @@ fn build_and_verify_layout_pair_internal(
                 regs1[i] = v;
                 regs2[i] = v;
             }
-            WitnessSecByte::Param(_) => {
+            WitnessSecByte::Param(_) | WitnessSecByte::CallerXmm(_) => {
                 regs1[i] = 0x11;
                 regs2[i] = 0x11;
             }
@@ -1251,6 +1272,7 @@ fn build_and_verify_layout_pair_internal(
         rip: layout.run_network_rip,
         irq_handler_rip: layout.isr_entry_rip,
         regs: regs1,
+        ymm: [0u8; 512],
         flags,
         if_flag: false,
         mem_readable: mem_readable.clone(),
@@ -1263,6 +1285,7 @@ fn build_and_verify_layout_pair_internal(
         rip: layout.run_network_rip,
         irq_handler_rip: layout.isr_entry_rip,
         regs: regs2,
+        ymm: [0u8; 512],
         flags,
         if_flag: false,
         mem_readable,
@@ -1925,6 +1948,59 @@ pub fn exec_concrete_until(
                 s.if_flag = false;
                 s.rip = fallthrough;
             }
+            X86Inst::Mulx {
+                width,
+                dst_hi,
+                dst_lo,
+                src,
+            } => {
+                if !matches!(width, Width::W32 | Width::W64) || dst_hi >= 16 || dst_lo >= 16 {
+                    return Err(format!("invalid MULX operands at rip={:#x}", s.rip));
+                }
+                let loc = resolve_rm_concrete(s, src, fallthrough);
+                let vb = read_loc_concrete(s, loc, width, true)?;
+                let va = read_reg_concrete(&s.regs, 2, width, true);
+                let (lo, hi, _ovf) = compute_mul128(false, width, va, vb);
+                // Per Intel SDM: if dst_lo == dst_hi, dst_hi receives the high half.
+                write_reg_concrete(&mut s.regs, dst_lo, width, true, lo);
+                write_reg_concrete(&mut s.regs, dst_hi, width, true, hi);
+                s.rip = fallthrough;
+            }
+            X86Inst::Adcx {
+                width,
+                dst_reg,
+                src,
+            } => {
+                if !matches!(width, Width::W32 | Width::W64) || dst_reg >= 16 {
+                    return Err(format!("invalid ADCX operands at rip={:#x}", s.rip));
+                }
+                let loc = resolve_rm_concrete(s, src, fallthrough);
+                let vb = read_loc_concrete(s, loc, width, true)?;
+                let va = read_reg_concrete(&s.regs, dst_reg, width, true);
+                let (res, cf_out) = compute_adcx_adox_exec(va, vb, s.flags.cf, width);
+                write_reg_concrete(&mut s.regs, dst_reg, width, true, res);
+                s.flags.cf = cf_out;
+                s.rip = fallthrough;
+            }
+            X86Inst::Adox {
+                width,
+                dst_reg,
+                src,
+            } => {
+                if !matches!(width, Width::W32 | Width::W64) || dst_reg >= 16 {
+                    return Err(format!("invalid ADOX operands at rip={:#x}", s.rip));
+                }
+                let loc = resolve_rm_concrete(s, src, fallthrough);
+                let vb = read_loc_concrete(s, loc, width, true)?;
+                let va = read_reg_concrete(&s.regs, dst_reg, width, true);
+                let (res, of_out) = compute_adcx_adox_exec(va, vb, s.flags.of, width);
+                write_reg_concrete(&mut s.regs, dst_reg, width, true, res);
+                s.flags.of = of_out;
+                s.rip = fallthrough;
+            }
+            X86Inst::Simd(si) => {
+                step_simd_concrete(s, si, fallthrough)?;
+            }
             other => {
                 return Err(format!(
                     "unsupported instruction {other:?} at rip={:#x}",
@@ -1936,6 +2012,436 @@ pub fn exec_concrete_until(
         steps += 1;
     }
     Ok(steps)
+}
+
+fn populate_fixed_public_ro_caps(
+    nodes: &[SymNode],
+    regions: &[MemRegionSpec],
+    pub_mem: &mut BTreeMap<u64, u8>,
+) {
+    let caps_bytes = 0x7u64.to_le_bytes();
+    for reg in regions {
+        if reg.kind == RegionKind::PublicRo
+            && let (Some(&SymNode::Const(base)), Some(&SymNode::Const(len))) = (
+                nodes.get(reg.base_node as usize),
+                nodes.get(reg.len_node as usize),
+            )
+            && len == 8
+        {
+            for (k, &b) in caps_bytes.iter().enumerate() {
+                pub_mem.entry(base.wrapping_add(k as u64)).or_insert(b);
+            }
+        }
+    }
+}
+
+fn read_ymm_concrete(ymm: &[u8; 512], reg: u8) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let base = (reg as usize) * 32;
+    out.copy_from_slice(&ymm[base..base + 32]);
+    out
+}
+
+fn write_ymm_concrete(ymm: &mut [u8; 512], reg: u8, val: &[u8; 32]) {
+    let base = (reg as usize) * 32;
+    ymm[base..base + 32].copy_from_slice(val);
+}
+
+fn write_xmm_preserve_upper_concrete(ymm: &mut [u8; 512], reg: u8, val16: &[u8; 16]) {
+    let base = (reg as usize) * 32;
+    ymm[base..base + 16].copy_from_slice(val16);
+}
+
+fn zero_upper_32(mut v: [u8; 32], is_256: bool) -> [u8; 32] {
+    if !is_256 {
+        v[16..32].fill(0);
+    }
+    v
+}
+
+fn read_vec_mem_concrete(s: &WitnessConcreteState, ea: u64, n: usize) -> Result<[u8; 32], String> {
+    if (ea as u128) + (n as u128) > (u64::MAX as u128) + 1 {
+        return Err(format!(
+            "vector read wraparound at {ea:#x} (len={n}, rip={:#x})",
+            s.rip
+        ));
+    }
+    let mut out = [0u8; 32];
+    for (k, slot) in out.iter_mut().take(n).enumerate() {
+        let a = ea + (k as u64);
+        if !s.mem_readable.contains(&a) {
+            return Err(format!("vector read fault at {a:#x} (rip={:#x})", s.rip));
+        }
+        *slot = s.mem.get(&a).copied().unwrap_or(0);
+    }
+    Ok(out)
+}
+
+fn write_vec_mem_concrete(
+    s: &mut WitnessConcreteState,
+    ea: u64,
+    n: usize,
+    val: &[u8; 32],
+) -> Result<(), String> {
+    if (ea as u128) + (n as u128) > (u64::MAX as u128) + 1 {
+        return Err(format!(
+            "vector write wraparound at {ea:#x} (len={n}, rip={:#x})",
+            s.rip
+        ));
+    }
+    for k in 0..n {
+        let a = ea + (k as u64);
+        if !s.mem_writable.contains(&a) || s.mem_sink.contains(&a) {
+            return Err(format!("vector write fault at {a:#x} (rip={:#x})", s.rip));
+        }
+    }
+    for (k, &b) in val.iter().take(n).enumerate() {
+        s.mem.insert(ea + (k as u64), b);
+    }
+    Ok(())
+}
+
+fn simd_elem_width(e: SimdElemWidth) -> Width {
+    match e {
+        SimdElemWidth::B8 => Width::W8,
+        SimdElemWidth::W16 => Width::W16,
+        SimdElemWidth::D32 => Width::W32,
+        SimdElemWidth::Q64 => Width::W64,
+    }
+}
+
+fn eval_broadcast_concrete(elem: SimdElemWidth, is_256: bool, src: &[u8; 32]) -> [u8; 32] {
+    let eb = match elem {
+        SimdElemWidth::B8 => 1,
+        SimdElemWidth::W16 => 2,
+        SimdElemWidth::D32 => 4,
+        SimdElemWidth::Q64 => 8,
+    };
+    let n = if is_256 { 32 } else { 16 };
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().take(n).enumerate() {
+        *slot = src[i % eb];
+    }
+    out
+}
+
+fn step_simd_concrete(
+    s: &mut WitnessConcreteState,
+    si: SimdInst,
+    fallthrough: u64,
+) -> Result<(), String> {
+    match si {
+        SimdInst::Vzeroupper => {
+            for reg in 0..16 {
+                let base = reg * 32;
+                s.ymm[base + 16..base + 32].fill(0);
+            }
+        }
+        SimdInst::Vzeroall => {
+            s.ymm.fill(0);
+        }
+        SimdInst::PxorSse { dst, src } => {
+            if dst >= 16 || src >= 16 {
+                return Err(format!("invalid PXOR reg at rip={:#x}", s.rip));
+            }
+            let a = read_ymm_concrete(&s.ymm, dst);
+            let b = read_ymm_concrete(&s.ymm, src);
+            let mut out16 = [0u8; 16];
+            for i in 0..16 {
+                out16[i] = a[i] ^ b[i];
+            }
+            write_xmm_preserve_upper_concrete(&mut s.ymm, dst, &out16);
+        }
+        SimdInst::VmovdquReg { is_256, dst, src } | SimdInst::VmovdqaReg { is_256, dst, src } => {
+            if dst >= 16 || src >= 16 {
+                return Err(format!("invalid VMOVDQ* reg at rip={:#x}", s.rip));
+            }
+            let v = zero_upper_32(read_ymm_concrete(&s.ymm, src), is_256);
+            write_ymm_concrete(&mut s.ymm, dst, &v);
+        }
+        SimdInst::VmovdquLoad { is_256, dst, src } => {
+            if dst >= 16 {
+                return Err(format!("invalid VMOVDQU load reg at rip={:#x}", s.rip));
+            }
+            let n = if is_256 { 32 } else { 16 };
+            let ea = eval_addr_concrete(s, src, fallthrough);
+            let v = read_vec_mem_concrete(s, ea, n)?;
+            write_ymm_concrete(&mut s.ymm, dst, &v);
+        }
+        SimdInst::VmovdqaLoad { is_256, dst, src } => {
+            if dst >= 16 {
+                return Err(format!("invalid VMOVDQA load reg at rip={:#x}", s.rip));
+            }
+            let n = if is_256 { 32 } else { 16 };
+            let align_mask = if is_256 { 31u64 } else { 15u64 };
+            let ea = eval_addr_concrete(s, src, fallthrough);
+            if (ea & align_mask) != 0 {
+                return Err(format!(
+                    "unaligned VMOVDQA load at {ea:#x} (rip={:#x})",
+                    s.rip
+                ));
+            }
+            let v = read_vec_mem_concrete(s, ea, n)?;
+            write_ymm_concrete(&mut s.ymm, dst, &v);
+        }
+        SimdInst::VmovdquStore { is_256, dst, src } => {
+            if src >= 16 {
+                return Err(format!("invalid VMOVDQU store reg at rip={:#x}", s.rip));
+            }
+            let n = if is_256 { 32 } else { 16 };
+            let ea = eval_addr_concrete(s, dst, fallthrough);
+            let v = read_ymm_concrete(&s.ymm, src);
+            write_vec_mem_concrete(s, ea, n, &v)?;
+        }
+        SimdInst::VmovdqaStore { is_256, dst, src } => {
+            if src >= 16 {
+                return Err(format!("invalid VMOVDQA store reg at rip={:#x}", s.rip));
+            }
+            let n = if is_256 { 32 } else { 16 };
+            let align_mask = if is_256 { 31u64 } else { 15u64 };
+            let ea = eval_addr_concrete(s, dst, fallthrough);
+            if (ea & align_mask) != 0 {
+                return Err(format!(
+                    "unaligned VMOVDQA store at {ea:#x} (rip={:#x})",
+                    s.rip
+                ));
+            }
+            let v = read_ymm_concrete(&s.ymm, src);
+            write_vec_mem_concrete(s, ea, n, &v)?;
+        }
+        SimdInst::VmovdToXmm { dst, src } => {
+            if dst >= 16 {
+                return Err(format!("invalid VMOVD dst at rip={:#x}", s.rip));
+            }
+            let v = match src {
+                RegOrMem::Reg(r) if r < 16 => read_reg_concrete(&s.regs, r, Width::W32, true),
+                RegOrMem::Mem(addr) => {
+                    let ea = eval_addr_concrete(s, addr, fallthrough);
+                    read_mem_concrete(s, ea, Width::W32)?
+                }
+                _ => return Err(format!("invalid VMOVD src at rip={:#x}", s.rip)),
+            };
+            let mut out = [0u8; 32];
+            out[0..4].copy_from_slice(&(v as u32).to_le_bytes());
+            write_ymm_concrete(&mut s.ymm, dst, &out);
+        }
+        SimdInst::VmovqToXmm { dst, src } => {
+            if dst >= 16 {
+                return Err(format!("invalid VMOVQ dst at rip={:#x}", s.rip));
+            }
+            let v = match src {
+                RegOrMem::Reg(r) if r < 16 => read_reg_concrete(&s.regs, r, Width::W64, true),
+                RegOrMem::Mem(addr) => {
+                    let ea = eval_addr_concrete(s, addr, fallthrough);
+                    read_mem_concrete(s, ea, Width::W64)?
+                }
+                _ => return Err(format!("invalid VMOVQ src at rip={:#x}", s.rip)),
+            };
+            let mut out = [0u8; 32];
+            out[0..8].copy_from_slice(&v.to_le_bytes());
+            write_ymm_concrete(&mut s.ymm, dst, &out);
+        }
+        SimdInst::VmovdFromXmm { dst, src } => {
+            if src >= 16 {
+                return Err(format!("invalid VMOVD src at rip={:#x}", s.rip));
+            }
+            let y = read_ymm_concrete(&s.ymm, src);
+            let v = u32::from_le_bytes([y[0], y[1], y[2], y[3]]) as u64;
+            match dst {
+                RegOrMem::Reg(r) if r < 16 => {
+                    write_reg_concrete(&mut s.regs, r, Width::W32, true, v);
+                }
+                RegOrMem::Mem(addr) => {
+                    let ea = eval_addr_concrete(s, addr, fallthrough);
+                    write_mem_concrete(s, ea, Width::W32, v)?;
+                }
+                _ => return Err(format!("invalid VMOVD dst at rip={:#x}", s.rip)),
+            }
+        }
+        SimdInst::VmovqFromXmm { dst, src } => {
+            if src >= 16 {
+                return Err(format!("invalid VMOVQ src at rip={:#x}", s.rip));
+            }
+            let y = read_ymm_concrete(&s.ymm, src);
+            let v = u64::from_le_bytes([y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]]);
+            match dst {
+                RegOrMem::Reg(r) if r < 16 => {
+                    write_reg_concrete(&mut s.regs, r, Width::W64, true, v);
+                }
+                RegOrMem::Mem(addr) => {
+                    let ea = eval_addr_concrete(s, addr, fallthrough);
+                    write_mem_concrete(s, ea, Width::W64, v)?;
+                }
+                _ => return Err(format!("invalid VMOVQ dst at rip={:#x}", s.rip)),
+            }
+        }
+        SimdInst::Vpbroadcast {
+            is_256,
+            elem,
+            dst,
+            src_is_mem,
+            src_reg,
+            src_mem,
+        } => {
+            if dst >= 16 {
+                return Err(format!("invalid VPBROADCAST dst at rip={:#x}", s.rip));
+            }
+            let src_bytes = if !src_is_mem {
+                if src_reg >= 16 {
+                    return Err(format!("invalid VPBROADCAST src reg at rip={:#x}", s.rip));
+                }
+                read_ymm_concrete(&s.ymm, src_reg)
+            } else {
+                let w = simd_elem_width(elem);
+                let ea = eval_addr_concrete(s, src_mem, fallthrough);
+                let v = read_mem_concrete(s, ea, w)?;
+                let mut bs = [0u8; 32];
+                bs[0..8].copy_from_slice(&v.to_le_bytes());
+                bs
+            };
+            let out = eval_broadcast_concrete(elem, is_256, &src_bytes);
+            write_ymm_concrete(&mut s.ymm, dst, &out);
+        }
+        SimdInst::Vbroadcasti128 { dst, src } => {
+            if dst >= 16 {
+                return Err(format!("invalid VBROADCASTI128 dst at rip={:#x}", s.rip));
+            }
+            let ea = eval_addr_concrete(s, src, fallthrough);
+            let v = read_vec_mem_concrete(s, ea, 16)?;
+            let mut out = [0u8; 32];
+            out[0..16].copy_from_slice(&v[0..16]);
+            out[16..32].copy_from_slice(&v[0..16]);
+            write_ymm_concrete(&mut s.ymm, dst, &out);
+        }
+        SimdInst::SimdBin {
+            op,
+            is_256,
+            dst,
+            src1,
+            src2_is_mem,
+            src2_reg,
+            src2_mem,
+        } => {
+            let n = if is_256 { 32 } else { 16 };
+            if dst >= 16 || src1 >= 16 || (matches!(op, SimdAluOp::Vpermd) && !is_256) {
+                return Err(format!("invalid SimdBin operands at rip={:#x}", s.rip));
+            }
+            let a = read_ymm_concrete(&s.ymm, src1);
+            let b = if !src2_is_mem {
+                if src2_reg >= 16 {
+                    return Err(format!("invalid SimdBin src2 reg at rip={:#x}", s.rip));
+                }
+                read_ymm_concrete(&s.ymm, src2_reg)
+            } else {
+                let ea = eval_addr_concrete(s, src2_mem, fallthrough);
+                read_vec_mem_concrete(s, ea, n)?
+            };
+            let out = eval_simd_bin_exec(op, &a, &b, is_256);
+            write_ymm_concrete(&mut s.ymm, dst, &out);
+        }
+        SimdInst::SimdShiftImm {
+            op,
+            is_256,
+            dst,
+            src,
+            imm,
+        } => {
+            if dst >= 16 || src >= 16 {
+                return Err(format!("invalid SimdShiftImm operands at rip={:#x}", s.rip));
+            }
+            let a = read_ymm_concrete(&s.ymm, src);
+            let out = eval_simd_shift_imm_exec(op, &a, imm, is_256);
+            write_ymm_concrete(&mut s.ymm, dst, &out);
+        }
+        SimdInst::SimdShuffleImm {
+            op,
+            is_256,
+            dst,
+            src_is_mem,
+            src_reg,
+            src_mem,
+            imm,
+        } => {
+            let n = if is_256 { 32 } else { 16 };
+            if dst >= 16 {
+                return Err(format!("invalid SimdShuffleImm dst at rip={:#x}", s.rip));
+            }
+            let a = if !src_is_mem {
+                if src_reg >= 16 {
+                    return Err(format!(
+                        "invalid SimdShuffleImm src reg at rip={:#x}",
+                        s.rip
+                    ));
+                }
+                read_ymm_concrete(&s.ymm, src_reg)
+            } else {
+                let ea = eval_addr_concrete(s, src_mem, fallthrough);
+                read_vec_mem_concrete(s, ea, n)?
+            };
+            let out = eval_simd_shuffle_imm_exec(op, &a, imm, is_256);
+            write_ymm_concrete(&mut s.ymm, dst, &out);
+        }
+        SimdInst::SimdBinImm {
+            op,
+            is_256,
+            dst,
+            src1,
+            src2_is_mem,
+            src2_reg,
+            src2_mem,
+            imm,
+        } => {
+            let n = if matches!(op, SimdBinImmOp::Vinserti128) || !is_256 {
+                16
+            } else {
+                32
+            };
+            if dst >= 16
+                || src1 >= 16
+                || (matches!(op, SimdBinImmOp::Vperm2i128 | SimdBinImmOp::Vinserti128) && !is_256)
+            {
+                return Err(format!("invalid SimdBinImm operands at rip={:#x}", s.rip));
+            }
+            let a = read_ymm_concrete(&s.ymm, src1);
+            let b = if !src2_is_mem {
+                if src2_reg >= 16 {
+                    return Err(format!("invalid SimdBinImm src2 reg at rip={:#x}", s.rip));
+                }
+                read_ymm_concrete(&s.ymm, src2_reg)
+            } else {
+                let ea = eval_addr_concrete(s, src2_mem, fallthrough);
+                read_vec_mem_concrete(s, ea, n)?
+            };
+            let out = eval_simd_bin_imm_exec(op, &a, &b, imm, is_256);
+            write_ymm_concrete(&mut s.ymm, dst, &out);
+        }
+        SimdInst::Vextracti128 {
+            dst_is_mem,
+            dst_reg,
+            dst_mem,
+            src,
+            imm,
+        } => {
+            if src >= 16 {
+                return Err(format!("invalid VEXTRACTI128 src at rip={:#x}", s.rip));
+            }
+            let y = read_ymm_concrete(&s.ymm, src);
+            let off = if (imm & 1) != 0 { 16 } else { 0 };
+            let mut out = [0u8; 32];
+            out[0..16].copy_from_slice(&y[off..off + 16]);
+            if !dst_is_mem {
+                if dst_reg >= 16 {
+                    return Err(format!("invalid VEXTRACTI128 dst reg at rip={:#x}", s.rip));
+                }
+                write_ymm_concrete(&mut s.ymm, dst_reg, &out);
+            } else {
+                let ea = eval_addr_concrete(s, dst_mem, fallthrough);
+                write_vec_mem_concrete(s, ea, 16, &out)?;
+            }
+        }
+    }
+    s.rip = fallthrough;
+    Ok(())
 }
 
 /// Solve a concrete `WitnessPubEnv` for an M1 `RootEntryBuilder` by assigning scalar variables
@@ -1952,6 +2458,7 @@ fn solve_leaf_ct_entry_env(
     for (k, &b) in pe.rdata.iter().enumerate() {
         pub_mem.insert(pe.rdata_base + (k as u64), b);
     }
+    populate_fixed_public_ro_caps(nodes, &builder.regions, &mut pub_mem);
 
     // Pass 1: find tightest lower/upper bounds for direct `Var(v)` nodes appearing in `Ule`/`Ult`.
     let mut lo = vec![0u64; num_vars];
@@ -2130,7 +2637,7 @@ pub fn verify_leaf_ct_entry_witness_and_exec(
                         mem1.insert(addr, v);
                         mem2.insert(addr, v);
                     }
-                    WitnessSecByte::Param(_) => {
+                    WitnessSecByte::Param(_) | WitnessSecByte::CallerXmm(_) => {
                         mem1.insert(addr, 0x11);
                         mem2.insert(addr, 0x11);
                     }
@@ -2146,7 +2653,7 @@ pub fn verify_leaf_ct_entry_witness_and_exec(
                         mem1.insert(addr, v);
                         mem2.insert(addr, v);
                     }
-                    WitnessSecByte::Param(_) => {
+                    WitnessSecByte::Param(_) | WitnessSecByte::CallerXmm(_) => {
                         mem1.insert(addr, 0x11);
                         mem2.insert(addr, 0x11);
                     }
@@ -2173,7 +2680,7 @@ pub fn verify_leaf_ct_entry_witness_and_exec(
                 regs1[i] = v;
                 regs2[i] = v;
             }
-            WitnessSecByte::Param(_) => {
+            WitnessSecByte::Param(_) | WitnessSecByte::CallerXmm(_) => {
                 regs1[i] = 0x11;
                 regs2[i] = 0x11;
             }
@@ -2197,6 +2704,7 @@ pub fn verify_leaf_ct_entry_witness_and_exec(
         rip: entry_rip,
         irq_handler_rip: 0,
         regs: regs1,
+        ymm: [0u8; 512],
         flags,
         if_flag: false,
         mem_readable: mem_readable.clone(),
@@ -2209,6 +2717,7 @@ pub fn verify_leaf_ct_entry_witness_and_exec(
         rip: entry_rip,
         irq_handler_rip: 0,
         regs: regs2,
+        ymm: [0u8; 512],
         flags,
         if_flag: false,
         mem_readable,

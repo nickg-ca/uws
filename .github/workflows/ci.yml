@@ -194,6 +194,8 @@ jobs:
             args: --verify-module symbolic::block
           - shard: bundle_term_theorems
             args: --verify-module symbolic::bundle --verify-module symbolic::term --verify-module symbolic::theorems::handoff --verify-module symbolic::theorems::leaf_ct --verify-module symbolic::theorems::safety_cfi --verify-module symbolic::theorems::secrecy
+          - shard: simd
+            args: --verify-module isa::simd --verify-module symbolic::simd --verify-module symbolic::simd_block
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Verify shard coverage of every verus! module in crates/x86-ct/src

@@ -39,7 +39,7 @@ impl ProofCtx {
                         _ => sequential_src = false,
                     }
                 }
-                AbsByte::Secret | AbsByte::Param(_) => return None,
+                AbsByte::Secret | AbsByte::Param(_) | AbsByte::CallerXmm(_) => return None,
             }
         }
 

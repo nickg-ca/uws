@@ -32,7 +32,7 @@ use super::explorer::{
 use crate::contracts::{BoundaryCallEdge, BoundaryModuleId, CompositionalUnitCert, DeclaredFnSpec};
 
 const CODEC_MAGIC: &[u8; 4] = b"UCDC";
-const CODEC_VERSION: u32 = 3;
+const CODEC_VERSION: u32 = 4;
 
 pub struct Writer {
     buf: Vec<u8>,
@@ -400,6 +400,10 @@ fn w_abs_byte(w: &mut Writer, v: AbsByte) {
             w.u16(node);
             w.u8(byte_idx);
         }
+        AbsByte::CallerXmm(slot) => {
+            w.u8(4);
+            w.u8(slot);
+        }
     }
 }
 
@@ -412,6 +416,7 @@ fn r_abs_byte(r: &mut Reader<'_>) -> Result<AbsByte, String> {
             node: r.u16()?,
             byte_idx: r.u8()?,
         }),
+        4 => Ok(AbsByte::CallerXmm(r.u8()?)),
         v => Err(format!("cert_codec: invalid AbsByte {v}")),
     }
 }
@@ -2146,6 +2151,20 @@ fn r_block_cert(r: &mut Reader<'_>) -> Result<OwnedBlockCert, String> {
     })
 }
 
+fn w_sym_ymm_state(w: &mut Writer, y: &uws_x86_ct::symbolic::simd::SymYmmState) {
+    for &b in &y.bytes {
+        w_abs_byte(w, b);
+    }
+}
+
+fn r_sym_ymm_state(r: &mut Reader<'_>) -> Result<uws_x86_ct::symbolic::simd::SymYmmState, String> {
+    let mut bytes = [AbsByte::Secret; 512];
+    for b in &mut bytes {
+        *b = r_abs_byte(r)?;
+    }
+    Ok(uws_x86_ct::symbolic::simd::SymYmmState { bytes })
+}
+
 fn w_func_cert(w: &mut Writer, f: &OwnedFuncCert) {
     w.str(&f.name);
     w.u64(f.entry_rip);
@@ -2167,6 +2186,9 @@ fn w_func_cert(w: &mut Writer, f: &OwnedFuncCert) {
     w.vec(&f.exit_overrides, w_tracked_mem_byte);
     w.opt(&f.alt_exit, w_alt_exit_spec);
     w.vec(&f.blocks, w_block_cert);
+    w.bool(f.uses_simd);
+    w.vec(&f.block_entry_ymms, w_sym_ymm_state);
+    w.opt(&f.exit_ymm, w_sym_ymm_state);
 }
 
 fn r_func_cert(r: &mut Reader<'_>) -> Result<OwnedFuncCert, String> {
@@ -2191,6 +2213,9 @@ fn r_func_cert(r: &mut Reader<'_>) -> Result<OwnedFuncCert, String> {
         exit_overrides: r.vec(r_tracked_mem_byte)?,
         alt_exit: r.opt(r_alt_exit_spec)?,
         blocks: r.vec(r_block_cert)?,
+        uses_simd: r.bool()?,
+        block_entry_ymms: r.vec(r_sym_ymm_state)?,
+        exit_ymm: r.opt(r_sym_ymm_state)?,
     })
 }
 
@@ -3018,6 +3043,9 @@ mod tests {
                 exit_overrides: vec![],
                 alt_exit: None,
                 blocks: vec![],
+                uses_simd: false,
+                block_entry_ymms: vec![],
+                exit_ymm: None,
             },
             internal_callees: HashMap::new(),
             stub_targets: HashMap::from([(2, (0x140002000, 0, 0x1f))]),

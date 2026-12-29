@@ -402,6 +402,7 @@ pub open spec fn spec_layout_matches_root_func(
 ) -> bool {
     layout.stack_top >= 512u64 * 1024u64
         && bundle.funcs@.len() >= 1
+        && !bundle.funcs@[0].uses_simd
         && bundle.funcs@[0].entry_rip == layout.run_network_rip
         && bundle.funcs@[0].expected_irq_rip == Some(layout.isr_entry_rip)
         && bundle.funcs@[0].num_func_vars == layout.num_func_vars
@@ -424,7 +425,7 @@ pub(crate) fn check_layout_matches_root_func(
         return false;
     }
     let root = &bundle.funcs[0];
-    if root.entry_rip != layout.run_network_rip {
+    if root.uses_simd || root.entry_rip != layout.run_network_rip {
         return false;
     }
     match root.expected_irq_rip {
@@ -966,7 +967,7 @@ pub(crate) proof fn lemma_block_prefix_cfi(
         (spec_eval_node(bundle.funcs@[fi].blocks@[bi].nodes@, bundle.funcs@[fi].regions@[0].base_node as nat, env) as int)
             + (spec_eval_node(bundle.funcs@[fi].blocks@[bi].nodes@, bundle.funcs@[fi].regions@[0].len_node as nat, env) as int)
             <= (u64::MAX as int),
-        rel_matches(spec_block_entry_rel(bundle.funcs@[fi], bundle.funcs@[fi].blocks@[bi], env), param_env, s),
+        rel_matches(spec_eff_m3_block_entry_rel(bundle.funcs@[fi], bundle.funcs@[fi].blocks@[bi], None, bi, env), param_env, s),
         spec_region_invs_hold(bundle.funcs@[fi].blocks@[bi].nodes@, bundle.funcs@[fi].regions@, bundle.funcs@[fi].region_invs@, env, s),
     ensures
         spec_exec_concrete_steps(code, code_base, Seq::empty(), ext_tape, s, t).is_some(),
@@ -1452,9 +1453,16 @@ pub fn check_symbolic_bundle(
                     ),
             decreases nb - bi,
         {
-            if !check_symbolic_block_cert(
-                bundle.funcs, bundle.m3_funcs, fj, bi, rps, code, code_base, rdata_base, rdata, policy,
-            ) {
+            let ok_blk = if bundle.funcs[fj].uses_simd {
+                crate::symbolic::simd_block::check_simd_leaf_block_cert(
+                    bundle.funcs, bundle.m3_funcs, fj, bi, rps, code, code_base, rdata_base, rdata, policy,
+                )
+            } else {
+                check_symbolic_block_cert(
+                    bundle.funcs, bundle.m3_funcs, fj, bi, rps, code, code_base, rdata_base, rdata, policy,
+                )
+            };
+            if !ok_blk {
                 return false;
             }
             bi += 1;
@@ -2299,6 +2307,7 @@ proof fn lemma_symbolic_sim_edge_tail(
             && (policy.check_cfi_and_stack ==>
                 spec_m2_obs_cfi_ret(bundle, code, code_base, spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, used_steps).unwrap().obs))),
 {
+    reveal(spec_symbolic_bundle_valid);
     let m3_funcs_opt = spec_m3_funcs_opt_of_ref(bundle.m3_funcs);
     let m3_func_opt = spec_m3_opt_at(m3_funcs_opt, fn_idx);
     let func = bundle.funcs@[fn_idx];
@@ -2470,6 +2479,378 @@ proof fn lemma_bundle_call_facts(
 
 /// Unified mutual fuel-induction simulation theorem across Milestones M1, M2, and M3.
 #[verifier::spinoff_prover]
+#[verifier::rlimit(100)]
+#[allow(clippy::too_many_arguments)]
+proof fn lemma_symbolic_sim_block_ret(
+    bundle: CertBundle<'_>,
+    layout_opt: Option<SteadyStateLayout>,
+    fn_idx: int,
+    b_idx: int,
+    code: Seq<u8>,
+    code_base: u64,
+    rps: Seq<ReleasePointSpec>,
+    rdata_base: u64,
+    rdata: Seq<u8>,
+    sentinel_rip: u64,
+    policy: SymbolicPolicy,
+    env: PubEnv,
+    param_env1: Seq<u8>,
+    param_env2: Seq<u8>,
+    ext_tape: Seq<ExtStepInput>,
+    s1: SpecConcreteState,
+    s2: SpecConcreteState,
+    fuel: nat,
+    m: nat,
+)
+    requires
+        spec_symbolic_bundle_valid(bundle, layout_opt, rps, code, code_base, rdata, rdata_base, sentinel_rip, policy),
+        0 <= fn_idx < bundle.funcs@.len(),
+        0 <= b_idx < bundle.funcs@[fn_idx].blocks@.len(),
+        m == (bundle.funcs@[fn_idx].blocks@[b_idx].inst_hints@.len() + 1) as nat,
+        fuel >= m,
+        policy.diverging_root ==> fn_idx != 0,
+        spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, m).is_some(),
+        spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, m).is_some(),
+        forall|t: nat| t <= m ==> (
+            #[trigger] spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, t).is_some()
+            && spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, t).is_some()
+        ),
+        forall|t: nat, suf1: Seq<ReleasedValue>, suf2: Seq<ReleasedValue>|
+            #![trigger
+                spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, t).unwrap().released.add(suf1),
+                spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, t).unwrap().released.add(suf2)
+            ]
+            t <= m
+                && spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, t).unwrap().released.add(suf1)
+                    == spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, t).unwrap().released.add(suf2)
+            ==> ({
+                let tr1 = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, t).unwrap();
+                let tr2 = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, t).unwrap();
+                tr1.released == tr2.released
+                    && suf1 == suf2
+                    && tr1.obs == tr2.obs
+                    && tr1.final_state.rip == tr2.final_state.rip
+            }),
+        policy.single_trace ==> s1 == s2 && param_env1 == param_env2,
+        ({
+            let tr1_m = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, m).unwrap();
+            let tr2_m = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, m).unwrap();
+            tr1_m.released == tr2_m.released
+                && tr1_m.obs == tr2_m.obs
+                && tr1_m.final_state.rip == tr2_m.final_state.rip
+                && tr1_m.final_state.rip == spec_eval_node(bundle.funcs@[fn_idx].func_nodes@, bundle.funcs@[fn_idx].ret_addr_node as nat, env)
+        }),
+        policy.check_cfi_and_stack ==>
+            spec_m2_obs_cfi_ret(bundle, code, code_base, spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, m).unwrap().obs),
+        ({
+            let m3_func_opt = spec_m3_opt_at(spec_m3_funcs_opt_of_ref(bundle.m3_funcs), fn_idx);
+            let func = bundle.funcs@[fn_idx];
+            let s1_m = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, m).unwrap().final_state;
+            let s2_m = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, m).unwrap().final_state;
+            exists|use_alt: bool, exit_env: PubEnv|
+                spec_func_exit_ok(func, use_alt)
+                && exit_env.vars.len() >= (func.num_exit_vars as nat)
+                && spec_env_agrees_func_prefix(func.num_func_vars as nat, exit_env, env)
+                && spec_all_constraints_hold(func.func_nodes@, spec_func_exit_postconditions(func, use_alt), exit_env)
+                && (use_alt ==> (
+                    spec_mask_subset(spec_eff_m3_func_alt_exit_untouched(m3_func_opt), spec_eff_m3_untouched(m3_func_opt, b_idx))
+                    && spec_untouched_mem_holds(
+                        func.func_nodes@, func.regions@, spec_eff_m3_func_alt_exit_untouched(m3_func_opt), exit_env, s1, s1_m,
+                    )
+                    && spec_untouched_mem_holds(
+                        func.func_nodes@, func.regions@, spec_eff_m3_func_alt_exit_untouched(m3_func_opt), exit_env, s2, s2_m,
+                    )
+                ))
+                && #[trigger] rel_matches(spec_eff_m3_func_exit_rel_k(func, m3_func_opt, use_alt, exit_env), param_env1, s1_m)
+                && rel_matches(spec_eff_m3_func_exit_rel_k(func, m3_func_opt, use_alt, exit_env), param_env2, s2_m)
+                && spec_func_region_invs_hold(func, exit_env, s1_m)
+                && spec_func_region_invs_hold(func, exit_env, s2_m)
+        }),
+    ensures
+        exists|used_steps: nat, use_alt: bool, exit_env: PubEnv|
+            #[trigger] spec_symbolic_sim_returned(
+                bundle.funcs@, spec_m3_funcs_opt_of_ref(bundle.m3_funcs), fn_idx,
+                code, code_base, rps, ext_tape, env, param_env1, param_env2,
+                spec_eff_m3_untouched(spec_m3_opt_at(spec_m3_funcs_opt_of_ref(bundle.m3_funcs), fn_idx), b_idx),
+                s1, s2, fuel, used_steps, use_alt, exit_env, policy.diverging_root,
+            )
+            && (policy.check_cfi_and_stack ==>
+                spec_m2_obs_cfi_ret(bundle, code, code_base, spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, used_steps).unwrap().obs)),
+{
+    reveal(spec_symbolic_bundle_valid);
+    let m3_funcs_opt = spec_m3_funcs_opt_of_ref(bundle.m3_funcs);
+    let m3_func_opt = spec_m3_opt_at(m3_funcs_opt, fn_idx);
+    let func = bundle.funcs@[fn_idx];
+    let tr1_m = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, m).unwrap();
+    let tr2_m = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, m).unwrap();
+    let s1_m = tr1_m.final_state;
+    let s2_m = tr2_m.final_state;
+    let (use_alt, exit_env) = choose|use_alt: bool, exit_env: PubEnv|
+        spec_func_exit_ok(func, use_alt)
+        && exit_env.vars.len() >= (func.num_exit_vars as nat)
+        && spec_env_agrees_func_prefix(func.num_func_vars as nat, exit_env, env)
+        && spec_all_constraints_hold(func.func_nodes@, spec_func_exit_postconditions(func, use_alt), exit_env)
+        && (use_alt ==> (
+            spec_mask_subset(spec_eff_m3_func_alt_exit_untouched(m3_func_opt), spec_eff_m3_untouched(m3_func_opt, b_idx))
+            && spec_untouched_mem_holds(
+                func.func_nodes@, func.regions@, spec_eff_m3_func_alt_exit_untouched(m3_func_opt), exit_env, s1, s1_m,
+            )
+            && spec_untouched_mem_holds(
+                func.func_nodes@, func.regions@, spec_eff_m3_func_alt_exit_untouched(m3_func_opt), exit_env, s2, s2_m,
+            )
+        ))
+        && #[trigger] rel_matches(spec_eff_m3_func_exit_rel_k(func, m3_func_opt, use_alt, exit_env), param_env1, s1_m)
+        && rel_matches(spec_eff_m3_func_exit_rel_k(func, m3_func_opt, use_alt, exit_env), param_env2, s2_m)
+        && spec_func_region_invs_hold(func, exit_env, s1_m)
+        && spec_func_region_invs_hold(func, exit_env, s2_m);
+    lemma_exec_steps_static_maps(code, code_base, rps, ext_tape, s1, m);
+    lemma_exec_steps_static_maps(code, code_base, rps, ext_tape, s2, m);
+    lemma_exec_steps_perm_frame(code, code_base, rps, ext_tape, s1, s1, m);
+    lemma_exec_steps_perm_frame(code, code_base, rps, ext_tape, s2, s2, m);
+    assert forall|a: u64|
+        !#[trigger] s1.mem_writable[a] && !s2.mem_writable[a]
+            && s1.mem_dma[a] == s2.mem_dma[a]
+            && s1.mem[a] == s2.mem[a]
+        implies s1_m.mem[a] == s2_m.mem[a]
+    by {
+        lemma_exec_steps_pair_non_writable_agree(code, code_base, rps, ext_tape, s1, s2, m, a);
+    };
+    lemma_exec_steps_snoc(code, code_base, rps, ext_tape, s1, (m - 1) as nat);
+    lemma_exec_steps_snoc(code, code_base, rps, ext_tape, s2, (m - 1) as nat);
+    if s1 == s2 {
+        assert(s1_m == s2_m);
+    }
+    assert(tr1_m.obs.len() == m && tr1_m.obs[(m - 1) as int].next_rip == s1_m.rip);
+    assert(forall|a: u64| !#[trigger] s1.mem_writable[a] && !s1.mem_dma[a] ==> s1_m.mem[a] == s1.mem[a]);
+    assert(forall|a: u64| !#[trigger] s2.mem_writable[a] && !s2.mem_dma[a] ==> s2_m.mem[a] == s2.mem[a]);
+    assert(s1_m.mem_dma == s1.mem_dma && s2_m.mem_dma == s2.mem_dma);
+    assert(spec_eff_m3_func_exit_rel_k(bundle.funcs@[fn_idx], spec_m3_opt_at(m3_funcs_opt, fn_idx), use_alt, exit_env)
+        == spec_eff_m3_func_exit_rel_k(func, m3_func_opt, use_alt, exit_env));
+    assert(spec_m3_funcs_opt_len_eq(bundle.funcs@, m3_funcs_opt));
+    assert(forall|t: nat, suf1: Seq<ReleasedValue>, suf2: Seq<ReleasedValue>|
+        #![trigger
+            spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, t).unwrap().released.add(suf1),
+            spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, t).unwrap().released.add(suf2)
+        ]
+        t <= m
+            && spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, t).unwrap().released.add(suf1)
+                == spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, t).unwrap().released.add(suf2)
+        ==> ({
+            let tr1 = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, t).unwrap();
+            let tr2 = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, t).unwrap();
+            tr1.released == tr2.released && suf1 == suf2 && tr1.obs == tr2.obs && tr1.final_state.rip == tr2.final_state.rip
+        }));
+    assert(spec_symbolic_sim_returned(
+        bundle.funcs@, m3_funcs_opt, fn_idx,
+        code, code_base, rps, ext_tape, env, param_env1, param_env2,
+        spec_eff_m3_untouched(m3_func_opt, b_idx),
+        s1, s2, fuel, m, use_alt, exit_env, policy.diverging_root,
+    ));
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(100)]
+#[allow(clippy::too_many_arguments)]
+proof fn lemma_symbolic_sim_block_prefix_cfi_step(
+    bundle: CertBundle<'_>,
+    layout_opt: Option<SteadyStateLayout>,
+    fn_idx: int,
+    b_idx: int,
+    code: Seq<u8>,
+    code_base: u64,
+    rps: Seq<ReleasePointSpec>,
+    rdata_base: u64,
+    rdata: Seq<u8>,
+    sentinel_rip: u64,
+    policy: SymbolicPolicy,
+    env: PubEnv,
+    param_env1: Seq<u8>,
+    ext_tape: Seq<ExtStepInput>,
+    s1: SpecConcreteState,
+    nh: nat,
+    m: nat,
+)
+    requires
+        spec_symbolic_bundle_valid(bundle, layout_opt, rps, code, code_base, rdata, rdata_base, sentinel_rip, policy),
+        policy.check_cfi_and_stack,
+        0 <= fn_idx < bundle.funcs@.len(),
+        0 <= b_idx < bundle.funcs@[fn_idx].blocks@.len(),
+        nh == bundle.funcs@[fn_idx].blocks@[b_idx].inst_hints@.len(),
+        m == nh + 1,
+        env.vars.len() >= (bundle.funcs@[fn_idx].blocks@[b_idx].num_entry_vars as nat),
+        spec_pub_mem_matches_rdata(rdata_base, rdata, env.pub_mem),
+        spec_all_constraints_hold(bundle.funcs@[fn_idx].func_nodes@, bundle.funcs@[fn_idx].preconditions@, env),
+        spec_all_constraints_hold(
+            bundle.funcs@[fn_idx].blocks@[b_idx].nodes@,
+            bundle.funcs@[fn_idx].blocks@[b_idx].assumptions@.subrange(0, bundle.funcs@[fn_idx].blocks@[b_idx].num_entry_assumptions as int),
+            env,
+        ),
+        spec_regions_env_valid(bundle.funcs@[fn_idx].blocks@[b_idx].nodes@, bundle.funcs@[fn_idx].regions@, rdata_base, rdata, env),
+        rel_matches(
+            spec_eff_m3_block_entry_rel(bundle.funcs@[fn_idx], bundle.funcs@[fn_idx].blocks@[b_idx], spec_m3_opt_at(spec_m3_funcs_opt_of_ref(bundle.m3_funcs), fn_idx), b_idx, env),
+            param_env1, s1,
+        ),
+        spec_region_invs_hold(bundle.funcs@[fn_idx].blocks@[b_idx].nodes@, bundle.funcs@[fn_idx].regions@, bundle.funcs@[fn_idx].region_invs@, env, s1),
+        spec_m2_block_safety(bundle, fn_idx, b_idx, code, code_base, rdata_base, rdata),
+        spec_m2_stack_floor(layout_opt.unwrap().stack_top)
+            <= spec_eval_node(bundle.funcs@[fn_idx].func_nodes@, bundle.funcs@[fn_idx].regions@[0].base_node as nat, env),
+        (spec_eval_node(bundle.funcs@[fn_idx].func_nodes@, bundle.funcs@[fn_idx].regions@[0].base_node as nat, env) as int)
+            + (spec_eval_node(bundle.funcs@[fn_idx].func_nodes@, bundle.funcs@[fn_idx].regions@[0].len_node as nat, env) as int)
+            <= (layout_opt.unwrap().stack_top as int),
+        forall|t: nat| t <= m ==> #[trigger] spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, t).is_some(),
+    ensures
+        ({
+            let tr1_m = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, m).unwrap();
+            tr1_m.obs.len() == m
+                && tr1_m.obs[(m - 1) as int].next_rip == tr1_m.final_state.rip
+                && (forall|t: int| 0 <= t < tr1_m.obs.len() ==> (
+                spec_cert_listed_inst_boundary(bundle, code, code_base, (#[trigger] tr1_m.obs[t]).rip)
+                && !spec_inst_is_indirect_branch(code, code_base, tr1_m.obs[t].rip)
+                && (t < tr1_m.obs.len() - 1 ==> spec_cert_listed_inst_boundary(bundle, code, code_base, tr1_m.obs[t].next_rip))
+            ))
+        }),
+{
+    let tr1_m = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, m).unwrap();
+    lemma_bundle_block_facts(bundle, layout_opt, rps, code, code_base, rdata, rdata_base, sentinel_rip, policy, fn_idx, b_idx);
+    let func = bundle.funcs@[fn_idx];
+    let block = func.blocks@[b_idx];
+    assert(rps =~= Seq::<ReleasePointSpec>::empty());
+    lemma_stack_region_nodes_agree(func, block, rdata_base, rdata, env, env);
+    lemma_block_prefix_cfi(bundle, fn_idx, b_idx, code, code_base, rdata_base, rdata, env, param_env1, ext_tape, s1, nh);
+    lemma_exec_steps_snoc(code, code_base, rps, ext_tape, s1, nh);
+    let tr1_nh = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, nh).unwrap();
+    lemma_block_idx_listed(bundle, fn_idx, b_idx, code, code_base, rdata_base, rdata, nh, tr1_nh.final_state.rip);
+    assert forall|t: int| 0 <= t < tr1_m.obs.len() implies (
+        spec_cert_listed_inst_boundary(bundle, code, code_base, (#[trigger] tr1_m.obs[t]).rip)
+        && !spec_inst_is_indirect_branch(code, code_base, tr1_m.obs[t].rip)
+        && (t < tr1_m.obs.len() - 1 ==> spec_cert_listed_inst_boundary(bundle, code, code_base, tr1_m.obs[t].next_rip))
+    ) by {
+        if t < nh {
+            assert(tr1_m.obs[t] == tr1_nh.obs[t]);
+        } else {
+            assert(tr1_m.obs[t].rip == tr1_nh.final_state.rip);
+        }
+    };
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(100)]
+#[allow(clippy::too_many_arguments)]
+proof fn lemma_symbolic_sim_block_edge_exhausted(
+    bundle: CertBundle<'_>,
+    layout_opt: Option<SteadyStateLayout>,
+    fn_idx: int,
+    next_b: int,
+    code: Seq<u8>,
+    code_base: u64,
+    rps: Seq<ReleasePointSpec>,
+    rdata_base: u64,
+    rdata: Seq<u8>,
+    sentinel_rip: u64,
+    policy: SymbolicPolicy,
+    env: PubEnv,
+    next_env: PubEnv,
+    param_env1: Seq<u8>,
+    param_env2: Seq<u8>,
+    ext_tape: Seq<ExtStepInput>,
+    s1: SpecConcreteState,
+    s2: SpecConcreteState,
+    m: nat,
+)
+    requires
+        spec_symbolic_bundle_valid(bundle, layout_opt, rps, code, code_base, rdata, rdata_base, sentinel_rip, policy),
+        0 <= fn_idx < bundle.funcs@.len(),
+        0 <= next_b < bundle.funcs@[fn_idx].blocks@.len(),
+        m >= 1,
+        next_env.vars.len() >= (bundle.funcs@[fn_idx].blocks@[next_b].num_entry_vars as nat),
+        spec_env_agrees_func_prefix(bundle.funcs@[fn_idx].num_func_vars as nat, next_env, env),
+        spec_pub_mem_matches_rdata(rdata_base, rdata, env.pub_mem),
+        spec_all_constraints_hold(bundle.funcs@[fn_idx].func_nodes@, bundle.funcs@[fn_idx].preconditions@, next_env),
+        spec_all_constraints_hold(
+            bundle.funcs@[fn_idx].blocks@[next_b].nodes@,
+            bundle.funcs@[fn_idx].blocks@[next_b].assumptions@.subrange(0, bundle.funcs@[fn_idx].blocks@[next_b].num_entry_assumptions as int),
+            next_env,
+        ),
+        spec_regions_env_valid(bundle.funcs@[fn_idx].blocks@[next_b].nodes@, bundle.funcs@[fn_idx].regions@, rdata_base, rdata, next_env),
+        forall|t: nat| t <= m ==> (
+            #[trigger] spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, t).is_some()
+            && spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, t).is_some()
+        ),
+        forall|t: nat, suf1: Seq<ReleasedValue>, suf2: Seq<ReleasedValue>|
+            #![trigger
+                spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, t).unwrap().released.add(suf1),
+                spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, t).unwrap().released.add(suf2)
+            ]
+            t <= m
+                && spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, t).unwrap().released.add(suf1)
+                    == spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, t).unwrap().released.add(suf2)
+            ==> ({
+                let tr1 = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, t).unwrap();
+                let tr2 = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, t).unwrap();
+                tr1.released == tr2.released
+                    && suf1 == suf2
+                    && tr1.obs == tr2.obs
+                    && tr1.final_state.rip == tr2.final_state.rip
+            }),
+        ({
+            let tr1_m = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, m).unwrap();
+            let tr2_m = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, m).unwrap();
+            let s1_m = tr1_m.final_state;
+            let s2_m = tr2_m.final_state;
+            tr1_m.released == tr2_m.released
+                && tr1_m.obs == tr2_m.obs
+                && tr1_m.final_state.rip == tr2_m.final_state.rip
+                && rel_matches(
+                    spec_eff_m3_block_entry_rel(bundle.funcs@[fn_idx], bundle.funcs@[fn_idx].blocks@[next_b], spec_m3_opt_at(spec_m3_funcs_opt_of_ref(bundle.m3_funcs), fn_idx), next_b, next_env),
+                    param_env1, s1_m,
+                )
+                && rel_matches(
+                    spec_eff_m3_block_entry_rel(bundle.funcs@[fn_idx], bundle.funcs@[fn_idx].blocks@[next_b], spec_m3_opt_at(spec_m3_funcs_opt_of_ref(bundle.m3_funcs), fn_idx), next_b, next_env),
+                    param_env2, s2_m,
+                )
+                && spec_region_invs_hold(bundle.funcs@[fn_idx].blocks@[next_b].nodes@, bundle.funcs@[fn_idx].regions@, bundle.funcs@[fn_idx].region_invs@, next_env, s1_m)
+                && spec_region_invs_hold(bundle.funcs@[fn_idx].blocks@[next_b].nodes@, bundle.funcs@[fn_idx].regions@, bundle.funcs@[fn_idx].region_invs@, next_env, s2_m)
+                && spec_expected_irq_matches(bundle.funcs@[fn_idx], s1_m)
+                && spec_expected_irq_matches(bundle.funcs@[fn_idx], s2_m)
+                && spec_isr_frame_inv_holds(bundle.funcs@[fn_idx], next_env, s1_m)
+                && spec_isr_frame_inv_holds(bundle.funcs@[fn_idx], next_env, s2_m)
+        }),
+        policy.single_trace ==> s1 == s2 && param_env1 == param_env2,
+        policy.check_cfi_and_stack ==> (
+            spec_m2_stack_floor(layout_opt.unwrap().stack_top)
+                <= spec_eval_node(bundle.funcs@[fn_idx].func_nodes@, bundle.funcs@[fn_idx].regions@[0].base_node as nat, env)
+            && (spec_eval_node(bundle.funcs@[fn_idx].func_nodes@, bundle.funcs@[fn_idx].regions@[0].base_node as nat, env) as int)
+                + (spec_eval_node(bundle.funcs@[fn_idx].func_nodes@, bundle.funcs@[fn_idx].regions@[0].len_node as nat, env) as int)
+                <= (layout_opt.unwrap().stack_top as int)
+            && spec_m2_obs_cfi_ret(bundle, code, code_base, spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, m).unwrap().obs)
+        ),
+    ensures
+        spec_m3_sim_exhausted_full(bundle, layout_opt, code, code_base, rps, ext_tape, policy, s1, s2, m),
+{
+    let func = bundle.funcs@[fn_idx];
+    let tr1_m = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, m).unwrap();
+    let tr2_m = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, m).unwrap();
+    let s1_m = tr1_m.final_state;
+    let s2_m = tr2_m.final_state;
+    let tape_m = spec_ext_drop(ext_tape, m);
+    if policy.single_trace {
+        assert(s1_m == s2_m);
+    }
+    lemma_bundle_block_facts(bundle, layout_opt, rps, code, code_base, rdata, rdata_base, sentinel_rip, policy, fn_idx, next_b);
+    if !policy.diverging_root {
+        assert(spec_exec_concrete_steps(code, code_base, rps, tape_m, s1_m, 1).is_some());
+    }
+    if policy.check_cfi_and_stack {
+        lemma_exec_steps_snoc(code, code_base, rps, ext_tape, s1, (m - 1) as nat);
+        lemma_stack_region_nodes_agree(func, func.blocks@[next_b], rdata_base, rdata, env, next_env);
+        lemma_stack_region_nodes_agree(func, func.blocks@[next_b], rdata_base, rdata, next_env, next_env);
+        lemma_block_idx_listed(bundle, fn_idx, next_b, code, code_base, rdata_base, rdata, 0, s1_m.rip);
+        lemma_block_prefix_cfi(bundle, fn_idx, next_b, code, code_base, rdata_base, rdata, next_env, param_env1, tape_m, s1_m, 0);
+    }
+    assert(spec_m3_sim_exhausted(code, code_base, rps, ext_tape, s1, s2, m));
+}
+
+#[verifier::spinoff_prover]
 #[verifier::rlimit(180)]
 #[allow(clippy::too_many_arguments)]
 pub proof fn lemma_symbolic_sim_block(
@@ -2625,21 +3006,10 @@ spec_m3_sim_exhausted_full(bundle, layout_opt, code, code_base, rps, ext_tape, p
     let tape_m = spec_ext_drop(ext_tape, m);
 
     if policy.check_cfi_and_stack {
-        lemma_block_prefix_cfi(bundle, fn_idx, b_idx, code, code_base, rdata_base, rdata, env, param_env1, ext_tape, s1, nh);
-        lemma_exec_steps_snoc(code, code_base, rps, ext_tape, s1, nh);
-        let tr1_nh = spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, nh).unwrap();
-        lemma_block_idx_listed(bundle, fn_idx, b_idx, code, code_base, rdata_base, rdata, nh, tr1_nh.final_state.rip);
-        assert forall|t: int| 0 <= t < tr1_m.obs.len() implies (
-            spec_cert_listed_inst_boundary(bundle, code, code_base, (#[trigger] tr1_m.obs[t]).rip)
-            && !spec_inst_is_indirect_branch(code, code_base, tr1_m.obs[t].rip)
-            && (t < tr1_m.obs.len() - 1 ==> spec_cert_listed_inst_boundary(bundle, code, code_base, tr1_m.obs[t].next_rip))
-        ) by {
-            if t < nh {
-                assert(tr1_m.obs[t] == tr1_nh.obs[t]);
-            } else {
-                assert(tr1_m.obs[t].rip == tr1_nh.final_state.rip);
-            }
-        };
+        lemma_symbolic_sim_block_prefix_cfi_step(
+            bundle, layout_opt, fn_idx, b_idx, code, code_base, rps, rdata_base, rdata,
+            sentinel_rip, policy, env, param_env1, ext_tape, s1, nh, m,
+        );
     }
 
     match block.term {
@@ -2647,48 +3017,10 @@ spec_m3_sim_exhausted_full(bundle, layout_opt, code, code_base, rps, ext_tape, p
             assert(false);
         }
         BlockTermCert::Ret { .. } | BlockTermCert::Iretq(_) => {
-            assert(policy.diverging_root ==> fn_idx != 0);
-            let (use_alt, exit_env) = choose|use_alt: bool, exit_env: PubEnv|
-                spec_func_exit_ok(func, use_alt)
-                && exit_env.vars.len() >= (func.num_exit_vars as nat)
-                && spec_env_agrees_func_prefix(func.num_func_vars as nat, exit_env, env)
-                && spec_all_constraints_hold(func.func_nodes@, spec_func_exit_postconditions(func, use_alt), exit_env)
-                && (use_alt ==> (
-                    spec_mask_subset(spec_eff_m3_func_alt_exit_untouched(m3_func_opt), spec_eff_m3_untouched(m3_func_opt, b_idx))
-                    && spec_untouched_mem_holds(
-                        func.func_nodes@, func.regions@, spec_eff_m3_func_alt_exit_untouched(m3_func_opt), exit_env, s1, s1_m,
-                    )
-                    && spec_untouched_mem_holds(
-                        func.func_nodes@, func.regions@, spec_eff_m3_func_alt_exit_untouched(m3_func_opt), exit_env, s2, s2_m,
-                    )
-                ))
-                && #[trigger] rel_matches(spec_eff_m3_func_exit_rel_k(func, m3_func_opt, use_alt, exit_env), param_env1, s1_m)
-                && rel_matches(spec_eff_m3_func_exit_rel_k(func, m3_func_opt, use_alt, exit_env), param_env2, s2_m)
-                && spec_func_region_invs_hold(func, exit_env, s1_m)
-                && spec_func_region_invs_hold(func, exit_env, s2_m);
-            lemma_exec_steps_static_maps(code, code_base, rps, ext_tape, s1, m);
-            lemma_exec_steps_static_maps(code, code_base, rps, ext_tape, s2, m);
-            lemma_exec_steps_perm_frame(code, code_base, rps, ext_tape, s1, s1, m);
-            lemma_exec_steps_perm_frame(code, code_base, rps, ext_tape, s2, s2, m);
-            assert forall|a: u64|
-                !#[trigger] s1.mem_writable[a] && !s2.mem_writable[a]
-                    && s1.mem_dma[a] == s2.mem_dma[a]
-                    && s1.mem[a] == s2.mem[a]
-                implies s1_m.mem[a] == s2_m.mem[a]
-            by {
-                lemma_exec_steps_pair_non_writable_agree(code, code_base, rps, ext_tape, s1, s2, m, a);
-            };
-            lemma_exec_steps_snoc(code, code_base, rps, ext_tape, s1, (m - 1) as nat);
-            lemma_exec_steps_snoc(code, code_base, rps, ext_tape, s2, (m - 1) as nat);
-            if s1 == s2 {
-                assert(s1_m == s2_m);
-            }
-            assert(spec_symbolic_sim_returned(
-                bundle.funcs@, m3_funcs_opt, fn_idx,
-                code, code_base, rps, ext_tape, env, param_env1, param_env2,
-                spec_eff_m3_untouched(m3_func_opt, b_idx),
-                s1, s2, fuel, m, use_alt, exit_env, policy.diverging_root,
-            ));
+            lemma_symbolic_sim_block_ret(
+                bundle, layout_opt, fn_idx, b_idx, code, code_base, rps, rdata_base, rdata,
+                sentinel_rip, policy, env, param_env1, param_env2, ext_tape, s1, s2, fuel, m,
+            );
         }
         BlockTermCert::Jmp { .. }
         | BlockTermCert::Jcc { .. }
@@ -2736,20 +3068,10 @@ spec_m3_sim_exhausted_full(bundle, layout_opt, code, code_base, rps, ext_tape, p
                 lemma_block_idx_listed(bundle, fn_idx, next_b, code, code_base, rdata_base, rdata, 0, s1_m.rip);
             }
             if fuel == m {
-                assert forall|t: nat| t <= fuel implies (
-                    #[trigger] spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, t).is_some()
-                    && spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, t).is_some()
-                ) by {
-                    assert(t <= m);
-                };
-                if !policy.diverging_root {
-                    lemma_bundle_block_facts(bundle, layout_opt, rps, code, code_base, rdata, rdata_base, sentinel_rip, policy, fn_idx, next_b);
-                    assert(spec_exec_concrete_steps(code, code_base, rps, tape_m, s1_m, 1).is_some());
-                }
-                if policy.check_cfi_and_stack {
-                    lemma_block_prefix_cfi(bundle, fn_idx, next_b, code, code_base, rdata_base, rdata, next_env, param_env1, tape_m, s1_m, 0);
-                }
-                assert(spec_m3_sim_exhausted(code, code_base, rps, ext_tape, s1, s2, fuel));
+                lemma_symbolic_sim_block_edge_exhausted(
+                    bundle, layout_opt, fn_idx, next_b, code, code_base, rps, rdata_base, rdata,
+                    sentinel_rip, policy, env, next_env, param_env1, param_env2, ext_tape, s1, s2, m,
+                );
                 return;
             }
             let rem = (fuel - m) as nat;
@@ -2757,6 +3079,9 @@ spec_m3_sim_exhausted_full(bundle, layout_opt, code, code_base, rps, ext_tape, p
                 bundle, layout_opt, fn_idx, next_b, code, code_base, rps, rdata_base, rdata, sentinel_rip, policy,
                 next_env, param_env1, param_env2, tape_m, s1_m, s2_m, rem,
             );
+            if policy.check_cfi_and_stack {
+                assert(spec_m2_obs_cfi_full(bundle, code, code_base, tr1_m.obs));
+            }
             lemma_symbolic_sim_edge_tail(
                 bundle, layout_opt, fn_idx, b_idx, next_b, code, code_base, rps, rdata_base, rdata,
                 policy, env, next_env, param_env1, param_env2, ext_tape, s1, s2, m, fuel,
@@ -2835,20 +3160,10 @@ spec_m3_sim_exhausted_full(bundle, layout_opt, code, code_base, rps, ext_tape, p
                     lemma_block_idx_listed(bundle, fn_idx, next_b, code, code_base, rdata_base, rdata, 0, s1_m.rip);
                 }
                 if fuel == m {
-                    assert forall|t: nat| t <= fuel implies (
-                        #[trigger] spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, t).is_some()
-                        && spec_exec_concrete_steps(code, code_base, rps, ext_tape, s2, t).is_some()
-                    ) by {
-                        assert(t <= m);
-                    };
-                    if !policy.diverging_root {
-                        lemma_bundle_block_facts(bundle, layout_opt, rps, code, code_base, rdata, rdata_base, sentinel_rip, policy, fn_idx, next_b);
-                        assert(spec_exec_concrete_steps(code, code_base, rps, tape_m, s1_m, 1).is_some());
-                    }
-                    if policy.check_cfi_and_stack {
-                        lemma_block_prefix_cfi(bundle, fn_idx, next_b, code, code_base, rdata_base, rdata, next_env, param_env1, tape_m, s1_m, 0);
-                    }
-                    assert(spec_m3_sim_exhausted(code, code_base, rps, ext_tape, s1, s2, fuel));
+                    lemma_symbolic_sim_block_edge_exhausted(
+                        bundle, layout_opt, fn_idx, next_b, code, code_base, rps, rdata_base, rdata,
+                        sentinel_rip, policy, env, next_env, param_env1, param_env2, ext_tape, s1, s2, m,
+                    );
                     return;
                 }
                 let rem = (fuel - m) as nat;
@@ -2856,6 +3171,9 @@ spec_m3_sim_exhausted_full(bundle, layout_opt, code, code_base, rps, ext_tape, p
                     bundle, layout_opt, fn_idx, next_b, code, code_base, rps, rdata_base, rdata, sentinel_rip, policy,
                     next_env, param_env1, param_env2, tape_m, s1_m, s2_m, rem,
                 );
+                if policy.check_cfi_and_stack {
+                    assert(spec_m2_obs_cfi_full(bundle, code, code_base, tr1_m.obs));
+                }
                 lemma_symbolic_sim_edge_tail(
                 bundle, layout_opt, fn_idx, b_idx, next_b, code, code_base, rps, rdata_base, rdata,
                 policy, env, next_env, param_env1, param_env2, ext_tape, s1, s2, m, fuel,
@@ -2935,7 +3253,7 @@ proof fn lemma_symbolic_sim_call_merge_callee(
             )
             && spec_symbolic_sim_returned(
                 bundle.funcs@, m3_funcs_opt, cidx,
-                code, code_base, rps, tape_m, env_cal, s1_m.regs, s2_m.regs,
+                code, code_base, rps, tape_m, env_cal, spec_callee_param_env(callee, s1_m), spec_callee_param_env(callee, s2_m),
                 spec_eff_m3_untouched(m3_callee_opt, 0),
                 s1_cal_in, s2_cal_in, rem_cal, k_cal, use_alt_cal, exit_cal_env, diverging_root,
             )
@@ -3436,6 +3754,8 @@ proof fn lemma_symbolic_sim_call_m2_entry(
         assert(spec_m2_func_stack_ok(callee, st));
         if callee.isr_frame_region.is_some() {
             let s_scratch = choose|ss: u32| ss <= 8u32 && #[trigger] spec_isr_func_shape_ok(callee, ss);
+            reveal(spec_isr_func_shape_ok);
+            assert(!callee.uses_simd);
             lemma_with_pub_ranges_empty(callee.blocks@[0].nodes@, callee.regions@, env_cal, spec_block_entry_rel(callee, callee.blocks@[0], env_cal));
             lemma_isr_stack_region_bounds(callee, s_scratch, st, rdata_base, rdata, env_cal, s1_m.regs, s1_cal_in);
         } else {
@@ -3744,7 +4064,7 @@ proof fn lemma_symbolic_sim_call_fuel_eq_m(
                 bundle.funcs@[cidx], bundle.funcs@[cidx].blocks@[0],
                 spec_m3_opt_at(spec_m3_funcs_opt_of_ref(bundle.m3_funcs), cidx), 0, env_cal,
             ),
-            spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, m).unwrap().final_state.regs,
+            spec_callee_param_env(bundle.funcs@[cidx], spec_exec_concrete_steps(code, code_base, rps, ext_tape, s1, m).unwrap().final_state),
             s1_cal_in,
         ),
         spec_region_invs_hold(bundle.funcs@[cidx].blocks@[0].nodes@, bundle.funcs@[cidx].regions@, bundle.funcs@[cidx].region_invs@, env_cal, s1_cal_in),
@@ -4074,7 +4394,7 @@ spec_m3_sim_exhausted_full(bundle, layout_opt, code, code_base, rps, ext_tape, p
     let rem_cal: nat = (fuel - m) as nat;
     lemma_symbolic_sim_block(
         bundle, layout_opt, cidx, 0, code, code_base, rps, rdata_base, rdata, sentinel_rip, policy,
-        env_cal, s1_m.regs, s2_m.regs, tape_m, s1_cal_in, s2_cal_in, rem_cal,
+        env_cal, spec_callee_param_env(callee, s1_m), spec_callee_param_env(callee, s2_m), tape_m, s1_cal_in, s2_cal_in, rem_cal,
     );
 
     if spec_m3_sim_exhausted_full(bundle, layout_opt, code, code_base, rps, tape_m, policy, s1_cal_in, s2_cal_in, rem_cal) {
@@ -4096,7 +4416,7 @@ spec_m3_sim_exhausted_full(bundle, layout_opt, code, code_base, rps, ext_tape, p
     let (k_cal, use_alt_cal, exit_cal_env) = choose|k_cal: nat, use_alt_cal: bool, exit_cal_env: PubEnv|
         #[trigger] spec_symbolic_sim_returned(
             bundle.funcs@, m3_funcs_opt, cidx,
-            code, code_base, rps, tape_m, env_cal, s1_m.regs, s2_m.regs,
+            code, code_base, rps, tape_m, env_cal, spec_callee_param_env(callee, s1_m), spec_callee_param_env(callee, s2_m),
             spec_eff_m3_untouched(m3_callee_opt, 0),
             s1_cal_in, s2_cal_in, rem_cal, k_cal, use_alt_cal, exit_cal_env, policy.diverging_root,
         )
@@ -4218,6 +4538,28 @@ pub proof fn lemma_m1_via_symbolic_sim(
     lemma_func_entry_eq_block0_entry(root, rdata_base, rdata, env);
     lemma_eval_const_node(root.func_nodes@, root.ret_addr_node as nat, sentinel_rip, env);
     lemma_with_pub_ranges_empty(root.blocks@[0].nodes@, root.regions@, env, spec_block_entry_rel(root, root.blocks@[0], env));
+    if root.uses_simd {
+        let y0 = root.block_entry_ymms@[0].bytes@;
+        assert(crate::symbolic::simd::spec_instantiate_ymm(root.blocks@[0].nodes@, y0, env)
+            =~= crate::symbolic::simd::spec_instantiate_ymm(root.func_nodes@, y0, env)) by {
+            assert(crate::symbolic::simd::spec_simd_entry_ymm_ok(y0));
+            assert forall|i: int| 0 <= i < 512 implies
+                crate::symbolic::simd::spec_instantiate_ymm(root.blocks@[0].nodes@, y0, env)[i]
+                    == crate::symbolic::simd::spec_instantiate_ymm(root.func_nodes@, y0, env)[i]
+            by {
+                assert(crate::symbolic::simd::spec_abs_ymm_wf(y0, root.blocks@[0].entry_node_len as int));
+                match y0[i] {
+                    AbsByte::Const(_) | AbsByte::Secret | AbsByte::Param(_) | AbsByte::CallerXmm(_) => {}
+                    AbsByte::PubExpr { .. } => {
+                        assert(false);
+                    }
+                }
+            };
+        };
+        assert(spec_eff_m3_block_entry_rel(root, root.blocks@[0], None, 0, env).ymm == spec_func_entry_rel(root, env).ymm);
+        assert(rel_matches(spec_eff_m3_block_entry_rel(root, root.blocks@[0], None, 0, env), param_env1, s1));
+        assert(rel_matches(spec_eff_m3_block_entry_rel(root, root.blocks@[0], None, 0, env), param_env2, s2));
+    }
     lemma_symbolic_sim_block(
         bundle, None, 0, 0, code, code_base, Seq::empty(), rdata_base, rdata, sentinel_rip, SymbolicPolicy::M1,
         env, param_env1, param_env2, ext_tape, s1, s2, fuel,
@@ -4241,6 +4583,9 @@ pub proof fn lemma_m1_via_symbolic_sim(
         assert(false);
     }
     if spec_m3_sim_exhausted_full(bundle, None, code, code_base, Seq::empty(), ext_tape, SymbolicPolicy::M1, s1, s2, fuel) {
+        assert(spec_m3_sim_exhausted(code, code_base, Seq::empty(), ext_tape, s1, s2, fuel));
+        assert(spec_exec_concrete_steps(code, code_base, Seq::empty(), ext_tape, s1, fuel).is_some());
+        assert(spec_exec_concrete_steps(code, code_base, Seq::empty(), ext_tape, s2, fuel).is_some());
         lemma_exec_steps_empty_rps_no_releases(code, code_base, ext_tape, s1, fuel);
         lemma_exec_steps_empty_rps_no_releases(code, code_base, ext_tape, s2, fuel);
         let empty_rv = Seq::<ReleasedValue>::empty();

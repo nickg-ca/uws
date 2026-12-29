@@ -255,7 +255,8 @@ fn tcp_https_tls13_end_to_end() {
         assert_eq!(TLS_APP_RECORD_MAX_ENC, 16_260);
         assert_eq!(TCP_MSS, 1220);
         assert_eq!(TCP_MSS_V4, 1420);
-        assert_eq!(TCP_SEND_WND, 4 * TLS_APP_RECORD_MAX_ENC);
+        assert_eq!(TCP_INIT_CWND as usize, TLS_APP_RECORD_MAX_ENC);
+        assert_eq!(TCP_SEND_WND, 16 * TLS_APP_RECORD_MAX_ENC);
         assert_eq!(TCP_ADV_WND, 65535);
         assert_eq!(state.tls_handshakes_started, 1);
 
@@ -3599,6 +3600,7 @@ fn per_ip_incomplete_handshake_cap_prevents_pool_starvation_while_established_un
                     .handle_frame_https(&content, &tls_cfg, &rx[..syn_len], &mut tx)
                     .is_some()
             );
+            let no_ws_d6 = encode_syn_cookie_data6(TCP_MSS as u16, None, false);
             let cookie = compute_syn_cookie(
                 &state.isn_secret,
                 &attacker_ip,
@@ -3607,6 +3609,7 @@ fn per_ip_incomplete_handshake_cap_prevents_pool_starvation_while_established_un
                 443,
                 client_isn,
                 state.syn_cookie_epoch,
+                no_ws_d6,
             );
             let ack_len = write_tcp_ipv4_frame(
                 &mut rx,
@@ -3640,6 +3643,7 @@ fn per_ip_incomplete_handshake_cap_prevents_pool_starvation_while_established_un
         // 2. Victim IP can still complete its 3WHS cleanly without eviction or starvation.
         let v_isn = 0x2000_0001u32;
         let v_port = 50001u16;
+        let no_ws_d6 = encode_syn_cookie_data6(TCP_MSS as u16, None, false);
         let v_cookie = compute_syn_cookie(
             &state.isn_secret,
             &victim_ip,
@@ -3648,6 +3652,7 @@ fn per_ip_incomplete_handshake_cap_prevents_pool_starvation_while_established_un
             443,
             v_isn,
             state.syn_cookie_epoch,
+            no_ws_d6,
         );
         let v_ack = write_tcp_ipv4_frame(
             &mut rx,
@@ -3692,6 +3697,7 @@ fn per_ip_incomplete_handshake_cap_prevents_pool_starvation_while_established_un
         cdn_state.rebuild_conn_meta();
         let extra_isn = 0x3000_0001u32;
         let extra_port = 31000u16;
+        let no_ws_d6 = encode_syn_cookie_data6(TCP_MSS as u16, None, false);
         let extra_cookie = compute_syn_cookie(
             &cdn_state.isn_secret,
             &cdn_ip,
@@ -3700,6 +3706,7 @@ fn per_ip_incomplete_handshake_cap_prevents_pool_starvation_while_established_un
             443,
             extra_isn,
             cdn_state.syn_cookie_epoch,
+            no_ws_d6,
         );
         let extra_ack = write_tcp_ipv4_frame(
             &mut rx,
@@ -3736,7 +3743,7 @@ fn tier2_layout_bitmasks_gso_fast_retx_and_rr_fairness() {
         // 1. Exact struct sizes & field offset preservation.
         assert_eq!(core::mem::size_of::<ConnMeta>(), 32);
         assert_eq!(core::mem::size_of::<TxMeta>(), 8);
-        assert_eq!(core::mem::size_of::<TlsTcpConn>(), 0xa2d8);
+        assert_eq!(core::mem::size_of::<TlsTcpConn>(), 0xa2e8);
         assert_eq!(core::mem::offset_of!(TlsTcpConn, peer_is_ipv6), 0xa2d0);
         assert_eq!(core::mem::offset_of!(TlsTcpConn, dup_ack_count), 0xa2d1);
         assert_eq!(core::mem::offset_of!(TlsTcpConn, peer_mss), 0xa2d2);
@@ -3744,9 +3751,13 @@ fn tier2_layout_bitmasks_gso_fast_retx_and_rr_fairness() {
             core::mem::offset_of!(TlsTcpConn, fast_retx_recovery),
             0xa2d4
         );
+        assert_eq!(core::mem::offset_of!(TlsTcpConn, peer_wscale), 0xa2d8);
+        assert_eq!(core::mem::offset_of!(TlsTcpConn, cwnd), 0xa2dc);
+        assert_eq!(core::mem::offset_of!(TlsTcpConn, ssthresh), 0xa2e0);
+        assert_eq!(core::mem::offset_of!(TlsTcpConn, cwnd_cnt), 0xa2e4);
         assert_eq!(core::mem::offset_of!(NetState, isn_secret), 0x00);
         assert_eq!(core::mem::offset_of!(NetState, tls), 0x68);
-        assert_eq!(core::mem::offset_of!(NetState, tcp0), 0x51_6c68);
+        assert_eq!(core::mem::offset_of!(NetState, tcp0), 0x51_7468);
 
         // 2. ConnMeta & lo/hi bitmask invariants crossing slot 0, 63, 64, 127.
         let my_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
@@ -4071,6 +4082,7 @@ fn record_aligned_window_pacing_prevents_partial_reseal() {
             conn.tx_acked = 0;
             conn.tx_max_sent = 0;
             conn.peer_wnd = 64_240;
+            conn.cwnd = TCP_SEND_WND as u32;
         }
         state.rebuild_conn_meta();
 

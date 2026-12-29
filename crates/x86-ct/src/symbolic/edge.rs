@@ -154,6 +154,10 @@ pub fn check_abs_byte_embed_subsumes(
             AbsByte::Param(sp) => dp == sp,
             _ => false,
         },
+        AbsByte::CallerXmm(dp) => match src_byte {
+            AbsByte::CallerXmm(sp) => dp == sp,
+            _ => false,
+        },
         AbsByte::Const(dc) => match src_byte {
             AbsByte::Const(sc) => dc == sc,
             AbsByte::PubExpr { node: sn, byte_idx: sbi } => {
@@ -1434,6 +1438,10 @@ pub(crate) fn check_prefix_byte_subsumes(
         AbsByte::Secret => true,
         AbsByte::Param(dp) => match src_b {
             AbsByte::Param(sp) => dp == sp,
+            _ => false,
+        },
+        AbsByte::CallerXmm(dp) => match src_b {
+            AbsByte::CallerXmm(sp) => dp == sp,
             _ => false,
         },
         AbsByte::Const(dc) => match src_b {
@@ -3216,7 +3224,7 @@ pub(crate) proof fn lemma_m3_edge_rel_matches(
                         && (src_ovs[oi].off as int) == off
                         && src_ovs[oi].val == ab;
                     assert(src_ovs[oi].region_idx == src_prs[pj].region_idx);
-                    assert(!matches!(ab, AbsByte::Param(_)));
+                    assert(!matches!(ab, AbsByte::Param(_) | AbsByte::CallerXmm(_)));
                 }
                 match rel_src.mem[a] {
                     SecByte::Public(v) => {
@@ -3231,7 +3239,7 @@ pub(crate) proof fn lemma_m3_edge_rel_matches(
                         assert(rel_w_src.mem[a] == SecByte::Public(env_src.rw_pub_mem[a]));
                         assert(rel_w_dst.mem[a] == SecByte::Public(env_src.rw_pub_mem[a]));
                     }
-                    SecByte::Param(_) => {
+                    SecByte::Param(_) | SecByte::CallerXmm(_) => {
                         assert(false);
                     }
                 }
@@ -3267,6 +3275,7 @@ pub(crate) fn check_m3_edge_cert(
     edge_pub_range_ops: &[PubRangeOp],
 ) -> (ok: bool)
     requires
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         spec_m3_func_opt_wf(*func, spec_m3_func_opt_of_ref(m3_func)),
         (rdata_base as int) + (rdata@.len() as int) <= (u64::MAX as int) + 1,

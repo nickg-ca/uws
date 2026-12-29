@@ -331,6 +331,10 @@ pub fn prove_abs_byte_embed_subsumes(
             AbsByte::Param(sp) if p == sp => Ok(None),
             _ => Err(()),
         },
+        AbsByte::CallerXmm(p) => match src_b {
+            AbsByte::CallerXmm(sp) if p == sp => Ok(None),
+            _ => Err(()),
+        },
         AbsByte::Const(c) => match src_b {
             AbsByte::Const(sc) if c == sc => Ok(None),
             AbsByte::PubExpr {
@@ -2138,6 +2142,7 @@ pub(super) fn synthesize_loop_latch_slot(
         failed_widens: Vec::new(),
         explored: false,
         entry_pub_ranges: comp_prs,
+        entry_ymm: h_slot.entry_ymm.clone(),
         final_block: None,
     };
     Ok((slot, init_subst))
@@ -2352,7 +2357,7 @@ pub fn widen_header_slot(
                 fail.back_dag.const_of(bpr.len_node),
             ) {
                 if pl > 0
-                    && pl <= 512
+                    && pl <= 1024
                     && po.checked_add(pl).is_some_and(|hi| hi <= (u32::MAX as u64))
                 {
                     let cand = (bpr.region_idx, po, pl);
@@ -2361,6 +2366,12 @@ pub fn widen_header_slot(
                     }
                 }
             }
+        }
+    }
+    let mut next_entry_ymm = slot.entry_ymm.clone();
+    if let (Some(hy), Some(dy)) = (next_entry_ymm.as_deref_mut(), fail.dest_ymm.as_deref()) {
+        if crate::explorer::widen_ymm_state(hy, dy, func_nodes_len as u16) {
+            changed = true;
         }
     }
     fail.back_dag.truncate(base_nodes);
@@ -3416,6 +3427,7 @@ pub fn widen_header_slot(
     slot.entry_overrides = comp_ovs;
     slot.assumptions = comp_assumps;
     slot.entry_pub_ranges = comp_prs;
+    slot.entry_ymm = next_entry_ymm;
     slot.widen_count = slot.widen_count.saturating_add(1);
     slot.explored = false;
     slot.final_block = None;
@@ -3832,7 +3844,7 @@ pub fn plan_widen_slot_for_join_with_prune(
             continue;
         }
         if ov.region_idx == 0
-            && !matches!(ov.val, AbsByte::Param(_))
+            && !matches!(ov.val, AbsByte::Param(_) | AbsByte::CallerXmm(_))
             && needed_stack_offs.is_some_and(|needed| !needed.contains(&ov.off))
         {
             keep_ov[oi] = false;
@@ -5010,6 +5022,7 @@ pub(super) fn infer_func_exit_state(
             AbsByte::Secret => AbsByte::Secret,
             AbsByte::Const(c) => AbsByte::Const(c),
             AbsByte::Param(p) => AbsByte::Param(p),
+            AbsByte::CallerXmm(p) => AbsByte::CallerXmm(p),
             AbsByte::PubExpr { node, byte_idx } => {
                 if (node as usize) < fn_len {
                     AbsByte::PubExpr { node, byte_idx }
@@ -5081,7 +5094,10 @@ pub(super) fn infer_func_exit_state(
             continue;
         }
         let v0 = normalize_to_fn(&ret_sites[0], ov.val);
-        if matches!(v0, AbsByte::Secret | AbsByte::Param(_)) {
+        if matches!(
+            v0,
+            AbsByte::Secret | AbsByte::Param(_) | AbsByte::CallerXmm(_)
+        ) {
             continue;
         }
         let all_same = ret_sites[1..].iter().all(|rs| {
@@ -5122,6 +5138,10 @@ pub(super) fn prove_prefix_byte_subsumes(
         AbsByte::Secret => Ok(None),
         AbsByte::Param(p) => match src_b {
             AbsByte::Param(sp) if p == sp => Ok(None),
+            _ => Err(()),
+        },
+        AbsByte::CallerXmm(p) => match src_b {
+            AbsByte::CallerXmm(sp) if p == sp => Ok(None),
             _ => Err(()),
         },
         AbsByte::Const(c) => match src_b {

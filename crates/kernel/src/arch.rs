@@ -140,6 +140,220 @@ const RNG_CAP_PROBED: u64 = 1 << 0;
 const RNG_CAP_RDRAND: u64 = 1 << 1;
 const RNG_CAP_RDSEED: u64 = 1 << 2;
 
+/// Cached CPUID SIMD/BMI2/ADX capability bits probed once at boot:
+/// - bit 0 (`SIMD_CAP_PROBED`): `init_cpu_simd_caps()` completed
+/// - bit 1 (`SIMD_CAP_BMI2_ADX`): `BMI2` (`CPUID.(7,0):EBX[8]`) && `ADX` (`CPUID.(7,0):EBX[19]`)
+/// - bit 2 (`SIMD_CAP_AESNI_PCLMUL`): `SSE2` + `OSFXSR` + `MXCSR=0x1F80` + `SSSE3` + `SSE4.1` + `AES` + `PCLMULQDQ`
+/// - bit 3 (`SIMD_CAP_AVX2`): `OSXSAVE` + `XCR0[2:1]=0b11` + `AVX` + `AVX2` + `SSSE3` + `SSE4.1`
+/// - bit 4 (internal): `SSE2` + `OSFXSR` + `MXCSR=0x1F80` active (safe to execute `pxor xmm`)
+pub const SIMD_CAP_PROBED: u64 = 1 << 0;
+pub const SIMD_CAP_BMI2_ADX: u64 = 1 << 1;
+pub const SIMD_CAP_AESNI_PCLMUL: u64 = 1 << 2;
+pub const SIMD_CAP_AVX2: u64 = 1 << 3;
+const SIMD_CAP_SSE2_MXCSR: u64 = 1 << 4;
+
+static CPU_SIMD_CAPS: AtomicU64 = AtomicU64::new(0);
+
+/// Probe `CPUID` leaves 1 & 7(0) once at boot, enable `CR0.MP` (clearing `CR0.EM`),
+/// `CR4.OSFXSR | CR4.OSXMMEXCPT`, `MXCSR = 0x1F80` (Intel MCDT constant-time safety),
+/// and `CR4.OSXSAVE` + `XCR0[2:1] = 0b11` when `XSAVE + AVX` are enumerated.
+#[inline(never)]
+pub fn init_cpu_simd_caps() -> u64 {
+    let mut caps = SIMD_CAP_PROBED;
+
+    let max_leaf: u32;
+    // SAFETY: `cpuid` leaf 0 is supported on all x86_64 CPUs; `rbx` is saved/restored.
+    unsafe {
+        asm!(
+            "mov {tmp}, rbx",
+            "mov eax, 0",
+            "cpuid",
+            "mov rbx, {tmp}",
+            tmp = out(reg) _,
+            out("eax") max_leaf,
+            out("ecx") _,
+            out("edx") _,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+
+    let ecx1: u32;
+    let edx1: u32;
+    // SAFETY: `cpuid` leaf 1 is supported on all x86_64 CPUs; `rbx` is saved/restored.
+    unsafe {
+        asm!(
+            "mov {tmp}, rbx",
+            "mov eax, 1",
+            "cpuid",
+            "mov rbx, {tmp}",
+            tmp = out(reg) _,
+            out("eax") _,
+            out("ecx") ecx1,
+            out("edx") edx1,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+
+    let mut ebx7: u32 = 0;
+    if max_leaf >= 7 {
+        // SAFETY: `max_leaf >= 7`; `rbx` is saved/restored.
+        unsafe {
+            asm!(
+                "mov {tmp}, rbx",
+                "mov eax, 7",
+                "mov ecx, 0",
+                "cpuid",
+                "mov {ebx_out:e}, ebx",
+                "mov rbx, {tmp}",
+                tmp = out(reg) _,
+                ebx_out = out(reg) ebx7,
+                out("eax") _,
+                out("ecx") _,
+                out("edx") _,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+    }
+
+    let has_bmi2 = (ebx7 & (1 << 8)) != 0;
+    let has_adx = (ebx7 & (1 << 19)) != 0;
+    if has_bmi2 && has_adx {
+        caps |= SIMD_CAP_BMI2_ADX;
+    }
+
+    let has_sse2 = (edx1 & (1 << 26)) != 0;
+    let has_ssse3 = (ecx1 & (1 << 9)) != 0;
+    let has_sse41 = (ecx1 & (1 << 19)) != 0;
+    let has_aes = (ecx1 & (1 << 25)) != 0;
+    let has_pclmul = (ecx1 & (1 << 1)) != 0;
+    let has_xsave = (ecx1 & (1 << 26)) != 0;
+    let has_avx = (ecx1 & (1 << 28)) != 0;
+    let has_avx2 = (ebx7 & (1 << 5)) != 0;
+
+    if has_sse2 {
+        // Clear CR0.EM (bit 2), set CR0.MP (bit 1), set CR4.OSFXSR (bit 9) | CR4.OSXMMEXCPT (bit 10),
+        // and load canonical MXCSR = 0x1F80 (DAZ=0, FTZ=0, all FP exceptions masked) per Intel MCDT.
+        let mxcsr: u32 = 0x1F80;
+        // SAFETY: ring 0 post-ExitBootServices with SSE2 enumerated by `CPUID.01H:EDX[26]`.
+        unsafe {
+            let mut cr0: u64;
+            asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+            cr0 = (cr0 & !(1u64 << 2)) | (1u64 << 1);
+            asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack, preserves_flags));
+
+            let mut cr4: u64;
+            asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+            cr4 |= (1u64 << 9) | (1u64 << 10);
+            asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
+
+            asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(readonly, nostack, preserves_flags));
+        }
+        caps |= SIMD_CAP_SSE2_MXCSR;
+
+        if has_ssse3 && has_sse41 && has_aes && has_pclmul {
+            caps |= SIMD_CAP_AESNI_PCLMUL;
+        }
+
+        if has_xsave && has_avx {
+            let xcr0_ok: bool;
+            // SAFETY: ring 0 with `SSE2`, `XSAVE`, and `AVX` enumerated by `CPUID.01H`.
+            unsafe {
+                let mut cr4: u64;
+                asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+                cr4 |= 1u64 << 18; // CR4.OSXSAVE
+                asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
+
+                let mut lo: u32;
+                let mut hi: u32;
+                asm!(
+                    "xgetbv",
+                    in("ecx") 0u32,
+                    out("eax") lo,
+                    out("edx") hi,
+                    options(nomem, nostack, preserves_flags)
+                );
+                lo |= 0b110u32; // XCR0[1] = SSE (XMM), XCR0[2] = AVX (YMM)
+                asm!(
+                    "xsetbv",
+                    in("ecx") 0u32,
+                    in("eax") lo,
+                    in("edx") hi,
+                    options(nomem, nostack, preserves_flags)
+                );
+                let check_lo: u32;
+                asm!(
+                    "xgetbv",
+                    in("ecx") 0u32,
+                    out("eax") check_lo,
+                    out("edx") _,
+                    options(nomem, nostack, preserves_flags)
+                );
+                xcr0_ok = (check_lo & 0b110u32) == 0b110u32;
+            }
+            if xcr0_ok && has_avx2 && has_ssse3 && has_sse41 {
+                caps |= SIMD_CAP_AVX2;
+            }
+        }
+    }
+
+    CPU_SIMD_CAPS.store(caps, Ordering::Relaxed);
+    uws_tls::set_tls_simd_caps(caps & 0x0f);
+    caps
+}
+
+/// Read the cached `CPU_SIMD_CAPS` bitmask (public bits `0..=3` only).
+#[allow(dead_code)]
+#[inline]
+pub fn cpu_simd_caps() -> u64 {
+    let caps = CPU_SIMD_CAPS.load(Ordering::Relaxed);
+    if (caps & SIMD_CAP_PROBED) != 0 {
+        caps & 0x0f
+    } else {
+        init_cpu_simd_caps() & 0x0f
+    }
+}
+
+/// Zero all architectural vector registers (`vzeroall` if AVX2 enabled, else `pxor xmm0..15`
+/// if SSE2 + OSFXSR enabled) prior to fatal reset/halt.
+/// Retained as a helper for when `uses_simd` leaves are wired into `symbolic/block.rs`
+/// and `fatal_reboot_or_halt` can be verified with SIMD scrubbing; currently not called
+/// from scalar `fatal_reboot_or_halt()` because M2/M3 reject SIMD instructions inside
+/// `uses_simd == false` functions (`block.rs` does not yet wire `step_sym_simd`).
+#[allow(dead_code)]
+#[inline(always)]
+fn scrub_vector_regs() {
+    let caps = CPU_SIMD_CAPS.load(Ordering::Relaxed);
+    if (caps & SIMD_CAP_AVX2) != 0 {
+        // SAFETY: `SIMD_CAP_AVX2` is only set after `CR4.OSXSAVE` and `XCR0[2:1]=0b11` succeed.
+        unsafe {
+            asm!("vzeroall", options(nomem, nostack, preserves_flags));
+        }
+    } else if (caps & SIMD_CAP_SSE2_MXCSR) != 0 {
+        // SAFETY: `SIMD_CAP_SSE2_MXCSR` is only set after `SSE2` and `CR4.OSFXSR` are active.
+        unsafe {
+            asm!(
+                "pxor xmm0, xmm0",
+                "pxor xmm1, xmm1",
+                "pxor xmm2, xmm2",
+                "pxor xmm3, xmm3",
+                "pxor xmm4, xmm4",
+                "pxor xmm5, xmm5",
+                "pxor xmm6, xmm6",
+                "pxor xmm7, xmm7",
+                "pxor xmm8, xmm8",
+                "pxor xmm9, xmm9",
+                "pxor xmm10, xmm10",
+                "pxor xmm11, xmm11",
+                "pxor xmm12, xmm12",
+                "pxor xmm13, xmm13",
+                "pxor xmm14, xmm14",
+                "pxor xmm15, xmm15",
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+    }
+}
+
 /// Probe `CPUID` once at boot for `RDRAND` and `RDSEED` support and cache the result in
 /// `CPU_RNG_CAPS`, eliminating repeated `CPUID` VMEXITs on every `hardware_entropy_32` call.
 #[inline(never)]

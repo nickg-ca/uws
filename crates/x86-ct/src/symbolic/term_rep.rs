@@ -538,7 +538,7 @@ proof fn lemma_m3_rep_nonzero_post_mem_matches(
         forall|oi: int, pi: int|
             0 <= oi < orig_ovs.len() && 0 <= pi < orig_prs.len()
                 && (#[trigger] orig_ovs[oi]).region_idx == (#[trigger] orig_prs[pi]).region_idx
-            ==> (match orig_ovs[oi].val { AbsByte::Param(_) => false, _ => true }),
+            ==> (match orig_ovs[oi].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true }),
         (rdi_ea as int) + width.spec_bytes() <= (u64::MAX as int) + 1,
         forall|k: int| 0 <= k < width.spec_bytes() ==>
             !#[trigger] spec_addr_in_pub_ranges(nodes, regions, post_prs, e_body, ((rdi_ea + k) as u64)),
@@ -621,7 +621,7 @@ proof fn lemma_m3_rep_nonzero_post_mem_matches(
                         assert(spec_pub_range_in_seq(post_prs[j], orig_prs));
                         let m_i = choose|m_i: int| 0 <= m_i < orig_prs.len() && #[trigger] orig_prs[m_i] == post_prs[j];
                         assert(orig_ovs[oi].region_idx == orig_prs[m_i].region_idx);
-                        assert(!matches!(ab, AbsByte::Param(_)));
+                        assert(!matches!(ab, AbsByte::Param(_) | AbsByte::CallerXmm(_)));
                     }
                     assert(rel_pre.mem[a] == SecByte::Secret);
                     assert(spec_pub_range_in_seq(post_prs[j], orig_prs));
@@ -660,6 +660,7 @@ proof fn lemma_m3_rep_nonzero_step_is_some(
         (is_movs && inst == (X86Inst::RepMovs { width }))
             || (!is_movs && inst == (X86Inst::RepStos { width })),
         rel_base.regs.len() == 128,
+        match rel_base.ymm { None => true, Some(ry) => ry.len() == 512 },
         spec_step_inst_ct(inst, inst_len, rel_base).is_some(),
     ensures
         spec_step_inst_ct(
@@ -772,11 +773,11 @@ proof fn lemma_m3_rep_nonzero_pub_write_post_mem_matches(
         forall|oi: int, pi: int|
             0 <= oi < orig_ovs.len() && 0 <= pi < post_prs.len()
                 && (#[trigger] orig_ovs[oi]).region_idx == (#[trigger] post_prs[pi]).region_idx
-            ==> (match orig_ovs[oi].val { AbsByte::Param(_) => false, _ => true }),
+            ==> (match orig_ovs[oi].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true }),
         forall|oi: int, pi: int|
             0 <= oi < orig_ovs.len() && 0 <= pi < orig_prs.len()
                 && (#[trigger] orig_ovs[oi]).region_idx == (#[trigger] orig_prs[pi]).region_idx
-            ==> (match orig_ovs[oi].val { AbsByte::Param(_) => false, _ => true }),
+            ==> (match orig_ovs[oi].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true }),
         spec_regions_env_valid(nodes, regions, rdata_base, rdata, e_body),
         spec_regions_env_valid(nodes, regions, rdata_base, rdata, e_post_m3),
         rel_src_base == spec_instantiate_rel(nodes, regions, orig_regs, orig_flags, orig_rip, orig_ovs, e_body),
@@ -897,7 +898,7 @@ proof fn lemma_m3_rep_nonzero_pub_write_post_mem_matches(
                             && (orig_ovs[oi].off as int) == off
                             && orig_ovs[oi].val == ab;
                         assert(orig_ovs[oi].region_idx == post_prs[j].region_idx);
-                        assert(!matches!(ab, AbsByte::Param(_)));
+                        assert(!matches!(ab, AbsByte::Param(_) | AbsByte::CallerXmm(_)));
                     }
                     assert(rel_src_base.mem[a] == SecByte::Secret);
                     assert(rel_w_pre.mem_readable[a]);
@@ -989,7 +990,7 @@ proof fn lemma_m3_rep_pub_src_bind_fresh_load_ok(
         !regions[r_idx as int].is_dma,
         spec_region_uses_overrides(regions[r_idx as int].kind),
         forall|k: int| 0 <= k < orig_ovs.len() && (#[trigger] orig_ovs[k]).region_idx == r_idx ==>
-            match orig_ovs[k].val { AbsByte::Param(_) => false, _ => true },
+            match orig_ovs[k].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true },
         spec_state_var_bounds_ok(nodes, regions, core, orig_ovs, pre_cur_var),
         spec_node_var_bound(nodes, flb.addr_node as nat) <= pre_cur_var,
         (flb.addr_node as int) < nodes.len(),
@@ -1193,7 +1194,7 @@ proof fn lemma_rep_pub_src_pre_env_step_is_some(
         rc.src_mem.unwrap().region_idx == src_ridx,
         spec_region_is_writable(func.regions@[rc.dst_mem.unwrap().region_idx as int].kind),
         forall|k: int| 0 <= k < orig_ovs.len() && (#[trigger] orig_ovs[k]).region_idx == src_ridx ==>
-            match orig_ovs[k].val { AbsByte::Param(_) => false, _ => true },
+            match orig_ovs[k].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true },
         arm_ne == (Constraint::Ne { a: rc.rcx_hint.node, b: rc.zero_node }),
         rc.dst_mem.unwrap().addr_node != rc.rdi_hint.unwrap().node ==> (
             rc.dst_mem.unwrap().addr_eq_step.is_some()
@@ -1318,7 +1319,7 @@ proof fn lemma_rep_pub_src_pre_env_step_is_some(
                 && (#[trigger] orig_ovs[oi]).region_idx == src_ridx
                 && (orig_ovs[oi].off as int) == s_off
                 && orig_ovs[oi].val == ab;
-            assert(!matches!(ab, AbsByte::Param(_)));
+            assert(!matches!(ab, AbsByte::Param(_) | AbsByte::CallerXmm(_)));
         }
     };
     assert((spec_width_u8(width) as int) == width.spec_bytes());
@@ -1408,7 +1409,7 @@ proof fn lemma_rep_pub_src_body_env_refinement(
         step_regions == crate::symbolic::release::spec_m3_step_regions(func.regions@, src_ridx),
         step_ovs_orig == crate::symbolic::release::spec_m3_strip_secret_ovs(orig_ovs, src_ridx),
         forall|k: int| 0 <= k < orig_ovs.len() && (#[trigger] orig_ovs[k]).region_idx == src_ridx ==>
-            match orig_ovs[k].val { AbsByte::Param(_) => false, _ => true },
+            match orig_ovs[k].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true },
         arm_ne == (Constraint::Ne { a: rc.rcx_hint.node, b: rc.zero_node }),
         orig_core.flags.df == AbsFlag::Const(false),
         spec_read_reg_abs(orig_core.regs@, 1u8, Width::W64, true) == aw_rcx,
@@ -1604,7 +1605,7 @@ proof fn lemma_rep_pub_src_body_env_refinement(
                 && (#[trigger] orig_ovs[oi]).region_idx == src_ridx
                 && (orig_ovs[oi].off as int) == s_off
                 && orig_ovs[oi].val == ab;
-            assert(!matches!(ab, AbsByte::Param(_)));
+            assert(!matches!(ab, AbsByte::Param(_) | AbsByte::CallerXmm(_)));
         }
         assert(rel_step_pre.mem[ak] == rel_w_pre.mem[ak]);
         assert(sw_step_src.bytes[k] == sw_exact.bytes[k]);
@@ -1737,7 +1738,7 @@ fn step_m3_rep_body_pub_src_exec(
         forall|oi: int, pi: int|
             0 <= oi < *old(ov_len) && 0 <= pi < pr_len
                 && (#[trigger] old(overrides)@[oi]).region_idx == (#[trigger] pub_ranges@[pi]).region_idx
-            ==> (match old(overrides)@[oi].val { AbsByte::Param(_) => false, _ => true }),
+            ==> (match old(overrides)@[oi].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true }),
     ensures
         final(overrides)@.len() == old(overrides)@.len(),
         res.0 ==> ({
@@ -1758,7 +1759,7 @@ fn step_m3_rep_body_pub_src_exec(
             && !func.regions@[src_ridx as int].is_dma
             && spec_region_uses_overrides(func.regions@[src_ridx as int].kind)
             && (forall|k: int| 0 <= k < old_ovs.len() && (#[trigger] old_ovs[k]).region_idx == src_ridx ==>
-                match old_ovs[k].val { AbsByte::Param(_) => false, _ => true })
+                match old_ovs[k].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true })
             && rc.rdi_hint.is_some()
             && rc.dst_mem.is_some()
             && rc.rsi_hint.is_some()
@@ -2212,7 +2213,7 @@ fn check_region_has_no_param_ov_exec(
     ensures
         ok ==> forall|oi: int|
             0 <= oi < ov_len && (#[trigger] overrides@[oi]).region_idx == target_ridx
-            ==> (match overrides@[oi].val { AbsByte::Param(_) => false, _ => true }),
+            ==> (match overrides@[oi].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true }),
 {
     let mut oi: usize = 0;
     while oi < ov_len
@@ -2220,11 +2221,11 @@ fn check_region_has_no_param_ov_exec(
             0 <= oi <= ov_len,
             ov_len <= overrides@.len(),
             forall|k: int| 0 <= k < oi && (#[trigger] overrides@[k]).region_idx == target_ridx
-                ==> (match overrides@[k].val { AbsByte::Param(_) => false, _ => true }),
+                ==> (match overrides@[k].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true }),
         decreases ov_len - oi,
     {
         let ov = overrides[oi];
-        if ov.region_idx == target_ridx && matches!(ov.val, AbsByte::Param(_)) {
+        if ov.region_idx == target_ridx && matches!(ov.val, AbsByte::Param(_) | AbsByte::CallerXmm(_)) {
             return false;
         }
         oi += 1;
@@ -2397,6 +2398,7 @@ pub(crate) fn check_m3_term_rep_nonzero_pub_src_exec(
     edge2_ranges: &[M3EdgeRangeMap],
 ) -> (ok: bool)
     requires
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         spec_m3_func_wf(*func, *m3_func),
         spec_block_header_wf(*func, *block),
@@ -2583,7 +2585,7 @@ pub(crate) fn check_m3_term_rep_nonzero_pub_src_exec(
         assert forall|oi: int, pi: int|
             0 <= oi < orig_ovs.len() && 0 <= pi < orig_prs.len()
                 && (#[trigger] orig_ovs[oi]).region_idx == (#[trigger] orig_prs[pi]).region_idx
-            implies (match orig_ovs[oi].val { AbsByte::Param(_) => false, _ => true })
+            implies (match orig_ovs[oi].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true })
         by {
             assert(orig_ovs[oi] == overrides@[oi]);
             assert(orig_prs[pi] == pub_ranges@[pi]);
@@ -2591,7 +2593,7 @@ pub(crate) fn check_m3_term_rep_nonzero_pub_src_exec(
         if orig_no_param_dst {
             assert forall|oi: int|
                 0 <= oi < orig_ovs.len() && (#[trigger] orig_ovs[oi]).region_idx == dst_mc.region_idx
-                implies (match orig_ovs[oi].val { AbsByte::Param(_) => false, _ => true })
+                implies (match orig_ovs[oi].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true })
             by {
                 assert(orig_ovs[oi] == overrides@[oi]);
             };
@@ -2638,7 +2640,7 @@ pub(crate) fn check_m3_term_rep_nonzero_pub_src_exec(
             assert forall|oi: int, pi: int|
                 0 <= oi < orig_ovs.len() && 0 <= pi < post_prs.len()
                     && (#[trigger] orig_ovs[oi]).region_idx == (#[trigger] post_prs[pi]).region_idx
-                implies (match orig_ovs[oi].val { AbsByte::Param(_) => false, _ => true })
+                implies (match orig_ovs[oi].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true })
             by {
                 assert(pub_ranges@[pi] == post_prs[pi]);
                 if spec_pub_range_in_seq(pub_ranges@[pi], orig_prs) {
@@ -3106,6 +3108,7 @@ pub(crate) fn check_m3_term_rep_nonzero_std_exec(
     edge2_ranges: &[M3EdgeRangeMap],
 ) -> (ok: bool)
     requires
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         spec_m3_func_opt_wf(*func, spec_m3_func_opt_of_ref(m3_func)),
         spec_block_header_wf(*func, *block),
@@ -3297,7 +3300,7 @@ pub(crate) fn check_m3_term_rep_nonzero_std_exec(
         assert forall|oi: int, pi: int|
             0 <= oi < orig_ovs.len() && 0 <= pi < orig_prs.len()
                 && (#[trigger] orig_ovs[oi]).region_idx == (#[trigger] orig_prs[pi]).region_idx
-            implies (match orig_ovs[oi].val { AbsByte::Param(_) => false, _ => true })
+            implies (match orig_ovs[oi].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true })
         by {
             assert(orig_ovs[oi] == overrides@[oi]);
             assert(orig_prs[pi] == pub_ranges@[pi]);
@@ -3305,7 +3308,7 @@ pub(crate) fn check_m3_term_rep_nonzero_std_exec(
         if orig_no_param_dst {
             assert forall|oi: int|
                 0 <= oi < orig_ovs.len() && (#[trigger] orig_ovs[oi]).region_idx == dst_mc.region_idx
-                implies (match orig_ovs[oi].val { AbsByte::Param(_) => false, _ => true })
+                implies (match orig_ovs[oi].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true })
             by {
                 assert(orig_ovs[oi] == overrides@[oi]);
             };
@@ -3401,7 +3404,7 @@ pub(crate) fn check_m3_term_rep_nonzero_std_exec(
             assert forall|oi: int, pi: int|
                 0 <= oi < orig_ovs.len() && 0 <= pi < post_prs.len()
                     && (#[trigger] orig_ovs[oi]).region_idx == (#[trigger] post_prs[pi]).region_idx
-                implies (match orig_ovs[oi].val { AbsByte::Param(_) => false, _ => true })
+                implies (match orig_ovs[oi].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true })
             by {
                 assert(pub_ranges@[pi] == post_prs[pi]);
                 if spec_pub_range_in_seq(pub_ranges@[pi], orig_prs) {
@@ -4334,11 +4337,11 @@ proof fn lemma_strided_copy_post_mem_matches(
         forall|oi: int, pi: int|
             0 <= oi < orig_ovs.len() && 0 <= pi < orig_prs.len()
                 && (#[trigger] orig_ovs[oi]).region_idx == (#[trigger] orig_prs[pi]).region_idx
-            ==> (match orig_ovs[oi].val { AbsByte::Param(_) => false, _ => true }),
+            ==> (match orig_ovs[oi].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true }),
         forall|oi: int, pi: int|
             0 <= oi < post_ovs.len() && 0 <= pi < post_prs.len()
                 && (#[trigger] post_ovs[oi]).region_idx == (#[trigger] post_prs[pi]).region_idx
-            ==> (match post_ovs[oi].val { AbsByte::Param(_) => false, _ => true }),
+            ==> (match post_ovs[oi].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true }),
         (src_ridx as int) < regions.len(),
         (dst_ridx as int) < regions.len(),
         src_ridx != dst_ridx,
@@ -4502,7 +4505,7 @@ proof fn lemma_strided_copy_post_mem_matches(
                         && (#[trigger] orig_ovs[oi]).region_idx == src_ridx
                         && (orig_ovs[oi].off as int) == src_off + k
                         && orig_ovs[oi].val == ab;
-                    assert(!matches!(ab, AbsByte::Param(_)));
+                    assert(!matches!(ab, AbsByte::Param(_) | AbsByte::CallerXmm(_)));
                 }
                 assert(rel_w_pre.mem[ak_s] is Public);
                 assert(sw_read.bytes[k] == rel_w_pre.mem[ak_s]);
@@ -4538,7 +4541,7 @@ proof fn lemma_strided_copy_post_mem_matches(
                             && orig_ovs[oi].val == ab;
                         assert(spec_abs_byte_is_pub(orig_ovs[oi].val));
                         assert(!matches!(ab, AbsByte::Secret));
-                        assert(!matches!(ab, AbsByte::Param(_)));
+                        assert(!matches!(ab, AbsByte::Param(_) | AbsByte::CallerXmm(_)));
                         assert(spec_instantiate_byte(nodes, ab, e_body) is Public);
                     }
                     assert(rel_pre.mem[a] is Public);
@@ -4669,7 +4672,7 @@ proof fn lemma_strided_copy_env_step_is_some(
         (sc.start_off % stride) == 0,
         sc.win_lo < sc.win_hi && sc.win_hi <= stride,
         forall|k: int| 0 <= k < orig_ovs.len() && (#[trigger] orig_ovs[k]).region_idx == src_ridx ==>
-            match orig_ovs[k].val { AbsByte::Param(_) => false, _ => true },
+            match orig_ovs[k].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true },
         arm_ne == (Constraint::Ne { a: rc.rcx_hint.node, b: rc.zero_node }),
         orig_core.flags.df == AbsFlag::Const(false),
         spec_read_reg_abs(orig_core.regs@, 1u8, Width::W64, true) == aw_rcx,
@@ -5099,6 +5102,7 @@ pub(crate) fn check_m3_term_rep_nonzero_strided_copy_exec(
     edge2_ranges: &[M3EdgeRangeMap],
 ) -> (ok: bool)
     requires
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         spec_m3_func_wf(*func, *m3_func),
         spec_block_header_wf(*func, *block),
@@ -5527,7 +5531,7 @@ pub(crate) fn check_m3_term_rep_nonzero_strided_copy_exec(
         assert forall|oi: int, pi: int|
             0 <= oi < orig_ovs.len() && 0 <= pi < orig_prs.len()
                 && (#[trigger] orig_ovs[oi]).region_idx == (#[trigger] orig_prs[pi]).region_idx
-            implies (match orig_ovs[oi].val { AbsByte::Param(_) => false, _ => true })
+            implies (match orig_ovs[oi].val { AbsByte::Param(_) | AbsByte::CallerXmm(_) => false, _ => true })
         by {
             if let Some(ab) = spec_lookup_override_opt(orig_ovs, orig_prs[pi].region_idx, orig_ovs[oi].off as int) {
                 assert(spec_overrides_wf(orig_ovs, func.regions@.len() as int, nodes@.len() as int));
@@ -5862,7 +5866,7 @@ pub(crate) fn check_m3_term_rep_nonzero_strided_copy_exec(
 
 /// Dispatches the non-zero arm of `check_m3_term_rep` between mixed strided-copy (`Rule B5`),
 /// `PubMemRange`-source (`RepMovs`), and standard mode.
-#[verifier::rlimit(30)]
+#[verifier::rlimit(60)]
 pub(crate) fn check_m3_term_rep_nonzero_exec(
     func: &FuncCert<'_>,
     m3_func: Option<&M3FuncCert<'_>>,
@@ -5889,6 +5893,7 @@ pub(crate) fn check_m3_term_rep_nonzero_exec(
     edge2_ranges: &[M3EdgeRangeMap],
 ) -> (ok: bool)
     requires
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         spec_m3_func_opt_wf(*func, spec_m3_func_opt_of_ref(m3_func)),
         spec_block_header_wf(*func, *block),
@@ -6283,6 +6288,7 @@ pub(crate) fn check_m3_term_rep(
     edge2_ranges: &[M3EdgeRangeMap],
 ) -> (ok: bool)
     requires
+        !func.uses_simd,
         spec_func_wf(*func, rdata_base, rdata@),
         spec_m3_func_opt_wf(*func, spec_m3_func_opt_of_ref(m3_func)),
         spec_block_header_wf(*func, *block),

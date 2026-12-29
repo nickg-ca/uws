@@ -72,12 +72,56 @@ impl RootEntryBuilder {
         sentinel_rip: u64,
     ) -> Result<Self, String> {
         let tok_vma = find_origin_verify_token_vma(pe, symbols)?;
-        Ok(Self::new_with_secret_rdata(
+        let mut builder = Self::new_with_secret_rdata(
             pe.rdata_base,
             pe.rdata.len(),
             Some((tok_vma, ORIGIN_VERIFY_TOKEN_LEN)),
             sentinel_rip,
-        ))
+        );
+        if let Ok((caps_vma, _)) =
+            crate::steady_state::find_static_symbol_span(symbols, "TLS_SIMD_CAPS", 8)
+        {
+            builder.add_fixed_public_ro_region(caps_vma, 8);
+        }
+        Ok(builder)
+    }
+
+    /// Add a fixed-address `RegionKind::PublicRo` region (e.g. `TLS_SIMD_CAPS` in `.bss`).
+    ///
+    /// Note: Verus `spec_region_wf` requires `default_class == RegionDefault::Secret` on all
+    /// non-override regions (`!spec_region_uses_overrides(PublicRo)`), while `spec_region_one_byte`
+    /// still yields `SecByte::Public(env.pub_mem[a])` for every byte in `PublicRo`.
+    fn add_fixed_public_ro_region(&mut self, vma: u64, len: u64) {
+        let base_node = self.dag.const_u64(vma);
+        let len_node = self.dag.const_u64(len);
+        self.preconditions.push(Constraint::RegionValid {
+            base: base_node,
+            len: len_node,
+        });
+        self.preconditions.push(Constraint::Disjoint {
+            b1: self.sb_node,
+            l1: self.total_stack_node,
+            b2: base_node,
+            l2: len_node,
+        });
+        for existing in &self.regions[3..] {
+            if !regions_may_overlap_exec(existing.kind, RegionKind::PublicRo) {
+                self.preconditions.push(Constraint::Disjoint {
+                    b1: existing.base_node,
+                    l1: existing.len_node,
+                    b2: base_node,
+                    l2: len_node,
+                });
+            }
+        }
+        self.regions.push(MemRegionSpec {
+            kind: RegionKind::PublicRo,
+            base_node,
+            len_node,
+            default_class: RegionDefault::Secret,
+            is_sink: false,
+            is_dma: false,
+        });
     }
 
     fn new_with_secret_rdata(
@@ -1234,6 +1278,9 @@ mod reloc_gate_tests {
             exit_overrides: Vec::new(),
             alt_exit: None,
             blocks: vec![block],
+            uses_simd: false,
+            block_entry_ymms: Vec::new(),
+            exit_ymm: None,
         }
     }
 

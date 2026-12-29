@@ -18,14 +18,14 @@ pub const DEFAULT_STEADY_STATE_SENTINEL_RIP: u64 = 0x0000_dead_beef_0000;
 
 /// Default per-module wall-clock budget (seconds) when running standalone module certification.
 #[allow(dead_code)]
-pub const DEFAULT_MODULE_DEADLINE_SECS: u64 = 300;
+pub const DEFAULT_MODULE_DEADLINE_SECS: u64 = 600;
 
 /// Environment variable overriding the per-module wall-clock timeout (in seconds) for M3
 /// compositional verification.
 pub const M3_MODULE_TIMEOUT_ENV: &str = "UWS_M3_MODULE_TIMEOUT_SECS";
 
 /// Parse an optional `UWS_M3_MODULE_TIMEOUT_SECS` value, defaulting to
-/// `DEFAULT_MODULE_DEADLINE_SECS` (`300`s) when unset or empty.
+/// `DEFAULT_MODULE_DEADLINE_SECS` (`600`s) when unset or empty.
 pub fn parse_secrecy_module_timeout_secs(raw: Option<&str>) -> Result<u64, String> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(DEFAULT_MODULE_DEADLINE_SECS);
@@ -42,7 +42,7 @@ pub fn parse_secrecy_module_timeout_secs(raw: Option<&str>) -> Result<u64, Strin
 }
 
 /// Read `UWS_M3_MODULE_TIMEOUT_SECS` from the environment, falling back to
-/// `DEFAULT_MODULE_DEADLINE_SECS` (`300`s).
+/// `DEFAULT_MODULE_DEADLINE_SECS` (`600`s).
 pub fn secrecy_module_timeout_secs() -> Result<u64, String> {
     match std::env::var(M3_MODULE_TIMEOUT_ENV) {
         Ok(val) => parse_secrecy_module_timeout_secs(Some(&val)),
@@ -753,6 +753,9 @@ impl DeclaredFnSpec {
             exit_overrides: self.exit_overrides.clone(),
             alt_exit: self.alt_exit.clone(),
             blocks: Vec::new(),
+            uses_simd: false,
+            block_entry_ymms: Vec::new(),
+            exit_ymm: None,
         }
     }
 
@@ -1318,9 +1321,18 @@ mod tests {
 
     #[test]
     fn parse_m3_module_timeout_secs_defaults_and_validates() {
-        assert_eq!(parse_secrecy_module_timeout_secs(None).unwrap(), 300);
-        assert_eq!(parse_secrecy_module_timeout_secs(Some("")).unwrap(), 300);
-        assert_eq!(parse_secrecy_module_timeout_secs(Some("   ")).unwrap(), 300);
+        assert_eq!(
+            parse_secrecy_module_timeout_secs(None).unwrap(),
+            DEFAULT_MODULE_DEADLINE_SECS
+        );
+        assert_eq!(
+            parse_secrecy_module_timeout_secs(Some("")).unwrap(),
+            DEFAULT_MODULE_DEADLINE_SECS
+        );
+        assert_eq!(
+            parse_secrecy_module_timeout_secs(Some("   ")).unwrap(),
+            DEFAULT_MODULE_DEADLINE_SECS
+        );
         assert_eq!(parse_secrecy_module_timeout_secs(Some("450")).unwrap(), 450);
         assert_eq!(
             parse_secrecy_module_timeout_secs(Some(" 600 \n")).unwrap(),

@@ -13,7 +13,7 @@ pub fn build_pack_for_width(aw: AbsWord, w: Width) -> [AbsBytePub; 8] {
         *slot = match aw.bytes[i] {
             AbsByte::Const(c) => AbsBytePub::Const(c),
             AbsByte::PubExpr { node, byte_idx } => AbsBytePub::SymByte { node, byte_idx },
-            AbsByte::Secret | AbsByte::Param(_) => AbsBytePub::Const(0),
+            AbsByte::Secret | AbsByte::Param(_) | AbsByte::CallerXmm(_) => AbsBytePub::Const(0),
         };
     }
     pb

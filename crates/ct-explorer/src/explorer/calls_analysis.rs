@@ -1803,6 +1803,112 @@ impl<'a> BundleBuilder<'a> {
                             Operand::Imm(_) => {}
                         }
                     }
+                    X86Inst::Mulx {
+                        width,
+                        dst_hi,
+                        dst_lo,
+                        src,
+                    } => {
+                        mark_read(REG_RDX, dm, &mut live_in);
+                        match src {
+                            RegOrMem::Reg(r) => mark_read(r, dm, &mut live_in),
+                            RegOrMem::Mem(a) => {
+                                mark_addr(a, false, sp, fp, dm, &mut live_in, &mut max_win)
+                            }
+                        }
+                        if matches!(width, Width::W32 | Width::W64) {
+                            dm |= (1u16 << dst_lo) | (1u16 << dst_hi);
+                        }
+                        if dst_lo == REG_RSP || dst_hi == REG_RSP {
+                            sp = None;
+                        }
+                        if dst_lo == REG_RBP || dst_hi == REG_RBP {
+                            fp = None;
+                        }
+                        if dst_lo == REG_RAX || dst_hi == REG_RAX {
+                            rax_const = None;
+                        }
+                    }
+                    X86Inst::Adcx { dst_reg, src, .. } | X86Inst::Adox { dst_reg, src, .. } => {
+                        mark_read(dst_reg, dm, &mut live_in);
+                        match src {
+                            RegOrMem::Reg(r) => mark_read(r, dm, &mut live_in),
+                            RegOrMem::Mem(a) => {
+                                mark_addr(a, false, sp, fp, dm, &mut live_in, &mut max_win)
+                            }
+                        }
+                        if dst_reg == REG_RSP {
+                            sp = None;
+                        } else if dst_reg == REG_RBP {
+                            fp = None;
+                        } else if dst_reg == REG_RAX {
+                            rax_const = None;
+                        }
+                    }
+                    X86Inst::Simd(si) => {
+                        use uws_x86_ct::isa::simd::SimdInst;
+                        match si {
+                            SimdInst::VmovdquLoad { src: a, .. }
+                            | SimdInst::VmovdqaLoad { src: a, .. }
+                            | SimdInst::Vbroadcasti128 { src: a, .. } => {
+                                mark_addr(a, false, sp, fp, dm, &mut live_in, &mut max_win)
+                            }
+                            SimdInst::VmovdquStore { dst: a, .. }
+                            | SimdInst::VmovdqaStore { dst: a, .. } => {
+                                mark_addr(a, true, sp, fp, dm, &mut live_in, &mut max_win)
+                            }
+                            SimdInst::Vextracti128 {
+                                dst_is_mem: true,
+                                dst_mem: a,
+                                ..
+                            } => mark_addr(a, true, sp, fp, dm, &mut live_in, &mut max_win),
+                            SimdInst::Vpbroadcast {
+                                src_is_mem: true,
+                                src_mem: a,
+                                ..
+                            }
+                            | SimdInst::SimdBin {
+                                src2_is_mem: true,
+                                src2_mem: a,
+                                ..
+                            }
+                            | SimdInst::SimdShuffleImm {
+                                src_is_mem: true,
+                                src_mem: a,
+                                ..
+                            }
+                            | SimdInst::SimdBinImm {
+                                src2_is_mem: true,
+                                src2_mem: a,
+                                ..
+                            } => mark_addr(a, false, sp, fp, dm, &mut live_in, &mut max_win),
+                            SimdInst::VmovdToXmm { src, .. } | SimdInst::VmovqToXmm { src, .. } => {
+                                match src {
+                                    RegOrMem::Reg(r) => mark_read(r, dm, &mut live_in),
+                                    RegOrMem::Mem(a) => {
+                                        mark_addr(a, false, sp, fp, dm, &mut live_in, &mut max_win)
+                                    }
+                                }
+                            }
+                            SimdInst::VmovdFromXmm { dst, .. }
+                            | SimdInst::VmovqFromXmm { dst, .. } => match dst {
+                                RegOrMem::Reg(r) => {
+                                    dm |= 1u16 << r;
+                                    if r == REG_RSP {
+                                        sp = None;
+                                    } else if r == REG_RBP {
+                                        fp = None;
+                                    } else if r == REG_RAX {
+                                        rax_const = None;
+                                    }
+                                }
+                                RegOrMem::Mem(a) => {
+                                    mark_addr(a, true, sp, fp, dm, &mut live_in, &mut max_win)
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
                     X86Inst::Mul { width, form, .. } => match form {
                         MulForm::OneOp { src } => {
                             mark_read(REG_RAX, dm, &mut live_in);
@@ -2862,16 +2968,26 @@ impl<'a> BundleBuilder<'a> {
                 };
                 cur_rip = cur_rip.wrapping_add(inst_len as u64);
 
-                let (dst_w, dst_writes, dst_dyn, src_w, src_dyn) = match inst {
-                    X86Inst::Mov { width, .. } => (width, true, false, width, false),
-                    X86Inst::Movzx { src_width, .. } | X86Inst::Movsx { src_width, .. } => {
-                        (src_width, false, false, src_width, false)
-                    }
+                let (dst_bytes, dst_writes, dst_dyn, src_bytes, src_dyn) = match inst {
+                    X86Inst::Mov { width, .. } => (
+                        width.byte_len() as u64,
+                        true,
+                        false,
+                        width.byte_len() as u64,
+                        false,
+                    ),
+                    X86Inst::Movzx { src_width, .. } | X86Inst::Movsx { src_width, .. } => (
+                        src_width.byte_len() as u64,
+                        false,
+                        false,
+                        src_width.byte_len() as u64,
+                        false,
+                    ),
                     X86Inst::AluBin { bin_op, width, .. } => (
-                        width,
+                        width.byte_len() as u64,
                         !matches!(bin_op, AluOp::Cmp | AluOp::Test),
                         false,
-                        width,
+                        width.byte_len() as u64,
                         false,
                     ),
                     X86Inst::AluUnary { width, .. }
@@ -2879,16 +2995,98 @@ impl<'a> BundleBuilder<'a> {
                     | X86Inst::DoubleShift { width, .. }
                     | X86Inst::Xchg { width, .. }
                     | X86Inst::Xadd { width, .. }
-                    | X86Inst::Cmpxchg { width, .. } => (width, true, false, width, false),
-                    X86Inst::BitTest { set_bit, width, .. } => (width, set_bit, true, width, true),
+                    | X86Inst::Cmpxchg { width, .. } => (
+                        width.byte_len() as u64,
+                        true,
+                        false,
+                        width.byte_len() as u64,
+                        false,
+                    ),
+                    X86Inst::BitTest { set_bit, width, .. } => (
+                        width.byte_len() as u64,
+                        set_bit,
+                        true,
+                        width.byte_len() as u64,
+                        true,
+                    ),
                     X86Inst::Mul { width, .. }
                     | X86Inst::Div { width, .. }
-                    | X86Inst::Cmovcc { width, .. } => (width, false, false, width, false),
-                    X86Inst::Setcc { .. } => (Width::W8, true, false, Width::W8, false),
+                    | X86Inst::Cmovcc { width, .. } => (
+                        width.byte_len() as u64,
+                        false,
+                        false,
+                        width.byte_len() as u64,
+                        false,
+                    ),
+                    X86Inst::Setcc { .. } => (1, true, false, 1, false),
                     X86Inst::Push { .. } | X86Inst::Pop { .. } | X86Inst::Leave => {
-                        (Width::W64, true, false, Width::W64, false)
+                        (8, true, false, 8, false)
                     }
-                    _ => (Width::W64, false, false, Width::W64, false),
+                    X86Inst::Simd(si) => {
+                        use uws_x86_ct::isa::simd::{SimdBinImmOp, SimdElemWidth, SimdInst};
+                        match si {
+                            SimdInst::VmovdquLoad { is_256, .. }
+                            | SimdInst::VmovdqaLoad { is_256, .. } => {
+                                (8, false, false, if is_256 { 32 } else { 16 }, false)
+                            }
+                            SimdInst::VmovdquStore { is_256, .. }
+                            | SimdInst::VmovdqaStore { is_256, .. } => {
+                                (if is_256 { 32 } else { 16 }, true, false, 8, false)
+                            }
+                            SimdInst::VmovdToXmm { .. } => (8, false, false, 4, false),
+                            SimdInst::VmovqToXmm { .. } => (8, false, false, 8, false),
+                            SimdInst::VmovdFromXmm {
+                                dst: RegOrMem::Mem(_),
+                                ..
+                            } => (4, true, false, 8, false),
+                            SimdInst::VmovqFromXmm {
+                                dst: RegOrMem::Mem(_),
+                                ..
+                            } => (8, true, false, 8, false),
+                            SimdInst::Vpbroadcast {
+                                elem,
+                                src_is_mem: true,
+                                ..
+                            } => {
+                                let eb = match elem {
+                                    SimdElemWidth::B8 => 1,
+                                    SimdElemWidth::W16 => 2,
+                                    SimdElemWidth::D32 => 4,
+                                    SimdElemWidth::Q64 => 8,
+                                };
+                                (8, false, false, eb, false)
+                            }
+                            SimdInst::Vbroadcasti128 { .. } => (8, false, false, 16, false),
+                            SimdInst::Vextracti128 {
+                                dst_is_mem: true, ..
+                            } => (16, true, false, 8, false),
+                            SimdInst::SimdBin {
+                                is_256,
+                                src2_is_mem: true,
+                                ..
+                            }
+                            | SimdInst::SimdShuffleImm {
+                                is_256,
+                                src_is_mem: true,
+                                ..
+                            } => (8, false, false, if is_256 { 32 } else { 16 }, false),
+                            SimdInst::SimdBinImm {
+                                op,
+                                is_256,
+                                src2_is_mem: true,
+                                ..
+                            } => {
+                                let nb = if matches!(op, SimdBinImmOp::Vinserti128) || !is_256 {
+                                    16
+                                } else {
+                                    32
+                                };
+                                (8, false, false, nb, false)
+                            }
+                            _ => (8, false, false, 8, false),
+                        }
+                    }
+                    _ => (8, false, false, 8, false),
                 };
 
                 if let Some(mc) = hint.mem_dst {
@@ -2899,7 +3097,7 @@ impl<'a> BundleBuilder<'a> {
                         read[r] = true;
                         if !dst_dyn {
                             if let Some(off) = mc.const_off {
-                                for k in 0..(dst_w.byte_len() as u32) {
+                                for k in 0..(dst_bytes as u32) {
                                     let boff = off.saturating_add(k);
                                     direct_read_offs[r].push(boff);
                                 }
@@ -2909,14 +3107,14 @@ impl<'a> BundleBuilder<'a> {
                     if dst_dyn {
                         has_non_const[r] = true;
                     } else if let Some(off) = mc.const_off {
-                        let end = (off as u64) + (dst_w.byte_len() as u64);
+                        let end = (off as u64) + dst_bytes;
                         max_end[r] = max_end[r].max(end);
                     } else if let Some(end) = proven_dyn_end(
                         &b.nodes,
                         &b.assumptions,
                         &b.steps,
                         &mc,
-                        dst_w.byte_len() as u64,
+                        dst_bytes,
                         reg_const_lens[r],
                         self.m3.is_some() && dst_writes,
                     ) {
@@ -2931,8 +3129,8 @@ impl<'a> BundleBuilder<'a> {
                     if src_dyn {
                         has_non_const[r] = true;
                     } else if let Some(off) = mc.const_off {
-                        max_end[r] = max_end[r].max((off as u64) + (src_w.byte_len() as u64));
-                        for k in 0..(src_w.byte_len() as u32) {
+                        max_end[r] = max_end[r].max((off as u64) + src_bytes);
+                        for k in 0..(src_bytes as u32) {
                             let boff = off.saturating_add(k);
                             direct_read_offs[r].push(boff);
                         }
@@ -2941,7 +3139,7 @@ impl<'a> BundleBuilder<'a> {
                         &b.assumptions,
                         &b.steps,
                         &mc,
-                        src_w.byte_len() as u64,
+                        src_bytes,
                         reg_const_lens[r],
                         false,
                     ) {
@@ -4196,17 +4394,21 @@ impl<'a> BundleBuilder<'a> {
         let mut full_cal_nm = callee_node_map.clone();
         let mut callee_exit_node_map =
             Vec::with_capacity(callee_func_nodes.len().saturating_sub(callee_efn));
+        let mut full_emb_cache: Option<Vec<u16>> = None;
         for &sn in &callee_func_nodes[callee_efn..] {
             let mapped_n = match sn {
                 SymNode::Var(v) => full_cal_vs[v as usize],
                 SymNode::Const(c) => dag.const_u64(c),
                 _ => {
-                    let full_emb = embed_nodes_into_dag(
-                        &callee_func_nodes,
-                        callee_func_nodes.len(),
-                        &full_cal_vs,
-                        dag,
-                    )?;
+                    let full_emb = match &full_emb_cache {
+                        Some(v) => v,
+                        None => full_emb_cache.insert(embed_nodes_into_dag(
+                            &callee_func_nodes,
+                            callee_func_nodes.len(),
+                            &full_cal_vs,
+                            dag,
+                        )?),
+                    };
                     full_emb[callee_efn + callee_exit_node_map.len()]
                 }
             };
@@ -4330,6 +4532,7 @@ impl<'a> BundleBuilder<'a> {
                     AbsByte::Secret => AbsByte::Secret,
                     AbsByte::Const(c) => AbsByte::Const(c),
                     AbsByte::Param(slot) => post_push_core.regs[slot as usize],
+                    AbsByte::CallerXmm(_) => AbsByte::Secret,
                     AbsByte::PubExpr { node: cn, byte_idx } => AbsByte::PubExpr {
                         node: full_cal_nm[cn as usize],
                         byte_idx,
@@ -4397,7 +4600,9 @@ impl<'a> BundleBuilder<'a> {
             let mut exit_mem_transfers = Vec::new();
             for (oi, cov) in ex_ovs.iter().enumerate() {
                 let c_reg = callee_regions[cov.region_idx as usize];
-                if !region_uses_overrides_exec(c_reg.kind) || matches!(cov.val, AbsByte::Param(_)) {
+                if !region_uses_overrides_exec(c_reg.kind)
+                    || matches!(cov.val, AbsByte::Param(_) | AbsByte::CallerXmm(_))
+                {
                     continue;
                 }
                 let bind = region_binds[cov.region_idx as usize];
@@ -4415,7 +4620,7 @@ impl<'a> BundleBuilder<'a> {
                                 node: full_cal_nm[cn as usize],
                                 byte_idx,
                             },
-                            AbsByte::Param(_) => unreachable!(),
+                            AbsByte::Param(_) | AbsByte::CallerXmm(_) => unreachable!(),
                         };
                         uws_ct_dag::dag::set_override_local(
                             &mut res_ovs,
@@ -4501,6 +4706,7 @@ impl<'a> BundleBuilder<'a> {
                 ret_sites,
                 &mut pri_prs,
                 self.m3.is_some().then_some((&mut post_call_ops, false)),
+                None,
             )?;
         if let Some(ref mut m3_cc) = m3_cc_opt {
             m3_cc.ret_edge_ranges = ret_edge_ranges;
@@ -4573,6 +4779,7 @@ impl<'a> BundleBuilder<'a> {
                     ret_sites,
                     &mut alt_prs,
                     self.m3.is_some().then_some((&mut alt_post_call_ops, false)),
+                    None,
                 )?;
             let ret_patches: Vec<DiamondPatch> =
                 slots[ret_edge.target_block as usize].widen_patches[ret_w0..].to_vec();

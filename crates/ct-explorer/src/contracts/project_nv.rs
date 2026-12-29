@@ -1868,6 +1868,9 @@ pub fn check_partial_module_bundle(
             exit_overrides: &f.exit_overrides,
             alt_exit: f.alt_exit.as_ref().map(OwnedAltExitSpec::as_cert_ref),
             blocks: blks,
+            uses_simd: f.uses_simd,
+            block_entry_ymms: &f.block_entry_ymms,
+            exit_ymm: f.exit_ymm,
         })
         .collect();
 
@@ -1897,23 +1900,40 @@ pub fn check_partial_module_bundle(
                 .map_err(|e| format!("partial check: {e}"))?;
         }
         for bi in 0..fref.blocks.len() {
-            if !check_symbolic_block_cert(
-                &func_refs,
-                None,
-                fi,
-                bi,
-                &[],
-                &pe.code,
-                pe.code_base,
-                pe.rdata_base,
-                &pe.rdata,
-                SymbolicPolicy {
-                    single_trace: true,
-                    check_cfi_and_stack: false,
-                    diverging_root: false,
-                    allow_releases: false,
-                },
-            ) {
+            let pol = SymbolicPolicy {
+                single_trace: true,
+                check_cfi_and_stack: false,
+                diverging_root: false,
+                allow_releases: false,
+            };
+            let ok = if fref.uses_simd {
+                uws_x86_ct::symbolic::simd_block::check_simd_leaf_block_cert(
+                    &func_refs,
+                    None,
+                    fi,
+                    bi,
+                    &[],
+                    &pe.code,
+                    pe.code_base,
+                    pe.rdata_base,
+                    &pe.rdata,
+                    pol,
+                )
+            } else {
+                check_symbolic_block_cert(
+                    &func_refs,
+                    None,
+                    fi,
+                    bi,
+                    &[],
+                    &pe.code,
+                    pe.code_base,
+                    pe.rdata_base,
+                    &pe.rdata,
+                    pol,
+                )
+            };
+            if !ok {
                 let b = &check_owned[fi].blocks[bi];
                 let term_tag = match &b.term {
                     OwnedTermCert::Jmp(_) => "Jmp",

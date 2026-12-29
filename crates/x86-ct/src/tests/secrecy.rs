@@ -1412,6 +1412,9 @@ fn test_m3_bundle_release_branch_and_sink_write() {
         exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &blocks,
     };
     let m3_func = M3FuncCert {
@@ -1849,6 +1852,9 @@ fn test_m3_bundle_call_strided_release_and_branch_b_load() {
         exit_core: cal_exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &cal_blocks,
     };
     let m3_cal_func = M3FuncCert {
@@ -2370,6 +2376,9 @@ fn test_m3_bundle_call_strided_release_and_branch_b_load() {
         exit_core: root_exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &root_blocks,
     };
     let m3_root_func = M3FuncCert {
@@ -3011,6 +3020,9 @@ fn test_b1_pub_range_write_create_extend_empty_and_negatives() {
         exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &blocks,
     };
     let m3_blocks = [m3_b0];
@@ -3743,6 +3755,9 @@ fn test_b1_rep_stosb_movsb_pub_range_and_negatives() {
         exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &blocks,
     };
     let m3_func = M3FuncCert {
@@ -4285,6 +4300,9 @@ fn test_b1_rep_stosb_movsb_pub_range_and_negatives() {
         exit_core: SymCoreState { rip: 0, ..mb0_core },
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &m_blocks,
     };
     let m_m3_func = M3FuncCert {
@@ -4662,6 +4680,9 @@ fn test_b2_strided_secret_ranges_subrange_and_negatives() {
             exit_core,
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &blocks,
         };
         let funcs = [func];
@@ -4922,6 +4943,9 @@ fn test_b3_byte_aligned_imm_shift_and_negatives() {
             exit_core,
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &blocks,
         };
         let m3_func = M3FuncCert {
@@ -5362,6 +5386,9 @@ fn m3_b4a_merge_positive_and_negative_tests() {
         exit_core: entry_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &[b0, b1],
     };
     let m3_func = M3FuncCert {
@@ -6352,6 +6379,9 @@ fn m3_b4a_post_call_merge_positive_and_negative_test() {
         exit_core: cal_exit_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &[cal_b0],
     };
     let m3_cal_func = M3FuncCert {
@@ -6953,6 +6983,9 @@ fn m3_b4a_post_call_merge_positive_and_negative_test() {
         exit_core: root_entry_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &[root_b0, root_b1],
     };
     let m3_root_func = M3FuncCert {
@@ -7460,6 +7493,9 @@ fn m3_b5b_caller_range_survives_callee_write_positive_and_negative_tests() {
             exit_core: cal_exit_core,
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &[cal_b0],
         };
         let m3_cal_func = M3FuncCert {
@@ -8038,6 +8074,9 @@ fn m3_b5b_caller_range_survives_callee_write_positive_and_negative_tests() {
             exit_core: root_entry_core,
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &[b0_fixed, b1],
         };
 
@@ -8571,6 +8610,9 @@ fn m3_b4b_promote_ovs_positive_and_negative_tests() {
         exit_core: entry_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &[b0, b1],
     };
     let m3_func = M3FuncCert {
@@ -9754,6 +9796,9 @@ fn test_b5_rep_movs_buffer_and_sinks_and_negatives() {
             exit_core: SymCoreState { rip: 0, ..b0_core },
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &blocks,
         };
         let m3_func = M3FuncCert {
@@ -10091,6 +10136,9 @@ fn test_b5_rep_movs_buffer_and_sinks_and_negatives() {
             exit_core: SymCoreState { rip: 0, ..b0_core },
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &blocks,
         };
         let m3_func = M3FuncCert {
@@ -10403,6 +10451,9 @@ fn test_b5_rep_movs_buffer_and_sinks_and_negatives() {
             exit_core: SymCoreState { rip: 0, ..b0_core },
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &blocks,
         };
         let m3_func = M3FuncCert {
@@ -11341,6 +11392,9 @@ fn test_b5_strided_secret_ranges_copy_and_negatives() {
             exit_core: SymCoreState { rip: 0, ..b0_core },
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &blocks,
         };
         let m3_func = M3FuncCert {
@@ -11924,6 +11978,9 @@ fn test_b5_strided_secret_ranges_copy_and_negatives() {
             exit_core: SymCoreState { rip: 0, ..b0_core },
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &blocks,
         };
         let m3_func = M3FuncCert {
@@ -12081,6 +12138,9 @@ fn m3_b6_symbolic_len_pub_range_disjoint_tests() {
             exit_core: root_core,
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &[root_b0],
         };
         let m3_root_func = M3FuncCert {
@@ -12231,6 +12291,9 @@ fn m3_b6_symbolic_len_pub_range_disjoint_tests() {
             exit_core: cal_exit_core,
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &[cal_b0],
         };
         let m3_cal_func = M3FuncCert {
@@ -12808,6 +12871,9 @@ fn m3_b6_symbolic_len_pub_range_disjoint_tests() {
             exit_core: caller_b0_core,
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &[caller_b0, caller_b1],
         };
         let sym_pr = [PubMemRange {
@@ -13116,6 +13182,9 @@ fn m3_b7b_alu_zero_positive_and_negative_tests() {
             exit_core,
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &blocks,
         };
         let m3_func = M3FuncCert {
@@ -13722,6 +13791,9 @@ fn m3_b7a_mixed_pub_prefix_load_positive_and_negative_tests() {
             exit_core,
             exit_overrides: &[],
             alt_exit: None,
+            uses_simd: false,
+            block_entry_ymms: &[],
+            exit_ymm: None,
             blocks: &blocks,
         };
         let m3_func = M3FuncCert {
@@ -14187,6 +14259,8 @@ fn verify_function_ct_with_release_single_point_and_rejects_unreleased() {
     let cfg = MemLayout {
         rdata: &rdata,
         rdata_base: RDATA_BASE,
+        extra_pub: &[],
+        extra_pub_base: 0,
         stack_perm: &stack_perm,
         stack_base: STACK_BASE,
         arena_perm: &arena_perm,
@@ -14212,6 +14286,7 @@ fn verify_function_ct_with_release_single_point_and_rejects_unreleased() {
         let mut arena = [SecByte::Secret; 4096];
         let mut cpu = RelCpu {
             regs: [SecByte::Secret; 128],
+            ymm: crate::concrete::verifier::init_ms_x64_ymm(),
             flags: RelFlags {
                 cf: SecBit::Secret,
                 pf: SecBit::Secret,
@@ -14728,6 +14803,9 @@ fn test_m3_alt_exit_untouched_regions_call_and_negatives() {
         exit_core: cal_exit_core,
         exit_overrides: &[],
         alt_exit: Some(cal_alt_exit),
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &[cal_b0, cal_b1, cal_b2],
     };
     let m3_cal_func = M3FuncCert {
@@ -15119,6 +15197,9 @@ fn test_m3_alt_exit_untouched_regions_call_and_negatives() {
     let cal_func2 = FuncCert {
         exit_core: cal_exit_core1,
         alt_exit: Some(cal_alt_exit0),
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &[cal_b0, cal_b1_2, cal_b2_2],
         ..cal_func
     };
@@ -15569,6 +15650,9 @@ fn test_m3_alt_exit_untouched_regions_call_and_negatives() {
         exit_core: root_entry_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &[root_b0, root_b1, root_b2, root_b3, root_b4],
     };
     let m3_root_func = M3FuncCert {
@@ -16119,6 +16203,9 @@ fn test_m3_alt_exit_untouched_regions_transitive_and_rep() {
         },
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &[rep_b0, rep_b1, rep_b2],
     };
     let layout_rep = SteadyStateLayoutExec {
@@ -16463,6 +16550,9 @@ fn test_m3_alt_exit_untouched_regions_transitive_and_rep() {
             },
             exit_overrides: &[],
         }),
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &[leaf_b0, leaf_b1, leaf_b2],
     };
     let m3_leaf_func = M3FuncCert {
@@ -16914,6 +17004,9 @@ fn test_m3_alt_exit_untouched_regions_transitive_and_rep() {
             },
             exit_overrides: &[],
         }),
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &[mid_b0, mid_b1, mid_b2],
     };
     let m3_mid_func = M3FuncCert {
@@ -17799,6 +17892,9 @@ fn test_m3_alt_exit_untouched_regions_transitive_and_rep() {
         exit_core: root2_b0.entry_core,
         exit_overrides: &[],
         alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
         blocks: &[root2_b0, root2_b1, root2_b2, root2_b3, root2_b4],
     };
     let m3_root2_func = M3FuncCert {

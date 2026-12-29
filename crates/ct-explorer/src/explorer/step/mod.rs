@@ -27,7 +27,8 @@ use super::{
     BlockSlot, BundleBuilder, DiamondPatch, FailedWidenSig, HeaderBackEdgeFailure, OwnedBlockCert,
     OwnedBlockReleaseCert, OwnedCallReleaseCert, OwnedEdgeCert, OwnedHltCert, OwnedHltIrqCert,
     OwnedInstReleaseCert, OwnedRepCert, OwnedRetCert, OwnedTermCert, RetSite, apply_diamond_patch,
-    apply_diamond_patch_secrecy_edges, find_contradiction_cert,
+    apply_diamond_patch_secrecy_edges, find_contradiction_cert, sanitize_ymm_for_entry,
+    widen_ymm_state,
 };
 use super::{secrecy_pub_ranges, secrecy_releases, secrecy_rep_strided};
 use std::collections::{HashMap, HashSet};
@@ -1077,7 +1078,7 @@ fn finish_edge_with_secrecy_maps_or_promote(
                             src_dag.eval_ground_u64(m_off),
                             src_dag.eval_ground_u64(m_len),
                         ) {
-                            if pl > 0 && pl <= 512 {
+                            if pl > 0 && pl <= 1024 {
                                 let p_ctx = if *in_block_steps {
                                     &mut *src_ctx
                                 } else {

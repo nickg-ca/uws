@@ -1497,6 +1497,47 @@ pub open spec fn spec_m2_block_prefix_safe(
         })
 }
 
+/// Prefix safety invariant for a `uses_simd == true` leaf block (matches `spec_eff_m3_block_entry_rel`).
+pub open spec fn spec_m2_simd_block_prefix_safe(
+    func: FuncCert<'_>,
+    block: BlockCert<'_>,
+    bi: int,
+    code: Seq<u8>,
+    code_base: u64,
+    rdata_base: u64,
+    rdata: Seq<u8>,
+    lim: nat,
+) -> bool {
+    forall|env: PubEnv, param_env: Seq<u8>, ext_tape: Seq<ExtStepInput>, s: SpecConcreteState, t: nat|
+        #![trigger rel_matches(spec_eff_m3_block_entry_rel(func, block, None, bi, env), param_env, s),
+                   spec_exec_concrete_steps(code, code_base, Seq::empty(), ext_tape, s, t)]
+        t <= lim
+            && env.vars.len() >= (block.num_entry_vars as nat)
+            && spec_pub_mem_matches_rdata(rdata_base, rdata, env.pub_mem)
+            && spec_all_constraints_hold(func.func_nodes@, func.preconditions@, env)
+            && spec_all_constraints_hold(
+                block.nodes@,
+                block.assumptions@.subrange(0, block.num_entry_assumptions as int),
+                env,
+            )
+            && spec_regions_env_valid(block.nodes@, func.regions@, rdata_base, rdata, env)
+            && (spec_eval_node(block.nodes@, func.regions@[0].base_node as nat, env) as int)
+                + (spec_eval_node(block.nodes@, func.regions@[0].len_node as nat, env) as int)
+                <= (u64::MAX as int)
+            && rel_matches(spec_eff_m3_block_entry_rel(func, block, None, bi, env), param_env, s)
+            && spec_region_invs_hold(block.nodes@, func.regions@, func.region_invs@, env, s)
+        ==> ({
+            let tr_t = spec_exec_concrete_steps(code, code_base, Seq::empty(), ext_tape, s, t).unwrap();
+            let sb = spec_eval_node(block.nodes@, func.regions@[0].base_node as nat, env);
+            let sl = spec_eval_node(block.nodes@, func.regions@[0].len_node as nat, env);
+            let rsp_t = spec_read_reg_concrete(tr_t.final_state.regs, 4u8, Width::W64, true);
+            spec_exec_concrete_steps(code, code_base, Seq::empty(), ext_tape, s, t).is_some()
+                && spec_block_inst_rip(code, code_base, block.entry_core.rip, t) == Some(tr_t.final_state.rip)
+                && sb <= rsp_t
+                && (rsp_t as int) <= (sb as int) + (sl as int)
+        })
+}
+
 /// Pure semantic M2 per-block safety invariant:
 /// - Every instruction index `0 <= k <= block.inst_hints.len()` decodes cleanly (establishing
 ///   `spec_cert_listed_inst_boundary` for every instruction in the block including entry & terminator).
@@ -1545,7 +1586,11 @@ pub open spec fn spec_m2_block_safety_funcs(
                 },
                 None => false,
             })
-        && spec_m2_block_prefix_safe(func, block, code, code_base, rdata_base, rdata, nh)
+        && (if func.uses_simd {
+            spec_m2_simd_block_prefix_safe(func, block, bi, code, code_base, rdata_base, rdata, nh)
+        } else {
+            spec_m2_block_prefix_safe(func, block, code, code_base, rdata_base, rdata, nh)
+        })
 }
 
 /// Evaluates `func.regions[0].base_node` and `len_node` identically under `block.nodes`/`func.func_nodes`
@@ -3963,6 +4008,7 @@ proof fn lemma_m3_block_finish_jcc_single_trace(
 )
     requires
         0 <= fn_idx < funcs.len(),
+        !funcs[fn_idx].uses_simd,
         spec_func_wf(funcs[fn_idx], rdata_base, rdata),
         0 <= b_idx < funcs[fn_idx].blocks@.len(),
         funcs[fn_idx].blocks@[b_idx].num_vars < 65535,
@@ -4178,6 +4224,11 @@ proof fn lemma_m3_block_finish_jcc_single_trace(
                     && tr1.final_state.rip == tr2.final_state.rip
             })
         by {
+            if t == m {
+                assert(spec_exec_concrete_steps(code, code_base, empty_rps, ext_tape, s1, m).is_some());
+            } else {
+                assert(t <= nh);
+            }
             lemma_exec_steps_empty_rps_no_releases(code, code_base, ext_tape, s1, t);
             assert(Seq::<ReleasedValue>::empty().add(suf1) =~= suf1);
             assert(Seq::<ReleasedValue>::empty().add(suf2) =~= suf2);
@@ -4235,6 +4286,7 @@ proof fn lemma_m3_block_finish_edge_term(
     requires
         0 <= fn_idx < funcs.len(),
         spec_m3_funcs_opt_len_eq(funcs, m3_funcs_opt),
+        !funcs[fn_idx].uses_simd,
         spec_func_wf(funcs[fn_idx], rdata_base, rdata),
         spec_m3_func_opt_wf(funcs[fn_idx], spec_m3_opt_at(m3_funcs_opt, fn_idx)),
         0 <= b_idx < funcs[fn_idx].blocks@.len(),
@@ -4654,6 +4706,7 @@ proof fn lemma_m3_block_finish_fallthrough_term(
     requires
         0 <= fn_idx < funcs.len(),
         spec_m3_funcs_opt_len_eq(funcs, m3_funcs_opt),
+        !funcs[fn_idx].uses_simd,
         spec_func_wf(funcs[fn_idx], rdata_base, rdata),
         spec_m3_func_opt_wf(funcs[fn_idx], spec_m3_opt_at(m3_funcs_opt, fn_idx)),
         0 <= b_idx < funcs[fn_idx].blocks@.len(),
@@ -4936,6 +4989,7 @@ proof fn lemma_m3_block_finish_ret_term(
     requires
         0 <= fn_idx < funcs.len(),
         spec_m3_funcs_opt_len_eq(funcs, m3_funcs_opt),
+        !funcs[fn_idx].uses_simd,
         spec_func_wf(funcs[fn_idx], rdata_base, rdata),
         spec_m3_func_opt_wf(funcs[fn_idx], spec_m3_opt_at(m3_funcs_opt, fn_idx)),
         spec_func_exit_ok(funcs[fn_idx], use_alt_exit),
@@ -5278,6 +5332,7 @@ proof fn lemma_m3_block_finish_iretq_term(
     requires
         0 <= fn_idx < funcs.len(),
         spec_m3_funcs_opt_len_eq(funcs, m3_funcs_opt),
+        !funcs[fn_idx].uses_simd,
         spec_func_wf(funcs[fn_idx], rdata_base, rdata),
         spec_m3_func_opt_wf(funcs[fn_idx], spec_m3_opt_at(m3_funcs_opt, fn_idx)),
         spec_func_exit_ok(funcs[fn_idx], false),
@@ -5597,6 +5652,7 @@ proof fn lemma_m3_block_finish_call_term(
     requires
         0 <= fn_idx < funcs.len(),
         spec_m3_funcs_opt_len_eq(funcs, m3_funcs_opt),
+        !funcs[fn_idx].uses_simd,
         spec_func_wf(funcs[fn_idx], rdata_base, rdata),
         spec_m3_func_opt_wf(funcs[fn_idx], spec_m3_opt_at(m3_funcs_opt, fn_idx)),
         0 <= b_idx < funcs[fn_idx].blocks@.len(),
@@ -5702,6 +5758,7 @@ proof fn lemma_m3_block_finish_call_term(
                             == Some((s2_m, spec_step_obs_ct(term_inst, term_len, rel_pre)))
                         && rel_matches(rel_step, param_env1, s1_m)
                         && rel_matches(rel_step, param_env2, s2_m)
+                        && (single_trace ==> s1_pre == s2_pre && param_env1 == param_env2)
                 })
             ==> exists|pre_call_untouched: u64, env_cal: PubEnv|
                 spec_mask_subset(pre_call_untouched, k_untouched)
@@ -5939,6 +5996,7 @@ proof fn lemma_m3_block_finish_hlt_term(
     requires
         0 <= fn_idx < funcs.len(),
         spec_m3_funcs_opt_len_eq(funcs, m3_funcs_opt),
+        !funcs[fn_idx].uses_simd,
         spec_func_wf(funcs[fn_idx], rdata_base, rdata),
         spec_m3_func_opt_wf(funcs[fn_idx], spec_m3_opt_at(m3_funcs_opt, fn_idx)),
         0 <= b_idx < funcs[fn_idx].blocks@.len(),
@@ -6483,6 +6541,7 @@ proof fn lemma_m3_block_finish_ud2_term(
     requires
         0 <= fn_idx < funcs.len(),
         spec_m3_funcs_opt_len_eq(funcs, m3_funcs_opt),
+        !funcs[fn_idx].uses_simd,
         spec_func_wf(funcs[fn_idx], rdata_base, rdata),
         0 <= b_idx < funcs[fn_idx].blocks@.len(),
         spec_m3_func_opt_block_lt(spec_m3_opt_at(m3_funcs_opt, fn_idx), b_idx),
@@ -7581,6 +7640,7 @@ fn check_block_term_dispatch(
             spec_func_wf(#[trigger] funcs@[fi], rdata_base, rdata@)
             && spec_m3_func_opt_wf(funcs@[fi], spec_m3_opt_at(spec_m3_funcs_opt_of_ref(m3_funcs), fi)),
         b_idx < funcs@[fn_idx as int].blocks@.len(),
+        !funcs@[fn_idx as int].uses_simd,
         spec_m3_func_opt_block_lt(spec_m3_opt_at(spec_m3_funcs_opt_of_ref(m3_funcs), fn_idx as int), b_idx as int),
         match spec_eff_m3_block_opt_of(spec_m3_opt_at(spec_m3_funcs_opt_of_ref(m3_funcs), fn_idx as int), b_idx as int) {
             Some(mb) => spec_eff_m3_func_wf_block_part(funcs@[fn_idx as int], funcs@[fn_idx as int].blocks@[b_idx as int], mb, true),
@@ -7653,6 +7713,9 @@ fn check_block_term_dispatch(
         ),
 {
     let func = &funcs[fn_idx];
+    if func.uses_simd {
+        return false;
+    }
     let m3_func = m3_func_opt_at(m3_funcs, fn_idx);
     let block = &func.blocks[b_idx];
     let m3_block = &m3_block_or_empty(m3_func, b_idx);
@@ -7918,7 +7981,7 @@ fn check_block_term_dispatch(
             if !crate::symbolic::call::check_m3_term_call(
                 funcs, m3_funcs, fn_idx, block, rdata_base, rdata,
                 var_bounds, &mut cur_var, &mut core, &mut overrides, &mut ov_len,
-                &pub_ranges, pr_len, k_untouched, term_inst, term_len, cc, m3_block.call_cert.as_ref(),
+                &pub_ranges, pr_len, k_untouched, term_inst, term_len, cc, m3_block.call_cert.as_ref(), policy.single_trace,
             ) {
                 return false;
             }
@@ -8111,7 +8174,7 @@ proof fn lemma_instantiate_rel_same_rw_pub(
 }
 
 #[verifier::spinoff_prover]
-#[verifier::rlimit(120)]
+#[verifier::rlimit(240)]
 pub fn check_symbolic_block_cert(
     funcs: &[FuncCert<'_>],
     m3_funcs: Option<&[M3FuncCert<'_>]>,
@@ -8143,6 +8206,9 @@ pub fn check_symbolic_block_cert(
         ),
 {
     let func = &funcs[fn_idx];
+    if func.uses_simd {
+        return false;
+    }
     let m3_func = m3_func_opt_at(m3_funcs, fn_idx);
     let block = &func.blocks[b_idx];
     let m3_block = &m3_block_or_empty(m3_func, b_idx);
@@ -8305,6 +8371,7 @@ pub fn check_symbolic_block_cert(
             fn_idx < funcs@.len(),
             spec_m3_funcs_opt_len_eq(funcs@, spec_m3_funcs_opt_of_ref(m3_funcs)),
             func == &funcs@[fn_idx as int],
+            !func.uses_simd,
             spec_m3_func_opt_of_ref(m3_func) == spec_m3_opt_at(spec_m3_funcs_opt_of_ref(m3_funcs), fn_idx as int),
             block == &func.blocks@[b_idx as int],
             m3_block.entry_pub_ranges@ == spec_eff_m3_entry_prs(spec_m3_opt_at(spec_m3_funcs_opt_of_ref(m3_funcs), fn_idx as int), b_idx as int)

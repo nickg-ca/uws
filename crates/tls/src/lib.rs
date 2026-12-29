@@ -43,6 +43,8 @@ pub mod primitives;
 pub mod secret;
 pub mod sha256;
 pub mod sha384;
+pub mod simd_aead;
+pub mod simd_hs;
 pub mod x25519;
 pub mod x509;
 
@@ -54,6 +56,7 @@ pub mod ticket;
 
 pub use drbg::{DRBG_RESEED_INTERVAL, FastKeyErasureDrbg};
 pub use key_vault::{LongTermKeyVault, SessionKeyVault};
+pub use primitives::{set_tls_simd_caps, tls_simd_caps};
 pub use secret::{Pub, Secret};
 
 use vstd::prelude::*;

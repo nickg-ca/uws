@@ -224,6 +224,16 @@ extern "sysv64" fn kernel_post_ebs(usable_bytes: u64, regions: usize) -> ! {
 
     mmu::init_kernel_page_tables(efi_main as *const () as usize, &CONTENT.0);
     let _ = arch::init_cpu_rng_caps();
+    let simd_caps = arch::init_cpu_simd_caps();
+    println!(
+        "uws: CPU SIMD caps: bmi2+adx=",
+        (simd_caps & arch::SIMD_CAP_BMI2_ADX) != 0,
+        " aesni+pclmul=",
+        (simd_caps & arch::SIMD_CAP_AESNI_PCLMUL) != 0,
+        " avx2=",
+        (simd_caps & arch::SIMD_CAP_AVX2) != 0,
+        " mxcsr=0x1f80"
+    );
 
     match arch::enable_hardware_doit() {
         arch::DoitStatus::Enabled => {
@@ -265,6 +275,8 @@ extern "sysv64" fn kernel_post_ebs(usable_bytes: u64, regions: usize) -> ! {
     self_test::self_test_http_tcp(&content);
     self_test::self_test_ipv6(&content);
     self_test::self_test_drbg();
+    self_test::self_test_aead_simd(simd_caps);
+    self_test::self_test_hs_simd(simd_caps);
 
     arch::init_timer_interrupt();
     let nic = VirtioNet::init().expect("no virtio-net PCI device found");

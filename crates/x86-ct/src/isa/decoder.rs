@@ -6,6 +6,7 @@
 //! (`ud2`, `int3`), or truncated instruction stream.
 
 use crate::isa::model::*;
+use crate::isa::simd::*;
 use vstd::prelude::*;
 
 verus! {
@@ -982,6 +983,24 @@ pub open spec fn spec_decode_0f_escape(
                         spec_finish_decode(X86Inst::Mul { signed: true, width: w, form: MulForm::TwoOp { dst_reg: reg_f, src: rm } }, off, p3, clen),
                     None => None,
                 }
+            } else if op2 == 0x38 && has_66 {
+                match spec_read_u8(code, p2 as int) {
+                    Some((0xf6, p3)) => {
+                        let w = if rex_w { Width::W64 } else { Width::W32 };
+                        match spec_decode_modrm(code, p3 as int, rex_r, rex_x, rex_b) {
+                            Some((reg_f, _, rm, p4)) =>
+                                spec_finish_decode(X86Inst::Adcx { width: w, dst_reg: reg_f, src: rm }, off, p4, clen),
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                }
+            } else if op2 == 0xef && has_66 {
+                match spec_decode_modrm(code, p2 as int, rex_r, rex_x, rex_b) {
+                    Some((reg_f, _, RegOrMem::Reg(rm_reg), p3)) =>
+                        spec_finish_decode(X86Inst::Simd(SimdInst::PxorSse { dst: reg_f, src: rm_reg }), off, p3, clen),
+                    _ => None,
+                }
             } else if op2 >= 0xb0 {
                 spec_decode_0f_b0_ff(code, off, op2, p2, has_66, has_rex, rex_w, rex_r, rex_x, rex_b)
             } else {
@@ -1097,6 +1116,31 @@ fn decode_0f_escape(
             None => return None,
         };
         finish_decode(X86Inst::Mul { signed: true, width: w, form: MulForm::TwoOp { dst_reg: reg_f, src: rm } }, off, p3, code.len())
+    } else if op2 == 0x38 && has_66 {
+        let (op3, p3) = match read_u8(code, p2) {
+            Some(x) => x,
+            None => return None,
+        };
+        if op3 == 0xf6 {
+            let w = if rex_w { Width::W64 } else { Width::W32 };
+            let (reg_f, _, rm, p4) = match decode_modrm(code, p3, rex_r, rex_x, rex_b) {
+                Some(x) => x,
+                None => return None,
+            };
+            finish_decode(X86Inst::Adcx { width: w, dst_reg: reg_f, src: rm }, off, p4, code.len())
+        } else {
+            None
+        }
+    } else if op2 == 0xef && has_66 {
+        let (reg_f, _, rm, p3) = match decode_modrm(code, p2, rex_r, rex_x, rex_b) {
+            Some(x) => x,
+            None => return None,
+        };
+        match rm {
+            RegOrMem::Reg(rm_reg) =>
+                finish_decode(X86Inst::Simd(SimdInst::PxorSse { dst: reg_f, src: rm_reg }), off, p3, code.len()),
+            RegOrMem::Mem(_) => None,
+        }
     } else if op2 >= 0xb0 {
         decode_0f_b0_ff(code, off, op2, p2, has_66, has_rex, rex_w, rex_r, rex_x, rex_b)
     } else {
@@ -1957,6 +2001,926 @@ pub open spec fn spec_scan_prefixes(
     }
 }
 
+pub open spec fn spec_dummy_mem() -> MemAddr {
+    MemAddr { base: None, index: None, disp: 0i64, rip_rel: false }
+}
+
+fn dummy_mem() -> (m: MemAddr)
+    ensures m == spec_dummy_mem(),
+{
+    MemAddr { base: None, index: None, disp: 0i64, rip_rel: false }
+}
+
+pub open spec fn spec_vex_bin_op_map1_66(op: u8) -> Option<SimdAluOp> {
+    if op == 0x60 { Some(SimdAluOp::Vpunpcklbw) }
+    else if op == 0x61 { Some(SimdAluOp::Vpunpcklwd) }
+    else if op == 0x62 { Some(SimdAluOp::Vpunpckldq) }
+    else if op == 0x65 { Some(SimdAluOp::Vpcmpgtw) }
+    else if op == 0x68 { Some(SimdAluOp::Vpunpckhbw) }
+    else if op == 0x69 { Some(SimdAluOp::Vpunpckhwd) }
+    else if op == 0x6a { Some(SimdAluOp::Vpunpckhdq) }
+    else if op == 0x6c { Some(SimdAluOp::Vpunpcklqdq) }
+    else if op == 0x6d { Some(SimdAluOp::Vpunpckhqdq) }
+    else if op == 0x74 { Some(SimdAluOp::Vpcmpeqb) }
+    else if op == 0x75 { Some(SimdAluOp::Vpcmpeqw) }
+    else if op == 0x76 { Some(SimdAluOp::Vpcmpeqd) }
+    else if op == 0xd4 { Some(SimdAluOp::Vpaddq) }
+    else if op == 0xd5 { Some(SimdAluOp::Vpmullw) }
+    else if op == 0xdb { Some(SimdAluOp::Vpand) }
+    else if op == 0xdf { Some(SimdAluOp::Vpandn) }
+    else if op == 0xe4 { Some(SimdAluOp::Vpmulhuw) }
+    else if op == 0xe5 { Some(SimdAluOp::Vpmulhw) }
+    else if op == 0xeb { Some(SimdAluOp::Vpor) }
+    else if op == 0xef { Some(SimdAluOp::Vpxor) }
+    else if op == 0xf4 { Some(SimdAluOp::Vpmuludq) }
+    else if op == 0xf8 { Some(SimdAluOp::Vpsubb) }
+    else if op == 0xf9 { Some(SimdAluOp::Vpsubw) }
+    else if op == 0xfa { Some(SimdAluOp::Vpsubd) }
+    else if op == 0xfb { Some(SimdAluOp::Vpsubq) }
+    else if op == 0xfc { Some(SimdAluOp::Vpaddb) }
+    else if op == 0xfd { Some(SimdAluOp::Vpaddw) }
+    else if op == 0xfe { Some(SimdAluOp::Vpaddd) }
+    else { None }
+}
+
+fn vex_bin_op_map1_66(op: u8) -> (res: Option<SimdAluOp>)
+    ensures res == spec_vex_bin_op_map1_66(op),
+{
+    if op == 0x60 { Some(SimdAluOp::Vpunpcklbw) }
+    else if op == 0x61 { Some(SimdAluOp::Vpunpcklwd) }
+    else if op == 0x62 { Some(SimdAluOp::Vpunpckldq) }
+    else if op == 0x65 { Some(SimdAluOp::Vpcmpgtw) }
+    else if op == 0x68 { Some(SimdAluOp::Vpunpckhbw) }
+    else if op == 0x69 { Some(SimdAluOp::Vpunpckhwd) }
+    else if op == 0x6a { Some(SimdAluOp::Vpunpckhdq) }
+    else if op == 0x6c { Some(SimdAluOp::Vpunpcklqdq) }
+    else if op == 0x6d { Some(SimdAluOp::Vpunpckhqdq) }
+    else if op == 0x74 { Some(SimdAluOp::Vpcmpeqb) }
+    else if op == 0x75 { Some(SimdAluOp::Vpcmpeqw) }
+    else if op == 0x76 { Some(SimdAluOp::Vpcmpeqd) }
+    else if op == 0xd4 { Some(SimdAluOp::Vpaddq) }
+    else if op == 0xd5 { Some(SimdAluOp::Vpmullw) }
+    else if op == 0xdb { Some(SimdAluOp::Vpand) }
+    else if op == 0xdf { Some(SimdAluOp::Vpandn) }
+    else if op == 0xe4 { Some(SimdAluOp::Vpmulhuw) }
+    else if op == 0xe5 { Some(SimdAluOp::Vpmulhw) }
+    else if op == 0xeb { Some(SimdAluOp::Vpor) }
+    else if op == 0xef { Some(SimdAluOp::Vpxor) }
+    else if op == 0xf4 { Some(SimdAluOp::Vpmuludq) }
+    else if op == 0xf8 { Some(SimdAluOp::Vpsubb) }
+    else if op == 0xf9 { Some(SimdAluOp::Vpsubw) }
+    else if op == 0xfa { Some(SimdAluOp::Vpsubd) }
+    else if op == 0xfb { Some(SimdAluOp::Vpsubq) }
+    else if op == 0xfc { Some(SimdAluOp::Vpaddb) }
+    else if op == 0xfd { Some(SimdAluOp::Vpaddw) }
+    else if op == 0xfe { Some(SimdAluOp::Vpaddd) }
+    else { None }
+}
+
+pub open spec fn spec_vex_shift_op(op: u8, ext_f: u8) -> Option<SimdShiftImmOp> {
+    if op == 0x71 {
+        if ext_f == 2 { Some(SimdShiftImmOp::Vpsrlw) }
+        else if ext_f == 4 { Some(SimdShiftImmOp::Vpsraw) }
+        else if ext_f == 6 { Some(SimdShiftImmOp::Vpsllw) }
+        else { None }
+    } else if op == 0x72 {
+        if ext_f == 2 { Some(SimdShiftImmOp::Vpsrld) }
+        else if ext_f == 4 { Some(SimdShiftImmOp::Vpsrad) }
+        else if ext_f == 6 { Some(SimdShiftImmOp::Vpslld) }
+        else { None }
+    } else if op == 0x73 {
+        if ext_f == 2 { Some(SimdShiftImmOp::Vpsrlq) }
+        else if ext_f == 3 { Some(SimdShiftImmOp::Vpsrldq) }
+        else if ext_f == 6 { Some(SimdShiftImmOp::Vpsllq) }
+        else if ext_f == 7 { Some(SimdShiftImmOp::Vpslldq) }
+        else { None }
+    } else {
+        None
+    }
+}
+
+fn vex_shift_op(op: u8, ext_f: u8) -> (res: Option<SimdShiftImmOp>)
+    ensures res == spec_vex_shift_op(op, ext_f),
+{
+    if op == 0x71 {
+        if ext_f == 2 { Some(SimdShiftImmOp::Vpsrlw) }
+        else if ext_f == 4 { Some(SimdShiftImmOp::Vpsraw) }
+        else if ext_f == 6 { Some(SimdShiftImmOp::Vpsllw) }
+        else { None }
+    } else if op == 0x72 {
+        if ext_f == 2 { Some(SimdShiftImmOp::Vpsrld) }
+        else if ext_f == 4 { Some(SimdShiftImmOp::Vpsrad) }
+        else if ext_f == 6 { Some(SimdShiftImmOp::Vpslld) }
+        else { None }
+    } else if op == 0x73 {
+        if ext_f == 2 { Some(SimdShiftImmOp::Vpsrlq) }
+        else if ext_f == 3 { Some(SimdShiftImmOp::Vpsrldq) }
+        else if ext_f == 6 { Some(SimdShiftImmOp::Vpsllq) }
+        else if ext_f == 7 { Some(SimdShiftImmOp::Vpslldq) }
+        else { None }
+    } else {
+        None
+    }
+}
+
+pub open spec fn spec_decode_vex_payload(
+    code: Seq<u8>,
+    off: int,
+    p_op: usize,
+    clen: int,
+    map: u8,
+    pp: u8,
+    vex_w: bool,
+    vex_r: bool,
+    vex_x: bool,
+    vex_b: bool,
+    vvvv: u8,
+    is_256: bool,
+) -> Option<(X86Inst, usize)> {
+    match spec_read_u8(code, p_op as int) {
+        None => None,
+        Some((op, p1)) => {
+            if map == 1u8 {
+                if pp == 0u8 && op == 0x77u8 && vvvv == 0u8 {
+                    let si = if is_256 { SimdInst::Vzeroall } else { SimdInst::Vzeroupper };
+                    spec_finish_decode(X86Inst::Simd(si), off, p1, clen)
+                } else if pp == 1u8 {
+                    if let Some(alu_op) = spec_vex_bin_op_map1_66(op) {
+                        match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                            Some((reg_f, _, rm, p2)) => {
+                                let (is_m, sr, sm) = match rm {
+                                    RegOrMem::Reg(r) => (false, r, spec_dummy_mem()),
+                                    RegOrMem::Mem(m) => (true, 0u8, m),
+                                };
+                                spec_finish_decode(
+                                    X86Inst::Simd(SimdInst::SimdBin {
+                                        op: alu_op, is_256, dst: reg_f, src1: vvvv,
+                                        src2_is_mem: is_m, src2_reg: sr, src2_mem: sm,
+                                    }),
+                                    off, p2, clen,
+                                )
+                            }
+                            None => None,
+                        }
+                    } else if op == 0x6fu8 && vvvv == 0u8 {
+                        match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                            Some((reg_f, _, rm, p2)) => match rm {
+                                RegOrMem::Reg(r) => spec_finish_decode(X86Inst::Simd(SimdInst::VmovdqaReg { is_256, dst: reg_f, src: r }), off, p2, clen),
+                                RegOrMem::Mem(m) => spec_finish_decode(X86Inst::Simd(SimdInst::VmovdqaLoad { is_256, dst: reg_f, src: m }), off, p2, clen),
+                            },
+                            None => None,
+                        }
+                    } else if op == 0x7fu8 && vvvv == 0u8 {
+                        match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                            Some((reg_f, _, rm, p2)) => match rm {
+                                RegOrMem::Reg(r) => spec_finish_decode(X86Inst::Simd(SimdInst::VmovdqaReg { is_256, dst: r, src: reg_f }), off, p2, clen),
+                                RegOrMem::Mem(m) => spec_finish_decode(X86Inst::Simd(SimdInst::VmovdqaStore { is_256, dst: m, src: reg_f }), off, p2, clen),
+                            },
+                            None => None,
+                        }
+                    } else if op == 0x6eu8 && vvvv == 0u8 && !is_256 {
+                        match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                            Some((reg_f, _, rm, p2)) => {
+                                let si = if vex_w { SimdInst::VmovqToXmm { dst: reg_f, src: rm } } else { SimdInst::VmovdToXmm { dst: reg_f, src: rm } };
+                                spec_finish_decode(X86Inst::Simd(si), off, p2, clen)
+                            }
+                            None => None,
+                        }
+                    } else if op == 0x7eu8 && vvvv == 0u8 && !is_256 {
+                        match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                            Some((reg_f, _, rm, p2)) => {
+                                let si = if vex_w { SimdInst::VmovqFromXmm { dst: rm, src: reg_f } } else { SimdInst::VmovdFromXmm { dst: rm, src: reg_f } };
+                                spec_finish_decode(X86Inst::Simd(si), off, p2, clen)
+                            }
+                            None => None,
+                        }
+                    } else if op == 0xd6u8 && vvvv == 0u8 && !is_256 {
+                        match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                            Some((reg_f, _, RegOrMem::Mem(m), p2)) =>
+                                spec_finish_decode(X86Inst::Simd(SimdInst::VmovqFromXmm { dst: RegOrMem::Mem(m), src: reg_f }), off, p2, clen),
+                            _ => None,
+                        }
+                    } else if op == 0x70u8 && vvvv == 0u8 {
+                        match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                            Some((reg_f, _, rm, p2)) => match spec_read_u8(code, p2 as int) {
+                                Some((imm, p3)) => {
+                                    let (is_m, sr, sm) = match rm {
+                                        RegOrMem::Reg(r) => (false, r, spec_dummy_mem()),
+                                        RegOrMem::Mem(m) => (true, 0u8, m),
+                                    };
+                                    spec_finish_decode(
+                                        X86Inst::Simd(SimdInst::SimdShuffleImm {
+                                            op: SimdShuffleImmOp::Vpshufd, is_256, dst: reg_f,
+                                            src_is_mem: is_m, src_reg: sr, src_mem: sm, imm,
+                                        }),
+                                        off, p3, clen,
+                                    )
+                                }
+                                None => None,
+                            },
+                            None => None,
+                        }
+                    } else if op == 0x71u8 || op == 0x72u8 || op == 0x73u8 {
+                        match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                            Some((_reg_f, ext_f, RegOrMem::Reg(rm_reg), p2)) => match spec_vex_shift_op(op, ext_f) {
+                                Some(sh_op) => match spec_read_u8(code, p2 as int) {
+                                    Some((imm, p3)) =>
+                                        spec_finish_decode(
+                                            X86Inst::Simd(SimdInst::SimdShiftImm {
+                                                op: sh_op, is_256, dst: vvvv, src: rm_reg, imm,
+                                            }),
+                                            off, p3, clen,
+                                        ),
+                                    None => None,
+                                },
+                                None => None,
+                            },
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else if pp == 2u8 {
+                    if op == 0x6fu8 && vvvv == 0u8 {
+                        match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                            Some((reg_f, _, rm, p2)) => match rm {
+                                RegOrMem::Reg(r) => spec_finish_decode(X86Inst::Simd(SimdInst::VmovdquReg { is_256, dst: reg_f, src: r }), off, p2, clen),
+                                RegOrMem::Mem(m) => spec_finish_decode(X86Inst::Simd(SimdInst::VmovdquLoad { is_256, dst: reg_f, src: m }), off, p2, clen),
+                            },
+                            None => None,
+                        }
+                    } else if op == 0x7fu8 && vvvv == 0u8 {
+                        match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                            Some((reg_f, _, rm, p2)) => match rm {
+                                RegOrMem::Reg(r) => spec_finish_decode(X86Inst::Simd(SimdInst::VmovdquReg { is_256, dst: r, src: reg_f }), off, p2, clen),
+                                RegOrMem::Mem(m) => spec_finish_decode(X86Inst::Simd(SimdInst::VmovdquStore { is_256, dst: m, src: reg_f }), off, p2, clen),
+                            },
+                            None => None,
+                        }
+                    } else if op == 0x7eu8 && vvvv == 0u8 && !is_256 {
+                        match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                            Some((reg_f, _, RegOrMem::Mem(m), p2)) =>
+                                spec_finish_decode(X86Inst::Simd(SimdInst::VmovqToXmm { dst: reg_f, src: RegOrMem::Mem(m) }), off, p2, clen),
+                            _ => None,
+                        }
+                    } else if op == 0x70u8 && vvvv == 0u8 {
+                        match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                            Some((reg_f, _, rm, p2)) => match spec_read_u8(code, p2 as int) {
+                                Some((imm, p3)) => {
+                                    let (is_m, sr, sm) = match rm {
+                                        RegOrMem::Reg(r) => (false, r, spec_dummy_mem()),
+                                        RegOrMem::Mem(m) => (true, 0u8, m),
+                                    };
+                                    spec_finish_decode(
+                                        X86Inst::Simd(SimdInst::SimdShuffleImm {
+                                            op: SimdShuffleImmOp::Vpshufhw, is_256, dst: reg_f,
+                                            src_is_mem: is_m, src_reg: sr, src_mem: sm, imm,
+                                        }),
+                                        off, p3, clen,
+                                    )
+                                }
+                                None => None,
+                            },
+                            None => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else if pp == 3u8 && op == 0x70u8 && vvvv == 0u8 {
+                    match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                        Some((reg_f, _, rm, p2)) => match spec_read_u8(code, p2 as int) {
+                            Some((imm, p3)) => {
+                                let (is_m, sr, sm) = match rm {
+                                    RegOrMem::Reg(r) => (false, r, spec_dummy_mem()),
+                                    RegOrMem::Mem(m) => (true, 0u8, m),
+                                };
+                                spec_finish_decode(
+                                    X86Inst::Simd(SimdInst::SimdShuffleImm {
+                                        op: SimdShuffleImmOp::Vpshuflw, is_256, dst: reg_f,
+                                        src_is_mem: is_m, src_reg: sr, src_mem: sm, imm,
+                                    }),
+                                    off, p3, clen,
+                                )
+                            }
+                            None => None,
+                        },
+                        None => None,
+                    }
+                } else {
+                    None
+                }
+            } else if map == 2u8 {
+                if pp == 3u8 && op == 0xf6u8 && !is_256 {
+                    let w = if vex_w { Width::W64 } else { Width::W32 };
+                    match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                        Some((reg_f, _, rm, p2)) =>
+                            spec_finish_decode(X86Inst::Mulx { width: w, dst_hi: reg_f, dst_lo: vvvv, src: rm }, off, p2, clen),
+                        None => None,
+                    }
+                } else if pp == 1u8 {
+                    if op == 0x00u8 || (op == 0x36u8 && is_256 && !vex_w) || (op == 0xdcu8 && !is_256) || (op == 0xddu8 && !is_256) {
+                        let alu_op = if op == 0x00u8 { SimdAluOp::Vpshufb }
+                            else if op == 0x36u8 { SimdAluOp::Vpermd }
+                            else if op == 0xdcu8 { SimdAluOp::Vaesenc }
+                            else { SimdAluOp::Vaesenclast };
+                        match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                            Some((reg_f, _, rm, p2)) => {
+                                let (is_m, sr, sm) = match rm {
+                                    RegOrMem::Reg(r) => (false, r, spec_dummy_mem()),
+                                    RegOrMem::Mem(m) => (true, 0u8, m),
+                                };
+                                spec_finish_decode(
+                                    X86Inst::Simd(SimdInst::SimdBin {
+                                        op: alu_op, is_256, dst: reg_f, src1: vvvv,
+                                        src2_is_mem: is_m, src2_reg: sr, src2_mem: sm,
+                                    }),
+                                    off, p2, clen,
+                                )
+                            }
+                            None => None,
+                        }
+                    } else if (op == 0x58u8 || op == 0x59u8 || op == 0x78u8 || op == 0x79u8) && vvvv == 0u8 && !vex_w {
+                        let elem = if op == 0x78u8 { SimdElemWidth::B8 }
+                            else if op == 0x79u8 { SimdElemWidth::W16 }
+                            else if op == 0x58u8 { SimdElemWidth::D32 }
+                            else { SimdElemWidth::Q64 };
+                        match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                            Some((reg_f, _, rm, p2)) => {
+                                let (is_m, sr, sm) = match rm {
+                                    RegOrMem::Reg(r) => (false, r, spec_dummy_mem()),
+                                    RegOrMem::Mem(m) => (true, 0u8, m),
+                                };
+                                spec_finish_decode(
+                                    X86Inst::Simd(SimdInst::Vpbroadcast {
+                                        is_256, elem, dst: reg_f, src_is_mem: is_m, src_reg: sr, src_mem: sm,
+                                    }),
+                                    off, p2, clen,
+                                )
+                            }
+                            None => None,
+                        }
+                    } else if op == 0x5au8 && is_256 && !vex_w && vvvv == 0u8 {
+                        match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                            Some((reg_f, _, RegOrMem::Mem(m), p2)) =>
+                                spec_finish_decode(X86Inst::Simd(SimdInst::Vbroadcasti128 { dst: reg_f, src: m }), off, p2, clen),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else if map == 3u8 && pp == 1u8 {
+                if op == 0x00u8 && is_256 && vex_w && vvvv == 0u8 {
+                    match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                        Some((reg_f, _, rm, p2)) => match spec_read_u8(code, p2 as int) {
+                            Some((imm, p3)) => {
+                                let (is_m, sr, sm) = match rm {
+                                    RegOrMem::Reg(r) => (false, r, spec_dummy_mem()),
+                                    RegOrMem::Mem(m) => (true, 0u8, m),
+                                };
+                                spec_finish_decode(
+                                    X86Inst::Simd(SimdInst::SimdShuffleImm {
+                                        op: SimdShuffleImmOp::Vpermq, is_256: true, dst: reg_f,
+                                        src_is_mem: is_m, src_reg: sr, src_mem: sm, imm,
+                                    }),
+                                    off, p3, clen,
+                                )
+                            }
+                            None => None,
+                        },
+                        None => None,
+                    }
+                } else if op == 0xdfu8 && !is_256 && vvvv == 0u8 {
+                    match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                        Some((reg_f, _, rm, p2)) => match spec_read_u8(code, p2 as int) {
+                            Some((imm, p3)) => {
+                                let (is_m, sr, sm) = match rm {
+                                    RegOrMem::Reg(r) => (false, r, spec_dummy_mem()),
+                                    RegOrMem::Mem(m) => (true, 0u8, m),
+                                };
+                                spec_finish_decode(
+                                    X86Inst::Simd(SimdInst::SimdShuffleImm {
+                                        op: SimdShuffleImmOp::Vaeskeygenassist, is_256: false, dst: reg_f,
+                                        src_is_mem: is_m, src_reg: sr, src_mem: sm, imm,
+                                    }),
+                                    off, p3, clen,
+                                )
+                            }
+                            None => None,
+                        },
+                        None => None,
+                    }
+                } else if op == 0x39u8 && is_256 && !vex_w && vvvv == 0u8 {
+                    match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                        Some((reg_f, _, rm, p2)) => match spec_read_u8(code, p2 as int) {
+                            Some((imm, p3)) => {
+                                let (is_m, dr, dm) = match rm {
+                                    RegOrMem::Reg(r) => (false, r, spec_dummy_mem()),
+                                    RegOrMem::Mem(m) => (true, 0u8, m),
+                                };
+                                spec_finish_decode(
+                                    X86Inst::Simd(SimdInst::Vextracti128 {
+                                        dst_is_mem: is_m, dst_reg: dr, dst_mem: dm, src: reg_f, imm,
+                                    }),
+                                    off, p3, clen,
+                                )
+                            }
+                            None => None,
+                        },
+                        None => None,
+                    }
+                } else if (op == 0x02u8 && !vex_w) || (op == 0x0eu8 && !vex_w) || op == 0x0fu8
+                    || (op == 0x38u8 && is_256 && !vex_w) || (op == 0x44u8 && !is_256) || (op == 0x46u8 && is_256 && !vex_w)
+                {
+                    let bi_op = if op == 0x02u8 { SimdBinImmOp::Vpblendd }
+                        else if op == 0x0eu8 { SimdBinImmOp::Vpblendw }
+                        else if op == 0x0fu8 { SimdBinImmOp::Vpalignr }
+                        else if op == 0x38u8 { SimdBinImmOp::Vinserti128 }
+                        else if op == 0x44u8 { SimdBinImmOp::Vpclmulqdq }
+                        else { SimdBinImmOp::Vperm2i128 };
+                    match spec_decode_modrm(code, p1 as int, vex_r, vex_x, vex_b) {
+                        Some((reg_f, _, rm, p2)) => match spec_read_u8(code, p2 as int) {
+                            Some((imm, p3)) => {
+                                let (is_m, sr, sm) = match rm {
+                                    RegOrMem::Reg(r) => (false, r, spec_dummy_mem()),
+                                    RegOrMem::Mem(m) => (true, 0u8, m),
+                                };
+                                spec_finish_decode(
+                                    X86Inst::Simd(SimdInst::SimdBinImm {
+                                        op: bi_op, is_256, dst: reg_f, src1: vvvv,
+                                        src2_is_mem: is_m, src2_reg: sr, src2_mem: sm, imm,
+                                    }),
+                                    off, p3, clen,
+                                )
+                            }
+                            None => None,
+                        },
+                        None => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[verifier::opaque]
+pub open spec fn spec_decode_vex_inst(
+    code: Seq<u8>,
+    off: int,
+    op1: u8,
+    p1: usize,
+    clen: int,
+) -> Option<(X86Inst, usize)> {
+    if op1 == 0xc5u8 {
+        match spec_read_u8(code, p1 as int) {
+            None => None,
+            Some((b1, p2)) => {
+                let vex_r = (b1 & 0x80u8) == 0u8;
+                let vvvv = (((b1 ^ 0xffu8) >> 3u8) & 0x0fu8) as u8;
+                let is_256 = (b1 & 0x04u8) != 0u8;
+                let pp = b1 & 0x03u8;
+                spec_decode_vex_payload(code, off, p2, clen, 1u8, pp, false, vex_r, false, false, vvvv, is_256)
+            }
+        }
+    } else {
+        match spec_read_u8(code, p1 as int) {
+            None => None,
+            Some((b1, p2)) => match spec_read_u8(code, p2 as int) {
+                None => None,
+                Some((b2, p3)) => {
+                    let map = b1 & 0x1fu8;
+                    if map < 1u8 || map > 3u8 {
+                        None
+                    } else {
+                        let vex_r = (b1 & 0x80u8) == 0u8;
+                        let vex_x = (b1 & 0x40u8) == 0u8;
+                        let vex_b = (b1 & 0x20u8) == 0u8;
+                        let vex_w = (b2 & 0x80u8) != 0u8;
+                        let vvvv = (((b2 ^ 0xffu8) >> 3u8) & 0x0fu8) as u8;
+                        let is_256 = (b2 & 0x04u8) != 0u8;
+                        let pp = b2 & 0x03u8;
+                        spec_decode_vex_payload(code, off, p3, clen, map, pp, vex_w, vex_r, vex_x, vex_b, vvvv, is_256)
+                    }
+                }
+            },
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(180)]
+fn decode_vex_payload(
+    code: &[u8],
+    off: usize,
+    p_op: usize,
+    clen: usize,
+    map: u8,
+    pp: u8,
+    vex_w: bool,
+    vex_r: bool,
+    vex_x: bool,
+    vex_b: bool,
+    vvvv: u8,
+    is_256: bool,
+) -> (res: Option<(X86Inst, usize)>)
+    requires
+        clen == code@.len(),
+        off < p_op <= code@.len(),
+        vvvv < 16u8,
+    ensures
+        res == spec_decode_vex_payload(code@, off as int, p_op, clen as int, map, pp, vex_w, vex_r, vex_x, vex_b, vvvv, is_256),
+        res matches Some((_inst, len)) ==> 1 <= len && len <= 15 && off + len <= code@.len(),
+{
+    let (op, p1) = match read_u8(code, p_op) {
+        Some(x) => x,
+        None => return None,
+    };
+    if map == 1u8 {
+        if pp == 0u8 && op == 0x77u8 && vvvv == 0u8 {
+            let si = if is_256 { SimdInst::Vzeroall } else { SimdInst::Vzeroupper };
+            return finish_decode(X86Inst::Simd(si), off, p1, clen);
+        } else if pp == 1u8 {
+            if let Some(alu_op) = vex_bin_op_map1_66(op) {
+                let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let (is_m, sr, sm) = match rm {
+                    RegOrMem::Reg(r) => (false, r, dummy_mem()),
+                    RegOrMem::Mem(m) => (true, 0u8, m),
+                };
+                return finish_decode(
+                    X86Inst::Simd(SimdInst::SimdBin {
+                        op: alu_op, is_256, dst: reg_f, src1: vvvv,
+                        src2_is_mem: is_m, src2_reg: sr, src2_mem: sm,
+                    }),
+                    off, p2, clen,
+                );
+            } else if op == 0x6fu8 && vvvv == 0u8 {
+                let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                return match rm {
+                    RegOrMem::Reg(r) => finish_decode(X86Inst::Simd(SimdInst::VmovdqaReg { is_256, dst: reg_f, src: r }), off, p2, clen),
+                    RegOrMem::Mem(m) => finish_decode(X86Inst::Simd(SimdInst::VmovdqaLoad { is_256, dst: reg_f, src: m }), off, p2, clen),
+                };
+            } else if op == 0x7fu8 && vvvv == 0u8 {
+                let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                return match rm {
+                    RegOrMem::Reg(r) => finish_decode(X86Inst::Simd(SimdInst::VmovdqaReg { is_256, dst: r, src: reg_f }), off, p2, clen),
+                    RegOrMem::Mem(m) => finish_decode(X86Inst::Simd(SimdInst::VmovdqaStore { is_256, dst: m, src: reg_f }), off, p2, clen),
+                };
+            } else if op == 0x6eu8 && vvvv == 0u8 && !is_256 {
+                let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let si = if vex_w { SimdInst::VmovqToXmm { dst: reg_f, src: rm } } else { SimdInst::VmovdToXmm { dst: reg_f, src: rm } };
+                return finish_decode(X86Inst::Simd(si), off, p2, clen);
+            } else if op == 0x7eu8 && vvvv == 0u8 && !is_256 {
+                let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let si = if vex_w { SimdInst::VmovqFromXmm { dst: rm, src: reg_f } } else { SimdInst::VmovdFromXmm { dst: rm, src: reg_f } };
+                return finish_decode(X86Inst::Simd(si), off, p2, clen);
+            } else if op == 0xd6u8 && vvvv == 0u8 && !is_256 {
+                let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                return match rm {
+                    RegOrMem::Mem(m) => finish_decode(X86Inst::Simd(SimdInst::VmovqFromXmm { dst: RegOrMem::Mem(m), src: reg_f }), off, p2, clen),
+                    RegOrMem::Reg(_) => None,
+                };
+            } else if op == 0x70u8 && vvvv == 0u8 {
+                let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let (imm, p3) = match read_u8(code, p2) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let (is_m, sr, sm) = match rm {
+                    RegOrMem::Reg(r) => (false, r, dummy_mem()),
+                    RegOrMem::Mem(m) => (true, 0u8, m),
+                };
+                return finish_decode(
+                    X86Inst::Simd(SimdInst::SimdShuffleImm {
+                        op: SimdShuffleImmOp::Vpshufd, is_256, dst: reg_f,
+                        src_is_mem: is_m, src_reg: sr, src_mem: sm, imm,
+                    }),
+                    off, p3, clen,
+                );
+            } else if op == 0x71u8 || op == 0x72u8 || op == 0x73u8 {
+                let (_reg_f, ext_f, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let RegOrMem::Reg(rm_reg) = rm else { return None; };
+                let Some(sh_op) = vex_shift_op(op, ext_f) else { return None; };
+                let (imm, p3) = match read_u8(code, p2) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                return finish_decode(
+                    X86Inst::Simd(SimdInst::SimdShiftImm {
+                        op: sh_op, is_256, dst: vvvv, src: rm_reg, imm,
+                    }),
+                    off, p3, clen,
+                );
+            }
+            return None;
+        } else if pp == 2u8 {
+            if op == 0x6fu8 && vvvv == 0u8 {
+                let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                return match rm {
+                    RegOrMem::Reg(r) => finish_decode(X86Inst::Simd(SimdInst::VmovdquReg { is_256, dst: reg_f, src: r }), off, p2, clen),
+                    RegOrMem::Mem(m) => finish_decode(X86Inst::Simd(SimdInst::VmovdquLoad { is_256, dst: reg_f, src: m }), off, p2, clen),
+                };
+            } else if op == 0x7fu8 && vvvv == 0u8 {
+                let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                return match rm {
+                    RegOrMem::Reg(r) => finish_decode(X86Inst::Simd(SimdInst::VmovdquReg { is_256, dst: r, src: reg_f }), off, p2, clen),
+                    RegOrMem::Mem(m) => finish_decode(X86Inst::Simd(SimdInst::VmovdquStore { is_256, dst: m, src: reg_f }), off, p2, clen),
+                };
+            } else if op == 0x7eu8 && vvvv == 0u8 && !is_256 {
+                let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                return match rm {
+                    RegOrMem::Mem(m) => finish_decode(X86Inst::Simd(SimdInst::VmovqToXmm { dst: reg_f, src: RegOrMem::Mem(m) }), off, p2, clen),
+                    RegOrMem::Reg(_) => None,
+                };
+            } else if op == 0x70u8 && vvvv == 0u8 {
+                let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let (imm, p3) = match read_u8(code, p2) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let (is_m, sr, sm) = match rm {
+                    RegOrMem::Reg(r) => (false, r, dummy_mem()),
+                    RegOrMem::Mem(m) => (true, 0u8, m),
+                };
+                return finish_decode(
+                    X86Inst::Simd(SimdInst::SimdShuffleImm {
+                        op: SimdShuffleImmOp::Vpshufhw, is_256, dst: reg_f,
+                        src_is_mem: is_m, src_reg: sr, src_mem: sm, imm,
+                    }),
+                    off, p3, clen,
+                );
+            }
+            return None;
+        } else if pp == 3u8 && op == 0x70u8 && vvvv == 0u8 {
+            let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                Some(x) => x,
+                None => return None,
+            };
+            let (imm, p3) = match read_u8(code, p2) {
+                Some(x) => x,
+                None => return None,
+            };
+            let (is_m, sr, sm) = match rm {
+                RegOrMem::Reg(r) => (false, r, dummy_mem()),
+                RegOrMem::Mem(m) => (true, 0u8, m),
+            };
+            return finish_decode(
+                X86Inst::Simd(SimdInst::SimdShuffleImm {
+                    op: SimdShuffleImmOp::Vpshuflw, is_256, dst: reg_f,
+                    src_is_mem: is_m, src_reg: sr, src_mem: sm, imm,
+                }),
+                off, p3, clen,
+            );
+        }
+        return None;
+    } else if map == 2u8 {
+        if pp == 3u8 && op == 0xf6u8 && !is_256 {
+            let w = if vex_w { Width::W64 } else { Width::W32 };
+            let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                Some(x) => x,
+                None => return None,
+            };
+            return finish_decode(X86Inst::Mulx { width: w, dst_hi: reg_f, dst_lo: vvvv, src: rm }, off, p2, clen);
+        } else if pp == 1u8 {
+            if op == 0x00u8 || (op == 0x36u8 && is_256 && !vex_w) || (op == 0xdcu8 && !is_256) || (op == 0xddu8 && !is_256) {
+                let alu_op = if op == 0x00u8 { SimdAluOp::Vpshufb }
+                    else if op == 0x36u8 { SimdAluOp::Vpermd }
+                    else if op == 0xdcu8 { SimdAluOp::Vaesenc }
+                    else { SimdAluOp::Vaesenclast };
+                let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let (is_m, sr, sm) = match rm {
+                    RegOrMem::Reg(r) => (false, r, dummy_mem()),
+                    RegOrMem::Mem(m) => (true, 0u8, m),
+                };
+                return finish_decode(
+                    X86Inst::Simd(SimdInst::SimdBin {
+                        op: alu_op, is_256, dst: reg_f, src1: vvvv,
+                        src2_is_mem: is_m, src2_reg: sr, src2_mem: sm,
+                    }),
+                    off, p2, clen,
+                );
+            } else if (op == 0x58u8 || op == 0x59u8 || op == 0x78u8 || op == 0x79u8) && vvvv == 0u8 && !vex_w {
+                let elem = if op == 0x78u8 { SimdElemWidth::B8 }
+                    else if op == 0x79u8 { SimdElemWidth::W16 }
+                    else if op == 0x58u8 { SimdElemWidth::D32 }
+                    else { SimdElemWidth::Q64 };
+                let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let (is_m, sr, sm) = match rm {
+                    RegOrMem::Reg(r) => (false, r, dummy_mem()),
+                    RegOrMem::Mem(m) => (true, 0u8, m),
+                };
+                return finish_decode(
+                    X86Inst::Simd(SimdInst::Vpbroadcast {
+                        is_256, elem, dst: reg_f, src_is_mem: is_m, src_reg: sr, src_mem: sm,
+                    }),
+                    off, p2, clen,
+                );
+            } else if op == 0x5au8 && is_256 && !vex_w && vvvv == 0u8 {
+                let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                return match rm {
+                    RegOrMem::Mem(m) => finish_decode(X86Inst::Simd(SimdInst::Vbroadcasti128 { dst: reg_f, src: m }), off, p2, clen),
+                    RegOrMem::Reg(_) => None,
+                };
+            }
+        }
+        return None;
+    } else if map == 3u8 && pp == 1u8 {
+        if op == 0x00u8 && is_256 && vex_w && vvvv == 0u8 {
+            let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                Some(x) => x,
+                None => return None,
+            };
+            let (imm, p3) = match read_u8(code, p2) {
+                Some(x) => x,
+                None => return None,
+            };
+            let (is_m, sr, sm) = match rm {
+                RegOrMem::Reg(r) => (false, r, dummy_mem()),
+                RegOrMem::Mem(m) => (true, 0u8, m),
+            };
+            return finish_decode(
+                X86Inst::Simd(SimdInst::SimdShuffleImm {
+                    op: SimdShuffleImmOp::Vpermq, is_256: true, dst: reg_f,
+                    src_is_mem: is_m, src_reg: sr, src_mem: sm, imm,
+                }),
+                off, p3, clen,
+            );
+        } else if op == 0xdfu8 && !is_256 && vvvv == 0u8 {
+            let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                Some(x) => x,
+                None => return None,
+            };
+            let (imm, p3) = match read_u8(code, p2) {
+                Some(x) => x,
+                None => return None,
+            };
+            let (is_m, sr, sm) = match rm {
+                RegOrMem::Reg(r) => (false, r, dummy_mem()),
+                RegOrMem::Mem(m) => (true, 0u8, m),
+            };
+            return finish_decode(
+                X86Inst::Simd(SimdInst::SimdShuffleImm {
+                    op: SimdShuffleImmOp::Vaeskeygenassist, is_256: false, dst: reg_f,
+                    src_is_mem: is_m, src_reg: sr, src_mem: sm, imm,
+                }),
+                off, p3, clen,
+            );
+        } else if op == 0x39u8 && is_256 && !vex_w && vvvv == 0u8 {
+            let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                Some(x) => x,
+                None => return None,
+            };
+            let (imm, p3) = match read_u8(code, p2) {
+                Some(x) => x,
+                None => return None,
+            };
+            let (is_m, dr, dm) = match rm {
+                RegOrMem::Reg(r) => (false, r, dummy_mem()),
+                RegOrMem::Mem(m) => (true, 0u8, m),
+            };
+            return finish_decode(
+                X86Inst::Simd(SimdInst::Vextracti128 {
+                    dst_is_mem: is_m, dst_reg: dr, dst_mem: dm, src: reg_f, imm,
+                }),
+                off, p3, clen,
+            );
+        } else if (op == 0x02u8 && !vex_w) || (op == 0x0eu8 && !vex_w) || op == 0x0fu8
+            || (op == 0x38u8 && is_256 && !vex_w) || (op == 0x44u8 && !is_256) || (op == 0x46u8 && is_256 && !vex_w)
+        {
+            let bi_op = if op == 0x02u8 { SimdBinImmOp::Vpblendd }
+                else if op == 0x0eu8 { SimdBinImmOp::Vpblendw }
+                else if op == 0x0fu8 { SimdBinImmOp::Vpalignr }
+                else if op == 0x38u8 { SimdBinImmOp::Vinserti128 }
+                else if op == 0x44u8 { SimdBinImmOp::Vpclmulqdq }
+                else { SimdBinImmOp::Vperm2i128 };
+            let (reg_f, _, rm, p2) = match decode_modrm(code, p1, vex_r, vex_x, vex_b) {
+                Some(x) => x,
+                None => return None,
+            };
+            let (imm, p3) = match read_u8(code, p2) {
+                Some(x) => x,
+                None => return None,
+            };
+            let (is_m, sr, sm) = match rm {
+                RegOrMem::Reg(r) => (false, r, dummy_mem()),
+                RegOrMem::Mem(m) => (true, 0u8, m),
+            };
+            return finish_decode(
+                X86Inst::Simd(SimdInst::SimdBinImm {
+                    op: bi_op, is_256, dst: reg_f, src1: vvvv,
+                    src2_is_mem: is_m, src2_reg: sr, src2_mem: sm, imm,
+                }),
+                off, p3, clen,
+            );
+        }
+    }
+    None
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(45)]
+fn decode_vex_inst(
+    code: &[u8],
+    off: usize,
+    op1: u8,
+    p1: usize,
+    clen: usize,
+) -> (res: Option<(X86Inst, usize)>)
+    requires
+        clen == code@.len(),
+        off < p1 <= code@.len(),
+        op1 == 0xc4u8 || op1 == 0xc5u8,
+    ensures
+        res == spec_decode_vex_inst(code@, off as int, op1, p1, clen as int),
+        res matches Some((_inst, len)) ==> 1 <= len && len <= 15 && off + len <= code@.len(),
+{
+    proof { reveal(spec_decode_vex_inst); }
+    if op1 == 0xc5u8 {
+        let (b1, p2) = match read_u8(code, p1) {
+            Some(x) => x,
+            None => return None,
+        };
+        let vex_r = (b1 & 0x80u8) == 0u8;
+        let vvvv = ((b1 ^ 0xffu8) >> 3u8) & 0x0fu8;
+        proof { assert((((b1 ^ 0xffu8) >> 3u8) & 0x0fu8) < 16u8) by (bit_vector); }
+        let is_256 = (b1 & 0x04u8) != 0u8;
+        let pp = b1 & 0x03u8;
+        decode_vex_payload(code, off, p2, clen, 1u8, pp, false, vex_r, false, false, vvvv, is_256)
+    } else {
+        let (b1, p2) = match read_u8(code, p1) {
+            Some(x) => x,
+            None => return None,
+        };
+        let (b2, p3) = match read_u8(code, p2) {
+            Some(x) => x,
+            None => return None,
+        };
+        let map = b1 & 0x1fu8;
+        if map < 1u8 || map > 3u8 {
+            return None;
+        }
+        let vex_r = (b1 & 0x80u8) == 0u8;
+        let vex_x = (b1 & 0x40u8) == 0u8;
+        let vex_b = (b1 & 0x20u8) == 0u8;
+        let vex_w = (b2 & 0x80u8) != 0u8;
+        let vvvv = ((b2 ^ 0xffu8) >> 3u8) & 0x0fu8;
+        proof { assert((((b2 ^ 0xffu8) >> 3u8) & 0x0fu8) < 16u8) by (bit_vector); }
+        let is_256 = (b2 & 0x04u8) != 0u8;
+        let pp = b2 & 0x03u8;
+        decode_vex_payload(code, off, p3, clen, map, pp, vex_w, vex_r, vex_x, vex_b, vvvv, is_256)
+    }
+}
+
 #[verifier::opaque]
 pub open spec fn spec_decode_after_prefixes(
     code: Seq<u8>,
@@ -2001,11 +2965,24 @@ pub open spec fn spec_decode_after_prefixes(
                             Some((0xfa, p3)) => spec_finish_decode(X86Inst::Nop, off, p3, clen),
                             _ => None,
                         },
+                        Some((0x38, p2)) if !has_66 => match spec_read_u8(code, p2 as int) {
+                            Some((0xf6, p3)) => {
+                                let w = if rex_w { Width::W64 } else { Width::W32 };
+                                match spec_decode_modrm(code, p3 as int, rex_r, rex_x, rex_b) {
+                                    Some((reg_f, _, rm, p4)) =>
+                                        spec_finish_decode(X86Inst::Adox { width: w, dst_reg: reg_f, src: rm }, off, p4, clen),
+                                    None => None,
+                                }
+                            }
+                            _ => None,
+                        },
                         _ => None,
                     }
                 } else {
                     None
                 }
+            } else if (op1 == 0xc4 || op1 == 0xc5) && !has_66 && !has_rex {
+                spec_decode_vex_inst(code, off, op1, p1, clen)
             } else if op1 <= 0x3d && (op1 & 7) <= 5 {
                 let bin_op = spec_alu_op_from_code(op1 >> 3);
                 let sub_kind = op1 & 7;
@@ -2263,11 +3240,28 @@ fn decode_after_prefixes(
                 if op3 == 0xfa {
                     return finish_decode(X86Inst::Nop, off, p3, clen);
                 }
+            } else if op2 == 0x38 && !has_66 {
+                let (op3, p3) = match read_u8(code, p2) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                if op3 == 0xf6 {
+                    let w = if rex_w { Width::W64 } else { Width::W32 };
+                    let (reg_f, _, rm, p4) = match decode_modrm(code, p3, rex_r, rex_x, rex_b) {
+                        Some(x) => x,
+                        None => return None,
+                    };
+                    return finish_decode(X86Inst::Adox { width: w, dst_reg: reg_f, src: rm }, off, p4, clen);
+                }
             }
             return None;
         } else {
             return None;
         }
+    }
+
+    if (op1 == 0xc4 || op1 == 0xc5) && !has_66 && !has_rex {
+        return decode_vex_inst(code, off, op1, p1, clen);
     }
 
     if op1 <= 0x3d && (op1 & 7) <= 5 {

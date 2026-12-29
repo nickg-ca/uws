@@ -11,6 +11,7 @@ use crate::isa::decoder::*;
 use crate::isa::model::*;
 use crate::isa::refinement::*;
 use crate::isa::semantics::*;
+use crate::isa::simd::*;
 use vstd::prelude::*;
 
 verus! {
@@ -20,10 +21,11 @@ verus! {
 // ============================================================================
 
 /// Executable relational `x86_64` CPU state (`16` 64-bit GPRs = `128` `SecByte`s,
-/// `RFLAGS`, and public `RIP`).
+/// `16` 256-bit `YMM0..YMM15` regs = `512` `SecByte`s, `RFLAGS`, and public `RIP`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RelCpu {
     pub regs: [SecByte; 128],
+    pub ymm: [SecByte; 512],
     pub flags: RelFlags,
     pub rip: u64,
 }
@@ -33,6 +35,8 @@ pub struct RelCpu {
 pub struct MemLayout<'a> {
     pub rdata: &'a [u8],
     pub rdata_base: u64,
+    pub extra_pub: &'a [u8],
+    pub extra_pub_base: u64,
     pub stack_perm: &'a [u8],
     pub stack_base: u64,
     pub arena_perm: &'a [u8],
@@ -44,14 +48,19 @@ impl<'a> MemLayout<'a> {
     pub open spec fn wf(&self, stack_len: nat, arena_len: nat) -> bool {
         self.rdata@.len() <= 0x4000_0000
             && (self.rdata_base as int) + (self.rdata@.len() as int) <= (u64::MAX as int)
+            && self.extra_pub@.len() <= 0x4000_0000
+            && (self.extra_pub_base as int) + (self.extra_pub@.len() as int) <= (u64::MAX as int)
             && self.stack_perm@.len() == stack_len
             && stack_len <= 0x4000_0000
             && (self.stack_base as int) + (stack_len as int) <= (u64::MAX as int)
             && self.arena_perm@.len() == arena_len
             && arena_len <= 0x4000_0000
             && (self.arena_base as int) + (arena_len as int) <= (u64::MAX as int)
+            && spec_ranges_disjoint(self.rdata_base, self.rdata@.len(), self.extra_pub_base, self.extra_pub@.len())
             && spec_ranges_disjoint(self.rdata_base, self.rdata@.len(), self.stack_base, stack_len)
             && spec_ranges_disjoint(self.rdata_base, self.rdata@.len(), self.arena_base, arena_len)
+            && spec_ranges_disjoint(self.extra_pub_base, self.extra_pub@.len(), self.stack_base, stack_len)
+            && spec_ranges_disjoint(self.extra_pub_base, self.extra_pub@.len(), self.arena_base, arena_len)
             && spec_ranges_disjoint(self.stack_base, stack_len, self.arena_base, arena_len)
             && (forall|i: int| 0 <= i < self.stack_perm@.len() ==> (
                 #[trigger] self.stack_perm@[i] == 0u8
@@ -70,6 +79,7 @@ impl<'a> MemLayout<'a> {
             ok == self.wf(stack_len as nat, arena_len as nat),
     {
         if self.rdata.len() > 0x4000_0000
+            || self.extra_pub.len() > 0x4000_0000
             || self.stack_perm.len() != stack_len
             || stack_len > 0x4000_0000
             || self.arena_perm.len() != arena_len
@@ -78,24 +88,35 @@ impl<'a> MemLayout<'a> {
             return false;
         }
         let rlen = self.rdata.len() as u64;
+        let elen = self.extra_pub.len() as u64;
         let slen = stack_len as u64;
         let alen = arena_len as u64;
         if self.rdata_base > u64::MAX - rlen
+            || self.extra_pub_base > u64::MAX - elen
             || self.stack_base > u64::MAX - slen
             || self.arena_base > u64::MAX - alen
         {
             return false;
         }
+        let d_re = rlen == 0 || elen == 0
+            || self.rdata_base + rlen <= self.extra_pub_base
+            || self.extra_pub_base + elen <= self.rdata_base;
         let d_rs = rlen == 0 || slen == 0
             || self.rdata_base + rlen <= self.stack_base
             || self.stack_base + slen <= self.rdata_base;
         let d_ra = rlen == 0 || alen == 0
             || self.rdata_base + rlen <= self.arena_base
             || self.arena_base + alen <= self.rdata_base;
+        let d_es = elen == 0 || slen == 0
+            || self.extra_pub_base + elen <= self.stack_base
+            || self.stack_base + slen <= self.extra_pub_base;
+        let d_ea = elen == 0 || alen == 0
+            || self.extra_pub_base + elen <= self.arena_base
+            || self.arena_base + alen <= self.extra_pub_base;
         let d_sa = slen == 0 || alen == 0
             || self.stack_base + slen <= self.arena_base
             || self.arena_base + alen <= self.stack_base;
-        if !d_rs || !d_ra || !d_sa {
+        if !d_re || !d_rs || !d_ra || !d_es || !d_ea || !d_sa {
             return false;
         }
         let mut i: usize = 0;
@@ -139,6 +160,8 @@ impl<'a> MemLayout<'a> {
 pub open spec fn spec_addr_readable(cfg: &MemLayout<'_>, a: u64) -> bool {
     if (cfg.rdata_base as int) <= (a as int) && (a as int) < (cfg.rdata_base as int) + cfg.rdata@.len() {
         true
+    } else if (cfg.extra_pub_base as int) <= (a as int) && (a as int) < (cfg.extra_pub_base as int) + cfg.extra_pub@.len() {
+        true
     } else if (cfg.stack_base as int) <= (a as int) && (a as int) < (cfg.stack_base as int) + cfg.stack_perm@.len() {
         cfg.stack_perm@[(a as int) - (cfg.stack_base as int)] >= 1u8
     } else if (cfg.arena_base as int) <= (a as int) && (a as int) < (cfg.arena_base as int) + cfg.arena_perm@.len() {
@@ -166,6 +189,8 @@ pub open spec fn spec_addr_byte(
 ) -> SecByte {
     if (cfg.rdata_base as int) <= (a as int) && (a as int) < (cfg.rdata_base as int) + cfg.rdata@.len() {
         SecByte::Public(cfg.rdata@[(a as int) - (cfg.rdata_base as int)])
+    } else if (cfg.extra_pub_base as int) <= (a as int) && (a as int) < (cfg.extra_pub_base as int) + cfg.extra_pub@.len() {
+        SecByte::Public(cfg.extra_pub@[(a as int) - (cfg.extra_pub_base as int)])
     } else if (cfg.stack_base as int) <= (a as int) && (a as int) < (cfg.stack_base as int) + stack.len() {
         stack[(a as int) - (cfg.stack_base as int)]
     } else if (cfg.arena_base as int) <= (a as int) && (a as int) < (cfg.arena_base as int) + arena.len() {
@@ -213,6 +238,7 @@ pub open spec fn spec_to_rel_state(
 ) -> SpecRelState {
     SpecRelState {
         regs: cpu.regs@,
+        ymm: Some(cpu.ymm@),
         flags: cpu.flags,
         if_flag: SecBit::Secret,
         rip: cpu.rip,
@@ -461,6 +487,7 @@ pub fn sec_byte_eq(a: SecByte, b: SecByte) -> (eq: bool)
     match (a, b) {
         (SecByte::Public(x), SecByte::Public(y)) => x == y,
         (SecByte::Param(x), SecByte::Param(y)) => x == y,
+        (SecByte::CallerXmm(x), SecByte::CallerXmm(y)) => x == y,
         (SecByte::Secret, SecByte::Secret) => true,
         _ => false,
     }
@@ -524,6 +551,10 @@ fn check_readable_byte(cfg: &MemLayout<'_>, stack_len: usize, arena_len: usize, 
     if rlen > 0 && a >= cfg.rdata_base && a - cfg.rdata_base < rlen {
         return true;
     }
+    let elen = cfg.extra_pub.len() as u64;
+    if elen > 0 && a >= cfg.extra_pub_base && a - cfg.extra_pub_base < elen {
+        return true;
+    }
     let slen = stack_len as u64;
     if slen > 0 && a >= cfg.stack_base && a - cfg.stack_base < slen {
         let off = (a - cfg.stack_base) as usize;
@@ -548,6 +579,11 @@ fn read_single_byte(cfg: &MemLayout<'_>, stack: &[SecByte], arena: &[SecByte], a
     if rlen > 0 && a >= cfg.rdata_base && a - cfg.rdata_base < rlen {
         let off = (a - cfg.rdata_base) as usize;
         return SecByte::Public(cfg.rdata[off]);
+    }
+    let elen = cfg.extra_pub.len() as u64;
+    if elen > 0 && a >= cfg.extra_pub_base && a - cfg.extra_pub_base < elen {
+        let off = (a - cfg.extra_pub_base) as usize;
+        return SecByte::Public(cfg.extra_pub[off]);
     }
     let slen = stack.len() as u64;
     if slen > 0 && a >= cfg.stack_base && a - cfg.stack_base < slen {
@@ -2115,6 +2151,55 @@ fn step_rep_exec(
     }
 }
 
+#[verifier::spinoff_prover]
+#[verifier::rlimit(80)]
+proof fn lemma_non_simd_step_preserves_ymm(
+    inst: X86Inst,
+    inst_len: u64,
+    pre: SpecRelState,
+    post: SpecRelState,
+)
+    requires
+        !matches!(inst, X86Inst::Simd(_)),
+        spec_step_inst_ct(inst, inst_len, pre) == Some(post),
+    ensures
+        post.ymm == pre.ymm,
+{
+    reveal(spec_step_inst_ct);
+    match inst {
+        X86Inst::Nop | X86Inst::Lfence | X86Inst::Cld | X86Inst::Std | X86Inst::Cli | X86Inst::Sti | X86Inst::Mov { .. } | X86Inst::Movzx { .. } => {
+            reveal(spec_step_mov_basic_ct);
+            reveal(spec_write_loc_ct);
+            assert(post.ymm == pre.ymm);
+        }
+        X86Inst::Movsx { .. } | X86Inst::Cdqe { .. } | X86Inst::Cqo { .. } | X86Inst::Lea { .. } => {
+            reveal(spec_step_sext_lea_ct);
+            assert(post.ymm == pre.ymm);
+        }
+        X86Inst::AluBin { .. } => { reveal(spec_step_alu_bin_ct); reveal(spec_write_loc_ct); assert(post.ymm == pre.ymm); }
+        X86Inst::AluUnary { .. } => { reveal(spec_step_alu_unary_ct); reveal(spec_write_loc_ct); assert(post.ymm == pre.ymm); }
+        X86Inst::Shift { .. } => { reveal(spec_step_shift_ct); reveal(spec_write_loc_ct); assert(post.ymm == pre.ymm); }
+        X86Inst::DoubleShift { .. } | X86Inst::BitTest { .. } => { reveal(spec_step_dshift_bt_ct); reveal(spec_write_loc_ct); assert(post.ymm == pre.ymm); }
+        X86Inst::Mul { .. } | X86Inst::Div { .. } => { reveal(spec_step_mul_div_ct); assert(post.ymm == pre.ymm); }
+        X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. } => { reveal(spec_step_bmi2_adx_ct); assert(post.ymm == pre.ymm); }
+        X86Inst::Bswap { .. } | X86Inst::Setcc { .. } | X86Inst::Cmovcc { .. } => { reveal(spec_step_misc_cond_ct); reveal(spec_write_loc_ct); assert(post.ymm == pre.ymm); }
+        X86Inst::Push { .. } | X86Inst::Pop { .. } | X86Inst::Leave
+        | X86Inst::Jmp { .. } | X86Inst::Jcc { .. } | X86Inst::Call { .. } | X86Inst::Ret => {
+            reveal(spec_step_stack_branch_ct);
+            assert(post.ymm == pre.ymm);
+        }
+        X86Inst::RepMovs { .. } | X86Inst::RepStos { .. } => { reveal(spec_step_rep_ct); assert(post.ymm == pre.ymm); }
+        X86Inst::PortOut { .. } => { reveal(spec_step_port_out_ct); assert(post.ymm == pre.ymm); }
+        X86Inst::Xchg { .. } | X86Inst::Xadd { .. } | X86Inst::Cmpxchg { .. } => {
+            reveal(spec_step_rmw_ct);
+            reveal(spec_write_loc_ct);
+            assert(post.ymm == pre.ymm);
+        }
+        X86Inst::Iretq => { reveal(spec_step_iret_ct); assert(post.ymm == pre.ymm); }
+        _ => {}
+    }
+}
+
 /// Verified single-instruction relational constant-time stepper.
 ///
 /// Whenever `Ok(())` is returned, `spec_step_inst_ct` transitions `old` relational
@@ -2135,11 +2220,13 @@ pub fn step_inst_ct_exec(
         final(arena)@.len() == old(arena)@.len(),
         res matches Ok(()) ==> spec_step_inst_ct(
             inst, inst_len as u64, spec_to_rel_state(*old(cpu), cfg, old(stack)@, old(arena)@),
-        ) == Some(spec_to_rel_state(*final(cpu), cfg, final(stack)@, final(arena)@)),
+        ) == Some(spec_to_rel_state(*final(cpu), cfg, final(stack)@, final(arena)@))
+            && (!matches!(inst, X86Inst::Simd(_)) ==> final(cpu).ymm@ == old(cpu).ymm@),
 {
     proof { reveal(spec_step_inst_ct); }
     let len64 = inst_len as u64;
-    match inst {
+    let ghost pre_rel = spec_to_rel_state(*cpu, cfg, stack@, arena@);
+    let res = match inst {
         X86Inst::Nop | X86Inst::Lfence | X86Inst::Cld | X86Inst::Std | X86Inst::Mov { .. } | X86Inst::Movzx { .. } =>
             step_mov_basic_exec(cpu, cfg, stack, arena, inst, len64),
         X86Inst::Movsx { .. } | X86Inst::Cdqe { .. } | X86Inst::Cqo { .. } | X86Inst::Lea { .. } =>
@@ -2154,6 +2241,10 @@ pub fn step_inst_ct_exec(
             step_dshift_bt_exec(cpu, cfg, stack, arena, inst, len64),
         X86Inst::Mul { .. } | X86Inst::Div { .. } =>
             step_mul_div_exec(cpu, cfg, stack, arena, inst, len64),
+        X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. } =>
+            step_bmi2_adx_exec(cpu, cfg, stack, arena, inst, len64),
+        X86Inst::Simd(si) =>
+            step_simd_exec(cpu, cfg, stack, arena, si, len64),
         X86Inst::Bswap { .. } | X86Inst::Setcc { .. } | X86Inst::Cmovcc { .. } =>
             step_misc_cond_exec(cpu, cfg, stack, arena, inst, len64),
         X86Inst::Push { .. } | X86Inst::Pop { .. } | X86Inst::Leave
@@ -2167,7 +2258,15 @@ pub fn step_inst_ct_exec(
         | X86Inst::Cpuid | X86Inst::Rdtsc
         | X86Inst::Cli | X86Inst::Sti | X86Inst::Hlt | X86Inst::Iretq | X86Inst::Ud2 =>
             Err(CtViolationKind::DecodeOrTrapError),
+    };
+    proof {
+        if res matches Ok(()) && !matches!(inst, X86Inst::Simd(_)) {
+            let post_rel = spec_to_rel_state(*cpu, cfg, stack@, arena@);
+            lemma_non_simd_step_preserves_ymm(inst, len64, pre_rel, post_rel);
+            assert(cpu.ymm@ == old(cpu).ymm@);
+        }
     }
+    res
 }
 
 // ============================================================================
@@ -2514,6 +2613,19 @@ pub open spec fn spec_extract_nv_env(regs: Seq<u8>) -> Seq<u8> {
     Seq::new(64, |slot: int| regs[spec_nv_reg_of_slot(slot / 8) * 8 + (slot % 8)])
 }
 
+pub open spec fn spec_extract_nv_env_with_ymm(regs: Seq<u8>, ymm: Seq<u8>) -> Seq<u8> {
+    Seq::new(288, |slot: int| {
+        if slot < 64 {
+            regs[spec_nv_reg_of_slot(slot / 8) * 8 + (slot % 8)]
+        } else if slot < 128 {
+            0u8
+        } else {
+            let xs = slot - 128;
+            ymm[(6 + xs / 16) * 32 + (xs % 16)]
+        }
+    })
+}
+
 pub open spec fn spec_ms_x64_exit_abi_ok(regs: Seq<SecByte>, flags: RelFlags, expected_exit_rsp: u64) -> bool {
     spec_word_to_public(spec_read_reg_rel(regs, 4u8, Width::W64, true), Width::W64) == Some(expected_exit_rsp)
         && flags.df == SecBit::Public(false)
@@ -2646,6 +2758,1095 @@ pub fn check_ms_x64_exit_abi(cpu: &RelCpu, expected_exit_rsp: u64) -> (ok: bool)
     true
 }
 
+/// Initialize a 512-byte MS x64 ABI relational `YMM` bank:
+/// `XMM6..XMM15[127:0]` = `CallerXmm((reg - 6) * 16 + b)`, all other bytes = `Secret`.
+pub fn init_ms_x64_ymm() -> (ymm: [SecByte; 512])
+    ensures
+        ymm@ == spec_simd_entry_ymm_rel(),
+{
+    let mut ymm = [SecByte::Secret; 512];
+    let mut r: usize = 6;
+    while r < 16
+        invariant
+            6 <= r <= 16,
+            forall|i: int| 0 <= i < 512 ==> #[trigger] ymm@[i] == (
+                if (i / 32) >= 6 && (i / 32) < (r as int) && (i % 32) < 16 {
+                    SecByte::CallerXmm((((i / 32) - 6) * 16 + (i % 32)) as u8)
+                } else {
+                    SecByte::Secret
+                }
+            ),
+        decreases 16 - r,
+    {
+        let mut b: usize = 0;
+        while b < 16
+            invariant
+                6 <= r < 16,
+                0 <= b <= 16,
+                forall|i: int| 0 <= i < 512 ==> #[trigger] ymm@[i] == (
+                    if ((i / 32) >= 6 && (i / 32) < (r as int) && (i % 32) < 16)
+                        || ((i / 32) == (r as int) && (i % 32) < (b as int))
+                    {
+                        SecByte::CallerXmm((((i / 32) - 6) * 16 + (i % 32)) as u8)
+                    } else {
+                        SecByte::Secret
+                    }
+                ),
+            decreases 16 - b,
+        {
+            ymm[r * 32 + b] = SecByte::CallerXmm(((r - 6) * 16 + b) as u8);
+            b += 1;
+        }
+        r += 1;
+    }
+    proof { assert(ymm@ =~= spec_simd_entry_ymm_rel()); }
+    ymm
+}
+
+/// Check that a SIMD-using function exits with zero vector residue and intact `XMM6..XMM15[127:0]`.
+pub fn check_ms_x64_exit_ymm(ymm: &[SecByte; 512]) -> (ok: bool)
+    ensures
+        ok == (ymm@ == spec_simd_exit_ymm_rel()),
+{
+    let mut i: usize = 0;
+    while i < 512
+        invariant
+            0 <= i <= 512,
+            forall|k: int| 0 <= k < i ==> #[trigger] ymm@[k] == spec_simd_exit_ymm_rel()[k],
+        decreases 512 - i,
+    {
+        let reg = i / 32;
+        let b = i % 32;
+        let expected = if reg >= 6 && b < 16 {
+            SecByte::CallerXmm(((reg - 6) * 16 + b) as u8)
+        } else {
+            SecByte::Public(0)
+        };
+        if !sec_byte_eq(ymm[i], expected) {
+            return false;
+        }
+        i += 1;
+    }
+    proof { assert(ymm@ =~= spec_simd_exit_ymm_rel()); }
+    true
+}
+
+fn read_ymm_rel_exec(ymm: &[SecByte; 512], reg: u8) -> (out: [SecByte; 32])
+    requires reg < 16u8,
+    ensures out@ == spec_read_ymm_rel(ymm@, reg),
+{
+    let base = (reg as usize) * 32;
+    let mut out = [SecByte::Public(0); 32];
+    let mut i = 0usize;
+    while i < 32
+        invariant i <= 32, base == (reg as usize) * 32, reg < 16u8,
+            forall|k: int| 0 <= k < i ==> out@[k] == ymm@[base as int + k],
+        decreases 32 - i,
+    {
+        out[i] = ymm[base + i];
+        i += 1;
+    }
+    proof { assert(out@ =~= spec_read_ymm_rel(ymm@, reg)); }
+    out
+}
+
+fn write_ymm_rel_exec(ymm: &mut [SecByte; 512], reg: u8, val: &[SecByte; 32])
+    requires reg < 16u8,
+    ensures final(ymm)@ == spec_write_ymm_rel(old(ymm)@, reg, val@),
+{
+    let base = (reg as usize) * 32;
+    let mut i = 0usize;
+    while i < 32
+        invariant i <= 32, base == (reg as usize) * 32, reg < 16u8,
+            forall|k: int| 0 <= k < 512 ==> #[trigger] ymm@[k] == (
+                if (base as int) <= k && k < (base + i) as int { val@[k - base as int] } else { old(ymm)@[k] }
+            ),
+        decreases 32 - i,
+    {
+        ymm[base + i] = val[i];
+        i += 1;
+    }
+    proof { assert(final(ymm)@ =~= spec_write_ymm_rel(old(ymm)@, reg, val@)); }
+}
+
+fn all_pub_32_exec(v: &[SecByte; 32], n: usize) -> (res: Option<[u8; 32]>)
+    requires n == 16 || n == 32,
+    ensures
+        match res {
+            Some(p) => spec_all_pub_32(v@, n as int) == Some(p@),
+            None => spec_all_pub_32(v@, n as int).is_none(),
+        },
+{
+    let mut out = [0u8; 32];
+    let mut i = 0usize;
+    while i < n
+        invariant
+            i <= n, n == 16 || n == 32,
+            forall|k: int| 0 <= k < i ==> #[trigger] v@[k] is Public && out@[k] == (match v@[k] { SecByte::Public(b) => b, _ => 0u8 }),
+            forall|k: int| i <= k < 32 ==> out@[k] == 0u8,
+        decreases n - i,
+    {
+        match v[i] {
+            SecByte::Public(b) => {
+                out[i] = b;
+                assert(v@[i as int] is Public);
+                assert(out@[i as int] == b);
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    proof {
+        assert(forall|k: int| 0 <= k < n as int ==> #[trigger] v@[k] is Public);
+        assert(spec_all_pub_32(v@, n as int) == Some(out@));
+    }
+    Some(out)
+}
+
+fn read_vec_mem_exec(
+    cfg: &MemLayout<'_>,
+    stack: &[SecByte],
+    arena: &[SecByte],
+    ea: u64,
+    n: usize,
+) -> (res: Result<[SecByte; 32], CtViolationKind>)
+    requires
+        cfg.wf(stack@.len(), arena@.len()),
+        n == 16 || n == 32,
+    ensures
+        res matches Ok(v) ==> (
+            spec_mem_bytes_readable(Map::new(spec_all_u64_set(), |a: u64| spec_addr_readable(cfg, a)), ea, n as nat)
+            && v@ == Seq::new(32, |i: int| if i < n as int { spec_mem_map(cfg, stack@, arena@)[(ea as int + i) as u64] } else { SecByte::Public(0u8) })
+        ),
+{
+    if ea > u64::MAX - ((n - 1) as u64) {
+        return Err(CtViolationKind::MemoryAccessViolation);
+    }
+    let mut out = [SecByte::Public(0); 32];
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            i <= n, n == 16 || n == 32,
+            cfg.wf(stack@.len(), arena@.len()),
+            (ea as int) + (n as int) <= (u64::MAX as int) + 1,
+            forall|k: int| 0 <= k < i ==> #[trigger] spec_addr_readable(cfg, (ea as int + k) as u64)
+                && out@[k] == spec_addr_byte(cfg, stack@, arena@, (ea as int + k) as u64),
+            forall|k: int| i <= k < 32 ==> out@[k] == SecByte::Public(0u8),
+        decreases n - i,
+    {
+        let a = ea + (i as u64);
+        let dummy_cpu = RelCpu { regs: [SecByte::Secret; 128], ymm: [SecByte::Secret; 512], flags: RelFlags { cf: SecBit::Secret, pf: SecBit::Secret, af: SecBit::Secret, zf: SecBit::Secret, sf: SecBit::Secret, of: SecBit::Secret, df: SecBit::Secret }, rip: 0 };
+        let Some(sw) = read_mem_rel_exec(&dummy_cpu, cfg, stack, arena, a, Width::W8) else {
+            return Err(CtViolationKind::MemoryAccessViolation);
+        };
+        out[i] = sw.bytes[0];
+        proof {
+            reveal(spec_read_mem_rel);
+            let rel_tmp = spec_to_rel_state(dummy_cpu, cfg, stack@, arena@);
+            lemma_rel_mem_lookup(dummy_cpu, cfg, stack@, arena@, a);
+            assert(a == (ea as int + i as int) as u64);
+            assert(spec_mem_range_ok(rel_tmp.mem_readable, a, Width::W8));
+            assert(rel_tmp.mem_readable[(a + 0int) as u64]);
+            assert(rel_tmp.mem_readable[a]);
+            assert(spec_addr_readable(cfg, (ea as int + i as int) as u64));
+            assert(out@[i as int] == spec_addr_byte(cfg, stack@, arena@, (ea as int + i as int) as u64));
+        }
+        i += 1;
+    }
+    proof {
+        let rmap = Map::new(spec_all_u64_set(), |a: u64| spec_addr_readable(cfg, a));
+        assert forall|k: int| 0 <= k < n as int implies
+            #[trigger] rmap[(ea as int + k) as u64]
+        by {
+            lemma_all_u64_set_contains((ea as int + k) as u64);
+        };
+        assert forall|k: int| 0 <= k < 32 implies
+            out@[k] == (if k < n as int { spec_mem_map(cfg, stack@, arena@)[(ea as int + k) as u64] } else { SecByte::Public(0u8) })
+        by {
+            if k < n as int {
+                let dummy_cpu: RelCpu = arbitrary();
+                lemma_rel_mem_lookup(dummy_cpu, cfg, stack@, arena@, (ea as int + k) as u64);
+                assert(out@[k] == spec_addr_byte(cfg, stack@, arena@, (ea as int + k) as u64));
+            }
+        };
+    }
+    Ok(out)
+}
+
+fn write_vec_mem_exec(
+    cfg: &MemLayout<'_>,
+    stack: &mut [SecByte],
+    arena: &mut [SecByte],
+    ea: u64,
+    n: usize,
+    val: &[SecByte; 32],
+) -> (res: Result<(), CtViolationKind>)
+    requires
+        cfg.wf(old(stack)@.len(), old(arena)@.len()),
+        n == 16 || n == 32,
+    ensures
+        final(stack)@.len() == old(stack)@.len(),
+        final(arena)@.len() == old(arena)@.len(),
+        res matches Ok(()) ==> (
+            spec_mem_bytes_writable(Map::new(spec_all_u64_set(), |a: u64| spec_addr_writable(cfg, a)), ea, n as nat)
+            && spec_mem_bytes_no_sink(Map::new(spec_all_u64_set(), |_a: u64| false), ea, n as nat)
+            && spec_mem_map(cfg, final(stack)@, final(arena)@) == Map::new(
+                spec_mem_map(cfg, old(stack)@, old(arena)@).dom(),
+                |a: u64| if (ea as int) <= (a as int) && (a as int) < (ea as int) + (n as int) {
+                    val@[(a as int) - (ea as int)]
+                } else {
+                    spec_mem_map(cfg, old(stack)@, old(arena)@)[a]
+                },
+            )
+        ),
+{
+    if ea > u64::MAX - ((n - 1) as u64) {
+        return Err(CtViolationKind::MemoryAccessViolation);
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            i <= n, n == 16 || n == 32,
+            stack@.len() == old(stack)@.len(),
+            arena@.len() == old(arena)@.len(),
+            cfg.wf(stack@.len(), arena@.len()),
+            (ea as int) + (n as int) <= (u64::MAX as int) + 1,
+            forall|k: int| 0 <= k < i ==> #[trigger] spec_addr_writable(cfg, (ea as int + k) as u64),
+            forall|a: u64| spec_addr_byte(cfg, stack@, arena@, a) == (
+                if (ea as int) <= (a as int) && (a as int) < (ea as int) + (i as int) {
+                    val@[(a as int) - (ea as int)]
+                } else {
+                    spec_addr_byte(cfg, old(stack)@, old(arena)@, a)
+                }
+            ),
+        decreases n - i,
+    {
+        let a = ea + (i as u64);
+        let dummy_cpu = RelCpu { regs: [SecByte::Secret; 128], ymm: [SecByte::Secret; 512], flags: RelFlags { cf: SecBit::Secret, pf: SecBit::Secret, af: SecBit::Secret, zf: SecBit::Secret, sf: SecBit::Secret, of: SecBit::Secret, df: SecBit::Secret }, rip: 0 };
+        let sw = SecWord { bytes: [val[i], SecByte::Public(0), SecByte::Public(0), SecByte::Public(0), SecByte::Public(0), SecByte::Public(0), SecByte::Public(0), SecByte::Public(0)] };
+        let ghost old_s = stack@;
+        let ghost old_a = arena@;
+        if !write_mem_rel_exec(&dummy_cpu, cfg, stack, arena, a, Width::W8, sw) {
+            return Err(CtViolationKind::MemoryAccessViolation);
+        }
+        proof {
+            reveal(spec_write_mem_rel);
+            let old_rel = spec_to_rel_state(dummy_cpu, cfg, old_s, old_a);
+            let new_rel = spec_to_rel_state(dummy_cpu, cfg, stack@, arena@);
+            assert(spec_mem_range_ok(old_rel.mem_writable, a, Width::W8));
+            lemma_rel_mem_lookup(dummy_cpu, cfg, old_s, old_a, a);
+            lemma_rel_mem_lookup(dummy_cpu, cfg, stack@, arena@, a);
+            assert(old_rel.mem_writable[(a + 0int) as u64]);
+            assert(old_rel.mem_writable[a]);
+            assert(spec_addr_writable(cfg, a));
+            assert(new_rel.mem[a] == val@[i as int]);
+            assert(spec_addr_byte(cfg, stack@, arena@, a) == val@[i as int]);
+            assert forall|x: u64| spec_addr_byte(cfg, stack@, arena@, x) == (
+                if x == a { val@[i as int] } else { spec_addr_byte(cfg, old_s, old_a, x) }
+            ) by {
+                lemma_rel_mem_lookup(dummy_cpu, cfg, old_s, old_a, x);
+                lemma_rel_mem_lookup(dummy_cpu, cfg, stack@, arena@, x);
+            };
+        }
+        i += 1;
+    }
+    proof {
+        let dummy_cpu: RelCpu = arbitrary();
+        let wmap = Map::new(spec_all_u64_set(), |a: u64| spec_addr_writable(cfg, a));
+        let smap = Map::new(spec_all_u64_set(), |_a: u64| false);
+        assert forall|k: int| 0 <= k < n as int implies
+            #[trigger] wmap[(ea as int + k) as u64]
+        by {
+            lemma_all_u64_set_contains((ea as int + k) as u64);
+        };
+        assert forall|k: int| 0 <= k < n as int implies
+            !(#[trigger] smap[(ea as int + k) as u64])
+        by {
+            lemma_all_u64_set_contains((ea as int + k) as u64);
+        };
+        let expected_mem = Map::new(
+            spec_mem_map(cfg, old(stack)@, old(arena)@).dom(),
+            |a: u64| if (ea as int) <= (a as int) && (a as int) < (ea as int) + (n as int) {
+                val@[(a as int) - (ea as int)]
+            } else {
+                spec_mem_map(cfg, old(stack)@, old(arena)@)[a]
+            },
+        );
+        assert forall|a: u64| #[trigger] spec_mem_map(cfg, stack@, arena@).dom().contains(a) <==> expected_mem.dom().contains(a) by {
+            lemma_rel_mem_lookup(dummy_cpu, cfg, stack@, arena@, a);
+            lemma_rel_mem_lookup(dummy_cpu, cfg, old(stack)@, old(arena)@, a);
+        };
+        assert forall|a: u64| #[trigger] spec_mem_map(cfg, stack@, arena@).dom().contains(a) implies
+            spec_mem_map(cfg, stack@, arena@)[a] == expected_mem[a]
+        by {
+            lemma_rel_mem_lookup(dummy_cpu, cfg, stack@, arena@, a);
+            lemma_rel_mem_lookup(dummy_cpu, cfg, old(stack)@, old(arena)@, a);
+        };
+        assert(spec_mem_map(cfg, stack@, arena@) =~= expected_mem);
+        assert(spec_mem_bytes_writable(wmap, ea, n as nat));
+        assert(spec_mem_bytes_no_sink(smap, ea, n as nat));
+        assert(spec_mem_bytes_writable(Map::new(spec_all_u64_set(), |a: u64| spec_addr_writable(cfg, a)), ea, n as nat));
+        assert(spec_mem_bytes_no_sink(Map::new(spec_all_u64_set(), |_a: u64| false), ea, n as nat));
+    }
+    Ok(())
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(80)]
+pub fn step_bmi2_adx_exec(
+    cpu: &mut RelCpu,
+    cfg: &MemLayout<'_>,
+    stack: &mut [SecByte],
+    arena: &mut [SecByte],
+    inst: X86Inst,
+    inst_len: u64,
+) -> (res: Result<(), CtViolationKind>)
+    requires
+        cfg.wf(old(stack)@.len(), old(arena)@.len()),
+        matches!(inst, X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. }),
+    ensures
+        final(stack)@.len() == old(stack)@.len(),
+        final(arena)@.len() == old(arena)@.len(),
+        res matches Ok(()) ==> spec_step_bmi2_adx_ct(
+            inst, inst_len, spec_to_rel_state(*old(cpu), cfg, old(stack)@, old(arena)@),
+        ) == Some(spec_to_rel_state(*final(cpu), cfg, final(stack)@, final(arena)@)),
+{
+    proof { reveal(spec_step_bmi2_adx_ct); }
+    let fallthrough = cpu.rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Mulx { width, dst_hi, dst_lo, src } => {
+            if !matches!(width, Width::W32 | Width::W64) || dst_hi >= 16 || dst_lo >= 16 {
+                return Err(CtViolationKind::InvalidRegister);
+            }
+            let (loc, _) = resolve_rm_ct_exec(cpu, cfg, stack, arena, src, width, fallthrough)?;
+            let sw_b = read_loc_ct_exec(cpu, cfg, stack, arena, loc, width, true)?;
+            let sw_a = read_reg_rel_exec(&cpu.regs, 2, width, true);
+            let (sw_lo, sw_hi) = match (word_to_public_exec(sw_a, width), word_to_public_exec(sw_b, width)) {
+                (Some(va), Some(vb)) => {
+                    let (lo, hi, _ovf) = compute_mul128(false, width, va, vb);
+                    (word_from_public_exec(lo), word_from_public_exec(hi))
+                }
+                _ => (word_secret_exec(), word_secret_exec()),
+            };
+            write_reg_rel_exec(&mut cpu.regs, dst_lo, width, true, sw_lo);
+            write_reg_rel_exec(&mut cpu.regs, dst_hi, width, true, sw_hi);
+            cpu.rip = fallthrough;
+            Ok(())
+        }
+        X86Inst::Adcx { width, dst_reg, src } => {
+            if !matches!(width, Width::W32 | Width::W64) || dst_reg >= 16 {
+                return Err(CtViolationKind::InvalidRegister);
+            }
+            let (loc, _) = resolve_rm_ct_exec(cpu, cfg, stack, arena, src, width, fallthrough)?;
+            let sw_b = read_loc_ct_exec(cpu, cfg, stack, arena, loc, width, true)?;
+            let sw_a = read_reg_rel_exec(&cpu.regs, dst_reg, width, true);
+            match (word_to_public_exec(sw_a, width), word_to_public_exec(sw_b, width), cpu.flags.cf) {
+                (Some(va), Some(vb), SecBit::Public(cf_in)) => {
+                    let (res_v, cf_out) = compute_adcx_adox_exec(va, vb, cf_in, width);
+                    write_reg_rel_exec(&mut cpu.regs, dst_reg, width, true, word_from_public_exec(res_v));
+                    cpu.flags.cf = SecBit::Public(cf_out);
+                }
+                _ => {
+                    write_reg_rel_exec(&mut cpu.regs, dst_reg, width, true, word_secret_exec());
+                    cpu.flags.cf = SecBit::Secret;
+                }
+            }
+            cpu.rip = fallthrough;
+            Ok(())
+        }
+        X86Inst::Adox { width, dst_reg, src } => {
+            if !matches!(width, Width::W32 | Width::W64) || dst_reg >= 16 {
+                return Err(CtViolationKind::InvalidRegister);
+            }
+            let (loc, _) = resolve_rm_ct_exec(cpu, cfg, stack, arena, src, width, fallthrough)?;
+            let sw_b = read_loc_ct_exec(cpu, cfg, stack, arena, loc, width, true)?;
+            let sw_a = read_reg_rel_exec(&cpu.regs, dst_reg, width, true);
+            match (word_to_public_exec(sw_a, width), word_to_public_exec(sw_b, width), cpu.flags.of) {
+                (Some(va), Some(vb), SecBit::Public(of_in)) => {
+                    let (res_v, of_out) = compute_adcx_adox_exec(va, vb, of_in, width);
+                    write_reg_rel_exec(&mut cpu.regs, dst_reg, width, true, word_from_public_exec(res_v));
+                    cpu.flags.of = SecBit::Public(of_out);
+                }
+                _ => {
+                    write_reg_rel_exec(&mut cpu.regs, dst_reg, width, true, word_secret_exec());
+                    cpu.flags.of = SecBit::Secret;
+                }
+            }
+            cpu.rip = fallthrough;
+            Ok(())
+        }
+        _ => Err(CtViolationKind::DecodeOrTrapError),
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(240)]
+fn step_simd_exec_moves(
+    cpu: &mut RelCpu,
+    cfg: &MemLayout<'_>,
+    stack: &mut [SecByte],
+    arena: &mut [SecByte],
+    si: SimdInst,
+    inst_len: u64,
+) -> (res: Result<(), CtViolationKind>)
+    requires
+        cfg.wf(old(stack)@.len(), old(arena)@.len()),
+        matches!(si,
+            SimdInst::VmovdquReg { .. } | SimdInst::VmovdqaReg { .. }
+            | SimdInst::VmovdquLoad { .. } | SimdInst::VmovdqaLoad { .. }
+            | SimdInst::VmovdquStore { .. } | SimdInst::VmovdqaStore { .. }
+            | SimdInst::VmovdToXmm { .. } | SimdInst::VmovqToXmm { .. }
+            | SimdInst::VmovdFromXmm { .. } | SimdInst::VmovqFromXmm { .. }
+        ),
+    ensures
+        final(stack)@.len() == old(stack)@.len(),
+        final(arena)@.len() == old(arena)@.len(),
+        res matches Ok(()) ==> spec_step_simd_ct(
+            si, inst_len, spec_to_rel_state(*old(cpu), cfg, old(stack)@, old(arena)@),
+        ) == Some(spec_to_rel_state(*final(cpu), cfg, final(stack)@, final(arena)@)),
+{
+    proof { reveal(spec_step_simd_ct); }
+    let fallthrough = cpu.rip.wrapping_add(inst_len);
+    match si {
+        SimdInst::VmovdquReg { is_256, dst, src } | SimdInst::VmovdqaReg { is_256, dst, src } => {
+            if dst >= 16 || src >= 16 { return Err(CtViolationKind::InvalidRegister); }
+            let mut v = read_ymm_rel_exec(&cpu.ymm, src);
+            if !is_256 {
+                let mut i = 16usize;
+                while i < 32 invariant 16 <= i <= 32, forall|k: int| 16 <= k < i ==> v@[k] == SecByte::Public(0u8),
+                    forall|k: int| 0 <= k < 16 ==> v@[k] == spec_read_ymm_rel(old(cpu).ymm@, src)[k],
+                    decreases 32 - i,
+                {
+                    v[i] = SecByte::Public(0);
+                    i += 1;
+                }
+            }
+            proof { assert(v@ =~= spec_zero_upper_32_rel(spec_read_ymm_rel(old(cpu).ymm@, src), is_256)); }
+            write_ymm_rel_exec(&mut cpu.ymm, dst, &v);
+            cpu.rip = fallthrough;
+            Ok(())
+        }
+        SimdInst::VmovdquLoad { is_256, dst, src } => {
+            if dst >= 16 { return Err(CtViolationKind::InvalidRegister); }
+            let ea = eval_addr_ct_exec(cpu, cfg, stack, arena, src, fallthrough)?;
+            let n = if is_256 { 32usize } else { 16usize };
+            let v = read_vec_mem_exec(cfg, stack, arena, ea, n)?;
+            write_ymm_rel_exec(&mut cpu.ymm, dst, &v);
+            cpu.rip = fallthrough;
+            Ok(())
+        }
+        SimdInst::VmovdqaLoad { is_256, dst, src } => {
+            if dst >= 16 { return Err(CtViolationKind::InvalidRegister); }
+            let ea = eval_addr_ct_exec(cpu, cfg, stack, arena, src, fallthrough)?;
+            let align_mask = if is_256 { 31u64 } else { 15u64 };
+            if (ea & align_mask) != 0 { return Err(CtViolationKind::MemoryAccessViolation); }
+            let n = if is_256 { 32usize } else { 16usize };
+            let v = read_vec_mem_exec(cfg, stack, arena, ea, n)?;
+            write_ymm_rel_exec(&mut cpu.ymm, dst, &v);
+            cpu.rip = fallthrough;
+            Ok(())
+        }
+        SimdInst::VmovdquStore { is_256, dst, src } => {
+            if src >= 16 { return Err(CtViolationKind::InvalidRegister); }
+            let ea = eval_addr_ct_exec(cpu, cfg, stack, arena, dst, fallthrough)?;
+            let n = if is_256 { 32usize } else { 16usize };
+            let v = read_ymm_rel_exec(&cpu.ymm, src);
+            write_vec_mem_exec(cfg, stack, arena, ea, n, &v)?;
+            cpu.rip = fallthrough;
+            Ok(())
+        }
+        SimdInst::VmovdqaStore { is_256, dst, src } => {
+            if src >= 16 { return Err(CtViolationKind::InvalidRegister); }
+            let ea = eval_addr_ct_exec(cpu, cfg, stack, arena, dst, fallthrough)?;
+            let align_mask = if is_256 { 31u64 } else { 15u64 };
+            if (ea & align_mask) != 0 { return Err(CtViolationKind::MemoryAccessViolation); }
+            let n = if is_256 { 32usize } else { 16usize };
+            let v = read_ymm_rel_exec(&cpu.ymm, src);
+            write_vec_mem_exec(cfg, stack, arena, ea, n, &v)?;
+            cpu.rip = fallthrough;
+            Ok(())
+        }
+        SimdInst::VmovdToXmm { dst, src } => {
+            if dst >= 16 { return Err(CtViolationKind::InvalidRegister); }
+            let sw = match src {
+                RegOrMem::Reg(r) => {
+                    if r >= 16 { return Err(CtViolationKind::InvalidRegister); }
+                    read_reg_rel_exec(&cpu.regs, r, Width::W32, true)
+                }
+                RegOrMem::Mem(addr) => {
+                    let ea = eval_addr_ct_exec(cpu, cfg, stack, arena, addr, fallthrough)?;
+                    read_mem_rel_exec(cpu, cfg, stack, arena, ea, Width::W32)
+                        .ok_or(CtViolationKind::MemoryAccessViolation)?
+                }
+            };
+            let mut out = [SecByte::Public(0); 32];
+            out[0] = sw.bytes[0]; out[1] = sw.bytes[1]; out[2] = sw.bytes[2]; out[3] = sw.bytes[3];
+            proof { assert(out@ =~= Seq::new(32, |i: int| if i < 4 { sw.bytes[i] } else { SecByte::Public(0u8) })); }
+            write_ymm_rel_exec(&mut cpu.ymm, dst, &out);
+            cpu.rip = fallthrough;
+            Ok(())
+        }
+        SimdInst::VmovqToXmm { dst, src } => {
+            if dst >= 16 { return Err(CtViolationKind::InvalidRegister); }
+            let sw = match src {
+                RegOrMem::Reg(r) => {
+                    if r >= 16 { return Err(CtViolationKind::InvalidRegister); }
+                    read_reg_rel_exec(&cpu.regs, r, Width::W64, true)
+                }
+                RegOrMem::Mem(addr) => {
+                    let ea = eval_addr_ct_exec(cpu, cfg, stack, arena, addr, fallthrough)?;
+                    read_mem_rel_exec(cpu, cfg, stack, arena, ea, Width::W64)
+                        .ok_or(CtViolationKind::MemoryAccessViolation)?
+                }
+            };
+            let mut out = [SecByte::Public(0); 32];
+            out[0] = sw.bytes[0]; out[1] = sw.bytes[1]; out[2] = sw.bytes[2]; out[3] = sw.bytes[3];
+            out[4] = sw.bytes[4]; out[5] = sw.bytes[5]; out[6] = sw.bytes[6]; out[7] = sw.bytes[7];
+            proof { assert(out@ =~= Seq::new(32, |i: int| if i < 8 { sw.bytes[i] } else { SecByte::Public(0u8) })); }
+            write_ymm_rel_exec(&mut cpu.ymm, dst, &out);
+            cpu.rip = fallthrough;
+            Ok(())
+        }
+        SimdInst::VmovdFromXmm { dst, src } => {
+            if src >= 16 { return Err(CtViolationKind::InvalidRegister); }
+            let y = read_ymm_rel_exec(&cpu.ymm, src);
+            let sw = SecWord { bytes: [y[0], y[1], y[2], y[3], SecByte::Public(0), SecByte::Public(0), SecByte::Public(0), SecByte::Public(0)] };
+            match dst {
+                RegOrMem::Reg(r) => {
+                    if r >= 16 { return Err(CtViolationKind::InvalidRegister); }
+                    write_reg_rel_exec(&mut cpu.regs, r, Width::W32, true, sw);
+                }
+                RegOrMem::Mem(addr) => {
+                    let ea = eval_addr_ct_exec(cpu, cfg, stack, arena, addr, fallthrough)?;
+                    if !write_mem_rel_exec(cpu, cfg, stack, arena, ea, Width::W32, sw) {
+                        return Err(CtViolationKind::MemoryAccessViolation);
+                    }
+                }
+            }
+            cpu.rip = fallthrough;
+            Ok(())
+        }
+        SimdInst::VmovqFromXmm { dst, src } => {
+            if src >= 16 { return Err(CtViolationKind::InvalidRegister); }
+            let y = read_ymm_rel_exec(&cpu.ymm, src);
+            let sw = SecWord { bytes: [y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]] };
+            match dst {
+                RegOrMem::Reg(r) => {
+                    if r >= 16 { return Err(CtViolationKind::InvalidRegister); }
+                    write_reg_rel_exec(&mut cpu.regs, r, Width::W64, true, sw);
+                }
+                RegOrMem::Mem(addr) => {
+                    let ea = eval_addr_ct_exec(cpu, cfg, stack, arena, addr, fallthrough)?;
+                    if !write_mem_rel_exec(cpu, cfg, stack, arena, ea, Width::W64, sw) {
+                        return Err(CtViolationKind::MemoryAccessViolation);
+                    }
+                }
+            }
+            cpu.rip = fallthrough;
+            Ok(())
+        }
+        _ => Err(CtViolationKind::DecodeOrTrapError),
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(240)]
+fn step_simd_exec_misc(
+    cpu: &mut RelCpu,
+    cfg: &MemLayout<'_>,
+    stack: &mut [SecByte],
+    arena: &mut [SecByte],
+    si: SimdInst,
+    inst_len: u64,
+) -> (res: Result<(), CtViolationKind>)
+    requires
+        cfg.wf(old(stack)@.len(), old(arena)@.len()),
+        matches!(si,
+            SimdInst::Vzeroupper | SimdInst::Vzeroall | SimdInst::PxorSse { .. }
+            | SimdInst::Vpbroadcast { .. } | SimdInst::Vbroadcasti128 { .. } | SimdInst::Vextracti128 { .. }
+        ),
+    ensures
+        final(stack)@.len() == old(stack)@.len(),
+        final(arena)@.len() == old(arena)@.len(),
+        res matches Ok(()) ==> spec_step_simd_ct(
+            si, inst_len, spec_to_rel_state(*old(cpu), cfg, old(stack)@, old(arena)@),
+        ) == Some(spec_to_rel_state(*final(cpu), cfg, final(stack)@, final(arena)@)),
+{
+    proof { reveal(spec_step_simd_ct); }
+    let fallthrough = cpu.rip.wrapping_add(inst_len);
+    match si {
+        SimdInst::Vzeroupper => {
+            let mut i: usize = 0;
+            while i < 512
+                invariant i <= 512, forall|k: int| 0 <= k < i ==> #[trigger] cpu.ymm@[k] == (if k % 32 >= 16 { SecByte::Public(0u8) } else { old(cpu).ymm@[k] }),
+                    forall|k: int| i <= k < 512 ==> #[trigger] cpu.ymm@[k] == old(cpu).ymm@[k],
+                decreases 512 - i,
+            {
+                if i % 32 >= 16 { cpu.ymm[i] = SecByte::Public(0); }
+                i += 1;
+            }
+            proof {
+                assert(cpu.ymm@ =~= spec_vzeroupper_rel(old(cpu).ymm@));
+            }
+            cpu.rip = fallthrough;
+            proof {
+                assert(spec_step_simd_ct(si, inst_len, spec_to_rel_state(*old(cpu), cfg, old(stack)@, old(arena)@))
+                    == Some(spec_to_rel_state(*cpu, cfg, stack@, arena@)));
+            }
+            Ok(())
+        }
+        SimdInst::Vzeroall => {
+            let mut i: usize = 0;
+            while i < 512
+                invariant i <= 512, forall|k: int| 0 <= k < i ==> #[trigger] cpu.ymm@[k] == SecByte::Public(0u8),
+                decreases 512 - i,
+            {
+                cpu.ymm[i] = SecByte::Public(0);
+                i += 1;
+            }
+            proof { assert(cpu.ymm@ =~= spec_vzeroall_rel()); }
+            cpu.rip = fallthrough;
+            proof {
+                assert(spec_step_simd_ct(si, inst_len, spec_to_rel_state(*old(cpu), cfg, old(stack)@, old(arena)@))
+                    == Some(spec_to_rel_state(*cpu, cfg, stack@, arena@)));
+            }
+            Ok(())
+        }
+        SimdInst::PxorSse { dst, src } => {
+            if dst >= 16 || src >= 16 { return Err(CtViolationKind::InvalidRegister); }
+            let a = read_ymm_rel_exec(&cpu.ymm, dst);
+            let b = read_ymm_rel_exec(&cpu.ymm, src);
+            let mut out = [SecByte::Secret; 16];
+            if dst == src {
+                out = [SecByte::Public(0); 16];
+                proof {
+                    assert(out@ =~= Seq::new(16, |_i: int| SecByte::Public(0u8)));
+                }
+            } else if let (Some(pa), Some(pb)) = (all_pub_32_exec(&a, 16), all_pub_32_exec(&b, 16)) {
+                let mut i = 0usize;
+                while i < 16 invariant i <= 16, forall|k: int| 0 <= k < i ==> out@[k] == SecByte::Public(pa@[k] ^ pb@[k]), decreases 16 - i {
+                    out[i] = SecByte::Public(pa[i] ^ pb[i]);
+                    i += 1;
+                }
+                proof {
+                    assert(out@ =~= Seq::new(16, |i: int| SecByte::Public(pa@[i] ^ pb@[i])));
+                }
+            } else {
+                proof {
+                    assert(out@ =~= Seq::new(16, |_i: int| SecByte::Secret));
+                }
+            }
+            let base = (dst as usize) * 32;
+            let mut i = 0usize;
+            while i < 16
+                invariant i <= 16, base == (dst as usize) * 32, dst < 16,
+                    forall|k: int| 0 <= k < 512 ==> #[trigger] cpu.ymm@[k] == (if (base as int) <= k && k < (base + i) as int { out@[k - base as int] } else { old(cpu).ymm@[k] }),
+                decreases 16 - i,
+            {
+                cpu.ymm[base + i] = out[i];
+                i += 1;
+            }
+            proof { assert(cpu.ymm@ =~= spec_write_xmm_preserve_upper_rel(old(cpu).ymm@, dst, out@)); }
+            cpu.rip = fallthrough;
+            proof {
+                assert(spec_read_ymm_rel(old(cpu).ymm@, dst) == a@);
+                assert(spec_read_ymm_rel(old(cpu).ymm@, src) == b@);
+                assert(spec_step_simd_ct(si, inst_len, spec_to_rel_state(*old(cpu), cfg, old(stack)@, old(arena)@))
+                    == Some(spec_to_rel_state(*cpu, cfg, stack@, arena@)));
+            }
+            Ok(())
+        }
+        SimdInst::Vpbroadcast { is_256, elem, dst, src_is_mem, src_reg, src_mem } => {
+            if dst >= 16 { return Err(CtViolationKind::InvalidRegister); }
+            let src_bs = if !src_is_mem {
+                if src_reg >= 16 { return Err(CtViolationKind::InvalidRegister); }
+                read_ymm_rel_exec(&cpu.ymm, src_reg)
+            } else {
+                let w = elem_width_exec(elem);
+                let ea = eval_addr_ct_exec(cpu, cfg, stack, arena, src_mem, fallthrough)?;
+                let sw = read_mem_rel_exec(cpu, cfg, stack, arena, ea, w)
+                    .ok_or(CtViolationKind::MemoryAccessViolation)?;
+                let mut bs = [SecByte::Public(0); 32];
+                bs[0] = sw.bytes[0]; bs[1] = sw.bytes[1]; bs[2] = sw.bytes[2]; bs[3] = sw.bytes[3];
+                bs[4] = sw.bytes[4]; bs[5] = sw.bytes[5]; bs[6] = sw.bytes[6]; bs[7] = sw.bytes[7];
+                proof { assert(bs@ =~= Seq::new(32, |i: int| if i < 8 { sw.bytes[i] } else { SecByte::Public(0u8) })); }
+                bs
+            };
+            let eb: usize = match elem { SimdElemWidth::B8 => 1, SimdElemWidth::W16 => 2, SimdElemWidth::D32 => 4, SimdElemWidth::Q64 => 8 };
+            let n: usize = if is_256 { 32 } else { 16 };
+            let mut out = [SecByte::Public(0); 32];
+            let mut i: usize = 0;
+            while i < n
+                invariant i <= n, n == 16 || n == 32, eb == 1 || eb == 2 || eb == 4 || eb == 8,
+                    eb == (match elem { SimdElemWidth::B8 => 1usize, SimdElemWidth::W16 => 2usize, SimdElemWidth::D32 => 4usize, SimdElemWidth::Q64 => 8usize }),
+                    forall|k: int| 0 <= k < i ==> out@[k] == src_bs@[k % (eb as int)],
+                    forall|k: int| i <= k < 32 ==> out@[k] == SecByte::Public(0u8),
+                decreases n - i,
+            {
+                out[i] = src_bs[i % eb];
+                i += 1;
+            }
+            proof { assert(out@ =~= spec_eval_broadcast_rel(elem, is_256, src_bs@)); }
+            write_ymm_rel_exec(&mut cpu.ymm, dst, &out);
+            cpu.rip = fallthrough;
+            proof {
+                assert(spec_step_simd_ct(si, inst_len, spec_to_rel_state(*old(cpu), cfg, old(stack)@, old(arena)@))
+                    == Some(spec_to_rel_state(*cpu, cfg, stack@, arena@)));
+            }
+            Ok(())
+        }
+        SimdInst::Vbroadcasti128 { dst, src } => {
+            if dst >= 16 { return Err(CtViolationKind::InvalidRegister); }
+            let ea = eval_addr_ct_exec(cpu, cfg, stack, arena, src, fallthrough)?;
+            let v16 = read_vec_mem_exec(cfg, stack, arena, ea, 16)?;
+            let mut out = [SecByte::Public(0); 32];
+            let mut i: usize = 0;
+            while i < 32
+                invariant i <= 32, forall|k: int| 0 <= k < i ==> out@[k] == v16@[k % 16],
+                decreases 32 - i,
+            {
+                out[i] = v16[i % 16];
+                i += 1;
+            }
+            proof { assert(out@ =~= Seq::new(32, |k: int| v16@[k % 16])); }
+            write_ymm_rel_exec(&mut cpu.ymm, dst, &out);
+            cpu.rip = fallthrough;
+            proof {
+                assert(spec_step_simd_ct(si, inst_len, spec_to_rel_state(*old(cpu), cfg, old(stack)@, old(arena)@))
+                    == Some(spec_to_rel_state(*cpu, cfg, stack@, arena@)));
+            }
+            Ok(())
+        }
+        SimdInst::Vextracti128 { dst_is_mem, dst_reg, dst_mem, src, imm } => {
+            if src >= 16 { return Err(CtViolationKind::InvalidRegister); }
+            let y = read_ymm_rel_exec(&cpu.ymm, src);
+            let off: usize = if (imm & 1u8) != 0u8 { 16 } else { 0 };
+            let mut out = [SecByte::Public(0); 32];
+            let mut i = 0usize;
+            while i < 16 invariant i <= 16, off == 0 || off == 16,
+                forall|k: int| 0 <= k < i ==> out@[k] == y@[off as int + k],
+                forall|k: int| i <= k < 32 ==> out@[k] == SecByte::Public(0u8),
+                decreases 16 - i,
+            { out[i] = y[off + i]; i += 1; }
+            proof { assert(out@ =~= Seq::new(32, |k: int| if k < 16 { y@[off as int + k] } else { SecByte::Public(0u8) })); }
+            if !dst_is_mem {
+                if dst_reg >= 16 { return Err(CtViolationKind::InvalidRegister); }
+                write_ymm_rel_exec(&mut cpu.ymm, dst_reg, &out);
+            } else {
+                let ea = eval_addr_ct_exec(cpu, cfg, stack, arena, dst_mem, fallthrough)?;
+                write_vec_mem_exec(cfg, stack, arena, ea, 16, &out)?;
+            }
+            cpu.rip = fallthrough;
+            Ok(())
+        }
+        _ => Err(CtViolationKind::DecodeOrTrapError),
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(240)]
+pub fn step_simd_exec(
+    cpu: &mut RelCpu,
+    cfg: &MemLayout<'_>,
+    stack: &mut [SecByte],
+    arena: &mut [SecByte],
+    si: SimdInst,
+    inst_len: u64,
+) -> (res: Result<(), CtViolationKind>)
+    requires
+        cfg.wf(old(stack)@.len(), old(arena)@.len()),
+    ensures
+        final(stack)@.len() == old(stack)@.len(),
+        final(arena)@.len() == old(arena)@.len(),
+        res matches Ok(()) ==> spec_step_simd_ct(
+            si, inst_len, spec_to_rel_state(*old(cpu), cfg, old(stack)@, old(arena)@),
+        ) == Some(spec_to_rel_state(*final(cpu), cfg, final(stack)@, final(arena)@)),
+{
+    if matches!(si,
+        SimdInst::VmovdquReg { .. } | SimdInst::VmovdqaReg { .. }
+        | SimdInst::VmovdquLoad { .. } | SimdInst::VmovdqaLoad { .. }
+        | SimdInst::VmovdquStore { .. } | SimdInst::VmovdqaStore { .. }
+        | SimdInst::VmovdToXmm { .. } | SimdInst::VmovqToXmm { .. }
+        | SimdInst::VmovdFromXmm { .. } | SimdInst::VmovqFromXmm { .. }
+    ) {
+        return step_simd_exec_moves(cpu, cfg, stack, arena, si, inst_len);
+    }
+    if matches!(si,
+        SimdInst::Vzeroupper | SimdInst::Vzeroall | SimdInst::PxorSse { .. }
+        | SimdInst::Vpbroadcast { .. } | SimdInst::Vbroadcasti128 { .. } | SimdInst::Vextracti128 { .. }
+    ) {
+        return step_simd_exec_misc(cpu, cfg, stack, arena, si, inst_len);
+    }
+    proof { reveal(spec_step_simd_ct); }
+    let fallthrough = cpu.rip.wrapping_add(inst_len);
+    match si {
+        SimdInst::SimdBin { op, is_256, dst, src1, src2_is_mem, src2_reg, src2_mem } => {
+            if dst >= 16 || src1 >= 16 || (matches!(op, SimdAluOp::Vpermd) && !is_256) { return Err(CtViolationKind::InvalidRegister); }
+            let n: usize = if is_256 { 32 } else { 16 };
+            let a = read_ymm_rel_exec(&cpu.ymm, src1);
+            let b = if !src2_is_mem {
+                if src2_reg >= 16 { return Err(CtViolationKind::InvalidRegister); }
+                read_ymm_rel_exec(&cpu.ymm, src2_reg)
+            } else {
+                let ea = eval_addr_ct_exec(cpu, cfg, stack, arena, src2_mem, fallthrough)?;
+                read_vec_mem_exec(cfg, stack, arena, ea, n)?
+            };
+            let is_zero = !src2_is_mem && src1 == src2_reg && matches!(
+                op, SimdAluOp::Vpxor | SimdAluOp::Vpandn | SimdAluOp::Vpsubb | SimdAluOp::Vpsubw | SimdAluOp::Vpsubd | SimdAluOp::Vpsubq
+            );
+            let mut out = [SecByte::Public(0); 32];
+            if is_zero {
+                // Already all Public(0)
+            } else if let (Some(pa), Some(pb)) = (all_pub_32_exec(&a, n), all_pub_32_exec(&b, n)) {
+                let rp = eval_simd_bin_exec(op, &pa, &pb, is_256);
+                let mut i = 0usize;
+                while i < n
+                    invariant i <= n, n == 16 || n == 32,
+                        forall|k: int| 0 <= k < i ==> out@[k] == SecByte::Public(rp@[k]),
+                        forall|k: int| i <= k < 32 ==> out@[k] == SecByte::Public(0u8),
+                    decreases n - i,
+                {
+                    out[i] = SecByte::Public(rp[i]);
+                    i += 1;
+                }
+            } else {
+                let mut i = 0usize;
+                while i < n
+                    invariant i <= n, n == 16 || n == 32,
+                        n == (if is_256 { 32usize } else { 16usize }),
+                        !spec_is_simd_zero_idiom(op, src1, src2_is_mem, src2_reg),
+                        spec_all_pub_32(a@, n as int).is_none() || spec_all_pub_32(b@, n as int).is_none(),
+                        forall|k: int| 0 <= k < i ==> out@[k] == spec_eval_simd_bin_rel(op, is_256, src1, src2_is_mem, src2_reg, a@, b@)[k],
+                        forall|k: int| i <= k < 32 ==> out@[k] == SecByte::Public(0u8),
+                    decreases n - i,
+                {
+                    let lane = (i / 16) * 16;
+                    let lo = i % 16;
+                    out[i] = match op {
+                        SimdAluOp::Vpunpcklbw => if lo % 2 == 0 { a[lane + lo / 2] } else { b[lane + lo / 2] },
+                        SimdAluOp::Vpunpcklwd => if (lo / 2) % 2 == 0 { a[lane + (lo / 4) * 2 + (lo % 2)] } else { b[lane + (lo / 4) * 2 + (lo % 2)] },
+                        SimdAluOp::Vpunpckldq => if (lo / 4) % 2 == 0 { a[lane + (lo / 8) * 4 + (lo % 4)] } else { b[lane + (lo / 8) * 4 + (lo % 4)] },
+                        SimdAluOp::Vpunpcklqdq => if lo < 8 { a[lane + (lo % 8)] } else { b[lane + (lo % 8)] },
+                        SimdAluOp::Vpunpckhbw => if lo % 2 == 0 { a[lane + 8 + lo / 2] } else { b[lane + 8 + lo / 2] },
+                        SimdAluOp::Vpunpckhwd => if (lo / 2) % 2 == 0 { a[lane + 8 + (lo / 4) * 2 + (lo % 2)] } else { b[lane + 8 + (lo / 4) * 2 + (lo % 2)] },
+                        SimdAluOp::Vpunpckhdq => if (lo / 4) % 2 == 0 { a[lane + 8 + (lo / 8) * 4 + (lo % 4)] } else { b[lane + 8 + (lo / 8) * 4 + (lo % 4)] },
+                        SimdAluOp::Vpunpckhqdq => if lo < 8 { a[lane + 8 + (lo % 8)] } else { b[lane + 8 + (lo % 8)] },
+                        SimdAluOp::Vpor if !src2_is_mem && src1 == src2_reg => a[i],
+                        SimdAluOp::Vpand if !src2_is_mem && src1 == src2_reg => a[i],
+                        SimdAluOp::Vpxor | SimdAluOp::Vpor => {
+                            if sec_byte_eq(a[i], SecByte::Public(0)) { b[i] }
+                            else if sec_byte_eq(b[i], SecByte::Public(0)) { a[i] }
+                            else { SecByte::Secret }
+                        }
+                        SimdAluOp::Vpand => {
+                            if sec_byte_eq(a[i], SecByte::Public(0)) || sec_byte_eq(b[i], SecByte::Public(0)) { SecByte::Public(0) }
+                            else if sec_byte_eq(a[i], SecByte::Public(0xff)) { b[i] }
+                            else if sec_byte_eq(b[i], SecByte::Public(0xff)) { a[i] }
+                            else { SecByte::Secret }
+                        }
+                        _ => SecByte::Secret,
+                    };
+                    i += 1;
+                }
+            }
+            proof { assert(out@ =~= spec_eval_simd_bin_rel(op, is_256, src1, src2_is_mem, src2_reg, a@, b@)); }
+            write_ymm_rel_exec(&mut cpu.ymm, dst, &out);
+            cpu.rip = fallthrough;
+            Ok(())
+        }
+        SimdInst::SimdShiftImm { op, is_256, dst, src, imm } => {
+            if dst >= 16 || src >= 16 { return Err(CtViolationKind::InvalidRegister); }
+            let n: usize = if is_256 { 32 } else { 16 };
+            let s = read_ymm_rel_exec(&cpu.ymm, src);
+            let mut out = [SecByte::Public(0); 32];
+            if let Some(ps) = all_pub_32_exec(&s, n) {
+                let rp = eval_simd_shift_imm_exec(op, &ps, imm, is_256);
+                let mut i = 0usize;
+                while i < n invariant i <= n, n == 16 || n == 32,
+                    forall|k: int| 0 <= k < i ==> out@[k] == SecByte::Public(rp@[k]),
+                    forall|k: int| i <= k < 32 ==> out@[k] == SecByte::Public(0u8),
+                    decreases n - i,
+                { out[i] = SecByte::Public(rp[i]); i += 1; }
+            } else {
+                let mut i = 0usize;
+                while i < n invariant i <= n, n == 16 || n == 32,
+                    n == (if is_256 { 32usize } else { 16usize }),
+                    spec_all_pub_32(s@, n as int).is_none(),
+                    forall|k: int| 0 <= k < i ==> out@[k] == spec_eval_simd_shift_imm_rel(op, is_256, s@, imm)[k],
+                    forall|k: int| i <= k < 32 ==> out@[k] == SecByte::Public(0u8),
+                    decreases n - i,
+                {
+                    let lane = (i / 16) * 16;
+                    let lo = i % 16;
+                    out[i] = match op {
+                        SimdShiftImmOp::Vpslldq => if (imm as usize) >= 16 || lo < (imm as usize) { SecByte::Public(0) } else { s[lane + lo - (imm as usize)] },
+                        SimdShiftImmOp::Vpsrldq => if (imm as usize) >= 16 || lo + (imm as usize) >= 16 { SecByte::Public(0) } else { s[lane + lo + (imm as usize)] },
+                        _ => SecByte::Secret,
+                    };
+                    i += 1;
+                }
+            }
+            proof { assert(out@ =~= spec_eval_simd_shift_imm_rel(op, is_256, s@, imm)); }
+            write_ymm_rel_exec(&mut cpu.ymm, dst, &out);
+            cpu.rip = fallthrough;
+            Ok(())
+        }
+        SimdInst::SimdShuffleImm { op, is_256, dst, src_is_mem, src_reg, src_mem, imm } => {
+            if dst >= 16 || (matches!(op, SimdShuffleImmOp::Vpermq) && !is_256) { return Err(CtViolationKind::InvalidRegister); }
+            let n: usize = if is_256 { 32 } else { 16 };
+            let s = if !src_is_mem {
+                if src_reg >= 16 { return Err(CtViolationKind::InvalidRegister); }
+                read_ymm_rel_exec(&cpu.ymm, src_reg)
+            } else {
+                let ea = eval_addr_ct_exec(cpu, cfg, stack, arena, src_mem, fallthrough)?;
+                read_vec_mem_exec(cfg, stack, arena, ea, n)?
+            };
+            let mut out = [SecByte::Public(0); 32];
+            if matches!(op, SimdShuffleImmOp::Vaeskeygenassist) {
+                if let Some(ps) = all_pub_32_exec(&s, 16) {
+                    let rp = eval_simd_shuffle_imm_exec(op, &ps, imm, false);
+                    let mut i = 0usize;
+                    while i < 16 invariant i <= 16,
+                        forall|k: int| 0 <= k < i ==> out@[k] == SecByte::Public(rp@[k]),
+                        forall|k: int| i <= k < 32 ==> out@[k] == SecByte::Public(0u8),
+                        decreases 16 - i,
+                    { out[i] = SecByte::Public(rp[i]); i += 1; }
+                } else {
+                    let mut i = 0usize;
+                    while i < 16 invariant i <= 16,
+                        forall|k: int| 0 <= k < i ==> out@[k] == SecByte::Secret,
+                        forall|k: int| i <= k < 32 ==> out@[k] == SecByte::Public(0u8),
+                        decreases 16 - i,
+                    { out[i] = SecByte::Secret; i += 1; }
+                }
+            } else {
+                let mut i = 0usize;
+                while i < n invariant i <= n, n == 16 || n == 32,
+                    n == (if is_256 { 32usize } else { 16usize }),
+                    !matches!(op, SimdShuffleImmOp::Vaeskeygenassist),
+                    is_256 || !matches!(op, SimdShuffleImmOp::Vpermq),
+                    forall|k: int| 0 <= k < i ==> out@[k] == spec_eval_simd_shuffle_imm_rel(op, is_256, s@, imm)[k],
+                    forall|k: int| i <= k < 32 ==> out@[k] == SecByte::Public(0u8),
+                    decreases n - i,
+                {
+                    let lane = (i / 16) * 16;
+                    let lo = i % 16;
+                    out[i] = match op {
+                        SimdShuffleImmOp::Vpshufd => {
+                            let sh = ((lo / 4) * 2) as u8;
+                            proof { assert(((imm >> sh) & 3u8) < 4u8) by (bit_vector); }
+                            let sel = ((imm >> sh) & 3u8) as usize;
+                            s[lane + sel * 4 + (lo % 4)]
+                        }
+                        SimdShuffleImmOp::Vpshuflw => {
+                            if lo < 8 {
+                                let sh = ((lo / 2) * 2) as u8;
+                                proof { assert(((imm >> sh) & 3u8) < 4u8) by (bit_vector); }
+                                let sel = ((imm >> sh) & 3u8) as usize;
+                                s[lane + sel * 2 + (lo % 2)]
+                            } else { s[lane + lo] }
+                        }
+                        SimdShuffleImmOp::Vpshufhw => {
+                            if lo >= 8 {
+                                let sh = (((lo - 8) / 2) * 2) as u8;
+                                proof { assert(((imm >> sh) & 3u8) < 4u8) by (bit_vector); }
+                                let sel = ((imm >> sh) & 3u8) as usize;
+                                s[lane + 8 + sel * 2 + (lo % 2)]
+                            } else { s[lane + lo] }
+                        }
+                        _ => {
+                            let sh = ((i / 8) * 2) as u8;
+                            proof { assert(((imm >> sh) & 3u8) < 4u8) by (bit_vector); }
+                            let sel = ((imm >> sh) & 3u8) as usize;
+                            s[sel * 8 + (i % 8)]
+                        }
+                    };
+                    i += 1;
+                }
+            }
+            proof { assert(out@ =~= spec_eval_simd_shuffle_imm_rel(op, is_256, s@, imm)); }
+            write_ymm_rel_exec(&mut cpu.ymm, dst, &out);
+            cpu.rip = fallthrough;
+            Ok(())
+        }
+        SimdInst::SimdBinImm { op, is_256, dst, src1, src2_is_mem, src2_reg, src2_mem, imm } => {
+            if dst >= 16 || src1 >= 16 || (matches!(op, SimdBinImmOp::Vperm2i128 | SimdBinImmOp::Vinserti128) && !is_256) { return Err(CtViolationKind::InvalidRegister); }
+            let n_load: usize = if matches!(op, SimdBinImmOp::Vinserti128) || !is_256 { 16 } else { 32 };
+            let n_out: usize = if is_256 { 32 } else { 16 };
+            let a = read_ymm_rel_exec(&cpu.ymm, src1);
+            let b = if !src2_is_mem {
+                if src2_reg >= 16 { return Err(CtViolationKind::InvalidRegister); }
+                read_ymm_rel_exec(&cpu.ymm, src2_reg)
+            } else {
+                let ea = eval_addr_ct_exec(cpu, cfg, stack, arena, src2_mem, fallthrough)?;
+                read_vec_mem_exec(cfg, stack, arena, ea, n_load)?
+            };
+            let mut out = [SecByte::Public(0); 32];
+            if matches!(op, SimdBinImmOp::Vpclmulqdq) {
+                if let (Some(pa), Some(pb)) = (all_pub_32_exec(&a, 16), all_pub_32_exec(&b, 16)) {
+                    let rp = eval_simd_bin_imm_exec(op, &pa, &pb, imm, false);
+                    let mut i = 0usize;
+                    while i < 16 invariant i <= 16,
+                        forall|k: int| 0 <= k < i ==> out@[k] == SecByte::Public(rp@[k]),
+                        forall|k: int| i <= k < 32 ==> out@[k] == SecByte::Public(0u8),
+                        decreases 16 - i,
+                    { out[i] = SecByte::Public(rp[i]); i += 1; }
+                } else {
+                    let mut i = 0usize;
+                    while i < 16 invariant i <= 16,
+                        forall|k: int| 0 <= k < i ==> out@[k] == SecByte::Secret,
+                        forall|k: int| i <= k < 32 ==> out@[k] == SecByte::Public(0u8),
+                        decreases 16 - i,
+                    { out[i] = SecByte::Secret; i += 1; }
+                }
+            } else {
+                let mut i = 0usize;
+                while i < n_out invariant i <= n_out, n_out == 16 || n_out == 32,
+                    n_out == (if is_256 { 32usize } else { 16usize }),
+                    !matches!(op, SimdBinImmOp::Vpclmulqdq),
+                    is_256 || !matches!(op, SimdBinImmOp::Vperm2i128 | SimdBinImmOp::Vinserti128),
+                    forall|k: int| 0 <= k < i ==> out@[k] == spec_eval_simd_bin_imm_rel(op, is_256, a@, b@, imm)[k],
+                    forall|k: int| i <= k < 32 ==> out@[k] == SecByte::Public(0u8),
+                    decreases n_out - i,
+                {
+                    let lane = (i / 16) * 16;
+                    let lo = i % 16;
+                    out[i] = match op {
+                        SimdBinImmOp::Vpalignr => {
+                            let idx = lo + (imm as usize);
+                            if idx < 16 { b[lane + idx] } else if idx < 32 { a[lane + idx - 16] } else { SecByte::Public(0) }
+                        }
+                        SimdBinImmOp::Vperm2i128 => {
+                            let sel = if i < 16 { imm & 0x0fu8 } else { (imm >> 4u8) & 0x0fu8 };
+                            if (sel & 0x08u8) != 0u8 { SecByte::Public(0) }
+                            else {
+                                let s2 = sel & 3u8;
+                                if s2 == 0 { a[lo] } else if s2 == 1 { a[16 + lo] } else if s2 == 2 { b[lo] } else { b[16 + lo] }
+                            }
+                        }
+                        SimdBinImmOp::Vinserti128 => {
+                            if (imm & 1u8) != 0u8 { if i < 16 { a[i] } else { b[i - 16] } }
+                            else { if i < 16 { b[i] } else { a[i] } }
+                        }
+                        SimdBinImmOp::Vpblendd => if ((imm >> ((i / 4) as u8)) & 1u8) != 0u8 { b[i] } else { a[i] },
+                        _ => if ((imm >> ((lo / 2) as u8)) & 1u8) != 0u8 { b[i] } else { a[i] },
+                    };
+                    i += 1;
+                }
+            }
+            proof { assert(out@ =~= spec_eval_simd_bin_imm_rel(op, is_256, a@, b@, imm)); }
+            write_ymm_rel_exec(&mut cpu.ymm, dst, &out);
+            cpu.rip = fallthrough;
+            proof {
+                assert(spec_step_simd_ct(si, inst_len, spec_to_rel_state(*old(cpu), cfg, old(stack)@, old(arena)@))
+                    == Some(spec_to_rel_state(*cpu, cfg, stack@, arena@)));
+            }
+            Ok(())
+        }
+        _ => Err(CtViolationKind::DecodeOrTrapError),
+    }
+}
+
 /// Direct Verus-verified constant-time verifier over an `x86_64` `.text` slice.
 ///
 /// Steps every decoded instruction directly until `cpu.rip == sentinel_rip`,
@@ -2676,12 +3877,14 @@ pub fn verify_function_ct_direct(
                 ) == Some(spec_to_rel_state(*final(cpu), cfg, final(stack)@, final(arena)@))
         )
             && final(cpu).rip == sentinel_rip
-            && spec_ms_x64_exit_abi_ok(final(cpu).regs@, final(cpu).flags, (entry_rsp + 8) as u64),
+            && spec_ms_x64_exit_abi_ok(final(cpu).regs@, final(cpu).flags, (entry_rsp + 8) as u64)
+            && (final(cpu).ymm@ == spec_simd_exit_ymm_rel() || final(cpu).ymm@ == old(cpu).ymm@),
 {
     let ghost init_rel = spec_to_rel_state(*old(cpu), cfg, old(stack)@, old(arena)@);
     let ghost mut trace: Seq<(X86Inst, u64)> = Seq::empty();
     let mut steps: usize = 0;
     let mut last_rip: u64 = cpu.rip;
+    let mut touched_simd: bool = false;
 
     while steps < max_steps
         invariant
@@ -2690,12 +3893,16 @@ pub fn verify_function_ct_direct(
             stack@.len() == old(stack)@.len(),
             arena@.len() == old(arena)@.len(),
             cfg.wf(stack@.len(), arena@.len()),
+            !touched_simd ==> cpu.ymm@ == old(cpu).ymm@,
             init_rel == spec_to_rel_state(*old(cpu), cfg, old(stack)@, old(arena)@),
             spec_run_decoded_ct(trace, init_rel) == Some(spec_to_rel_state(*cpu, cfg, stack@, arena@)),
         decreases max_steps - steps,
     {
         if cpu.rip == sentinel_rip {
             if !check_ms_x64_exit_abi(cpu, entry_rsp + 8) {
+                return Err(CtViolation { rip: last_rip, kind: CtViolationKind::AbiViolation });
+            }
+            if touched_simd && !check_ms_x64_exit_ymm(&cpu.ymm) {
                 return Err(CtViolation { rip: last_rip, kind: CtViolationKind::AbiViolation });
             }
             proof {
@@ -2717,6 +3924,9 @@ pub fn verify_function_ct_direct(
             Some(x) => x,
             None => return Err(CtViolation { rip: curr_rip, kind: CtViolationKind::DecodeOrTrapError }),
         };
+        if matches!(inst, X86Inst::Simd(_)) {
+            touched_simd = true;
+        }
         let ghost pre_step_rel = spec_to_rel_state(*cpu, cfg, stack@, arena@);
         match step_inst_ct_exec(cpu, cfg, stack, arena, inst, len) {
             Ok(()) => {
@@ -2732,7 +3942,9 @@ pub fn verify_function_ct_direct(
     }
 
     if cpu.rip == sentinel_rip {
-        if !check_ms_x64_exit_abi(cpu, entry_rsp + 8) {
+        if !check_ms_x64_exit_abi(cpu, entry_rsp + 8)
+            || (touched_simd && !check_ms_x64_exit_ymm(&cpu.ymm))
+        {
             return Err(CtViolation { rip: last_rip, kind: CtViolationKind::AbiViolation });
         }
         proof {
@@ -2770,6 +3982,7 @@ pub struct CalleeContract {
 pub open spec fn spec_dummy_rel_state() -> SpecRelState {
     SpecRelState {
         regs: Seq::new(128, |_i: int| SecByte::Secret),
+        ymm: None,
         flags: RelFlags {
             cf: SecBit::Secret,
             pf: SecBit::Secret,
@@ -2846,9 +4059,13 @@ pub open spec fn spec_in_rdata(cfg: &MemLayout<'_>, a: u64) -> bool {
     (cfg.rdata_base as int) <= (a as int) && (a as int) < (cfg.rdata_base as int) + cfg.rdata@.len()
 }
 
+pub open spec fn spec_in_extra_pub(cfg: &MemLayout<'_>, a: u64) -> bool {
+    (cfg.extra_pub_base as int) <= (a as int) && (a as int) < (cfg.extra_pub_base as int) + cfg.extra_pub@.len()
+}
+
 pub open spec fn spec_sanitize_sec_byte(b: SecByte) -> SecByte {
     match b {
-        SecByte::Param(_) => SecByte::Secret,
+        SecByte::Param(_) | SecByte::CallerXmm(_) => SecByte::Secret,
         x => x,
     }
 }
@@ -2915,11 +4132,14 @@ pub open spec fn spec_valid_cached_site(c: CachedCallSite, cfg: &MemLayout<'_>) 
         }
         &&& sbx_i.if_flag == SecBit::Secret
         &&& sbx_i.irq_handler_rip.is_none()
+        &&& sbx_i.ymm == Some(spec_simd_entry_ymm_rel())
+        &&& (sbx_f.ymm == Some(spec_simd_entry_ymm_rel()) || sbx_f.ymm == Some(spec_simd_exit_ymm_rel()))
         &&& sbx_i.mem_sink == Map::new(spec_all_u64_set(), |_a: u64| false)
         &&& sbx_i.mem_dma == Map::new(spec_all_u64_set(), |_a: u64| false)
         &&& (forall|idx: int| 0 <= idx < 128 ==> #[trigger] sbx_i.regs[idx] == spec_expected_sbx_reg_byte(c, idx))
         &&& (forall|a: u64| #[trigger] sbx_i.mem_readable[a] ==> (
             spec_in_rdata(cfg, a)
+                || spec_in_extra_pub(cfg, a)
                 || spec_in_range(a, c.arg1_ptr, c.arg1_len)
                 || spec_in_range(a, c.arg2_ptr, c.arg2_len)
                 || spec_in_range(a, c.arg3_ptr, c.arg3_len)
@@ -2933,6 +4153,8 @@ pub open spec fn spec_valid_cached_site(c: CachedCallSite, cfg: &MemLayout<'_>) 
         &&& (forall|a: u64| #[trigger] sbx_i.mem_readable[a] ==> (
             if spec_in_rdata(cfg, a) {
                 sbx_i.mem[a] == SecByte::Public(cfg.rdata@[(a as int) - (cfg.rdata_base as int)])
+            } else if spec_in_extra_pub(cfg, a) {
+                sbx_i.mem[a] == SecByte::Public(cfg.extra_pub@[(a as int) - (cfg.extra_pub_base as int)])
             } else if spec_in_range(a, c.sub_rsp, 8) {
                 sbx_i.mem[a] == SecByte::Public(spec_extract_byte(c.fallthrough, (a as int) - (c.sub_rsp as int)))
             } else {
@@ -2955,6 +4177,8 @@ pub open spec fn spec_caller_matches_site(
     let frame_total = (c.stack_frame_bytes + 8) as usize;
     &&& cfg.wf(stack_len, arena_len)
     &&& caller_pre.regs.len() == 128
+    &&& caller_pre.ymm.is_some()
+    &&& caller_pre.ymm.unwrap().len() == 512
     &&& caller_pre.rip == c.entry_rip
     &&& caller_pre.flags.df == SecBit::Public(false)
     &&& caller_pre.mem_readable == Map::new(spec_all_u64_set(), |a: u64| spec_addr_readable(cfg, a))
@@ -2963,6 +4187,8 @@ pub open spec fn spec_caller_matches_site(
     &&& caller_pre.mem_dma == Map::new(spec_all_u64_set(), |_a: u64| false)
     &&& (forall|a: u64| #[trigger] spec_in_rdata(cfg, a) ==>
         caller_pre.mem[a] == SecByte::Public(cfg.rdata@[(a as int) - (cfg.rdata_base as int)]))
+    &&& (forall|a: u64| #[trigger] spec_in_extra_pub(cfg, a) ==>
+        caller_pre.mem[a] == SecByte::Public(cfg.extra_pub@[(a as int) - (cfg.extra_pub_base as int)]))
     &&& spec_word_to_public(spec_read_reg_rel(caller_pre.regs, 4u8, Width::W64, true), Width::W64) == Some(c.sub_rsp)
     &&& spec_read_mem_rel(caller_pre, c.sub_rsp, Width::W64).is_some()
     &&& (forall|k: int| 0 <= k < 8 ==>
@@ -2999,6 +4225,17 @@ pub open spec fn spec_caller_post_matches_site(
     }
     &&& caller_post.if_flag == SecBit::Secret
     &&& caller_post.irq_handler_rip.is_none()
+    &&& caller_post.ymm.is_some()
+    &&& caller_post.ymm.unwrap().len() == 512
+    &&& caller_pre.ymm.is_some()
+    &&& caller_pre.ymm.unwrap().len() == 512
+    &&& (forall|i: int| 0 <= i < 512 ==> #[trigger] caller_post.ymm.unwrap()[i] == (
+        if (i / 32) >= 6 && (i % 32) < 16 {
+            caller_pre.ymm.unwrap()[i]
+        } else {
+            SecByte::Secret
+        }
+    ))
     &&& caller_post.mem_readable == caller_pre.mem_readable
     &&& caller_post.mem_writable == caller_pre.mem_writable
     &&& caller_post.mem_sink == caller_pre.mem_sink
@@ -3030,6 +4267,7 @@ proof fn lemma_writable_implies_readable(cfg: &MemLayout<'_>, stack_len: nat, ar
     ensures
         spec_addr_readable(cfg, a),
         !spec_in_rdata(cfg, a),
+        !spec_in_extra_pub(cfg, a),
 {
 }
 
@@ -3079,12 +4317,12 @@ proof fn lemma_caller_pre_refines_sandbox_init(
                 mem_sink: c.sbx_init@.mem_sink,
                 ..s
             };
-            rel_matches(c.sbx_init@, spec_extract_nv_env(s.regs), s_sbx)
+            rel_matches(c.sbx_init@, spec_extract_nv_env_with_ymm(s.regs, s.ymm), s_sbx)
                 && spec_perm_substate(s_sbx, s)
         }),
 {
     let sbx_i = c.sbx_init@;
-    let sbx_env = spec_extract_nv_env(s.regs);
+    let sbx_env = spec_extract_nv_env_with_ymm(s.regs, s.ymm);
     let s_sbx = SpecConcreteState {
         mem_readable: sbx_i.mem_readable,
         mem_writable: sbx_i.mem_writable,
@@ -3130,6 +4368,22 @@ proof fn lemma_caller_pre_refines_sandbox_init(
         assert(spec_addr_readable(cfg, a));
     };
 
+    assert(crate::isa::simd::spec_rel_matches_ymm(sbx_i.ymm, s_sbx.ymm, sbx_env)) by {
+        assert(sbx_i.ymm == Some(spec_simd_entry_ymm_rel()));
+        let sy = sbx_i.ymm.unwrap();
+        assert forall|i: int| 0 <= i < 512 implies sec_byte_matches(#[trigger] sy[i], sbx_env, s_sbx.ymm[i]) by {
+            let reg = i / 32;
+            let b = i % 32;
+            if reg >= 6 && b < 16 {
+                let xs = (reg - 6) * 16 + b;
+                assert(0 <= xs < 160);
+                assert(sy[i] == SecByte::CallerXmm(xs as u8));
+                assert(xs / 16 == reg - 6 && xs % 16 == b);
+                assert(sbx_env[xs + 128] == s.ymm[i]);
+            }
+        };
+    };
+
     assert forall|a: u64| #[trigger] sbx_i.mem_readable[a] implies (s_sbx.mem_dma[a] == sbx_i.mem_dma[a]) by {
         lemma_all_u64_set_contains(a);
         assert(caller_pre.mem_readable[a]);
@@ -3149,6 +4403,8 @@ proof fn lemma_caller_pre_refines_sandbox_init(
         assert(sec_byte_matches(caller_pre.mem[a], env, s.mem[a]));
         if spec_in_rdata(cfg, a) {
             assert(caller_pre.mem[a] == SecByte::Public(cfg.rdata@[(a as int) - (cfg.rdata_base as int)]));
+        } else if spec_in_extra_pub(cfg, a) {
+            assert(caller_pre.mem[a] == SecByte::Public(cfg.extra_pub@[(a as int) - (cfg.extra_pub_base as int)]));
         } else if spec_in_range(a, c.sub_rsp, 8) {
             let k: int = (a as int) - (c.sub_rsp as int);
             assert(0 <= k < 8);
@@ -3183,7 +4439,7 @@ proof fn lemma_sandbox_fin_refines_caller_post(
         spec_valid_cached_site(c, cfg),
         spec_caller_post_matches_site(caller_pre, caller_post, c),
         rel_matches(caller_pre, env, s),
-        rel_matches(c.sbx_fin@, spec_extract_nv_env(s.regs), s_sbx_fin),
+        rel_matches(c.sbx_fin@, spec_extract_nv_env_with_ymm(s.regs, s.ymm), s_sbx_fin),
         s_sbx_fin.mem_dma == s.mem_dma,
         forall|a: u64| !#[trigger] c.sbx_init@.mem_writable[a] ==> s_sbx_fin.mem[a] == s.mem[a],
     ensures
@@ -3199,7 +4455,7 @@ proof fn lemma_sandbox_fin_refines_caller_post(
         ),
 {
     let sbx_f = c.sbx_fin@;
-    let sbx_env = spec_extract_nv_env(s.regs);
+    let sbx_env = spec_extract_nv_env_with_ymm(s.regs, s.ymm);
     let s_fin = SpecConcreteState {
         mem_readable: s.mem_readable,
         mem_writable: s.mem_writable,
@@ -3211,6 +4467,28 @@ proof fn lemma_sandbox_fin_refines_caller_post(
         lemma_all_u64_set_contains(a);
         assert(caller_pre.mem_readable[a]);
         assert(s_sbx_fin.mem_dma == s.mem_dma);
+    };
+
+    assert(crate::isa::simd::spec_rel_matches_ymm(caller_post.ymm, s_fin.ymm, env)) by {
+        assert(crate::isa::simd::spec_rel_matches_ymm(sbx_f.ymm, s_sbx_fin.ymm, sbx_env));
+        assert(crate::isa::simd::spec_rel_matches_ymm(caller_pre.ymm, s.ymm, env));
+        let fy = sbx_f.ymm.unwrap();
+        let py = caller_post.ymm.unwrap();
+        let ry0 = caller_pre.ymm.unwrap();
+        assert forall|i: int| 0 <= i < 512 implies sec_byte_matches(#[trigger] py[i], env, s_fin.ymm[i]) by {
+            let reg = i / 32;
+            let b = i % 32;
+            if reg >= 6 && b < 16 {
+                let xs = (reg - 6) * 16 + b;
+                assert(0 <= xs < 160);
+                assert(fy[i] == SecByte::CallerXmm(xs as u8));
+                assert(sec_byte_matches(fy[i], sbx_env, s_sbx_fin.ymm[i]));
+                assert(xs / 16 == reg - 6 && xs % 16 == b);
+                assert(s_fin.ymm[i] == s.ymm[i]);
+                assert(py[i] == ry0[i]);
+                assert(sec_byte_matches(ry0[i], env, s.ymm[i]));
+            }
+        };
     };
 
     lemma_public_reg_bytes_match(sbx_f, sbx_env, s_sbx_fin, 4u8, (c.sub_rsp + 8) as u64);
@@ -3309,8 +4587,8 @@ pub proof fn lemma_contract_call_ct_sound(
             mem_sink: c.sbx_init@.mem_sink,
             ..s2
         };
-        let sbx_env1 = spec_extract_nv_env(s1.regs);
-        let sbx_env2 = spec_extract_nv_env(s2.regs);
+        let sbx_env1 = spec_extract_nv_env_with_ymm(s1.regs, s1.ymm);
+        let sbx_env2 = spec_extract_nv_env_with_ymm(s2.regs, s2.ymm);
         lemma_decoded_trace_ct_noninterference(
             c.sub_trace@, c.sbx_init@, c.sbx_fin@, sbx_env1, sbx_env2, s1_sbx, s2_sbx,
         );
@@ -3438,7 +4716,7 @@ fn sanitize_sec_byte_exec(b: SecByte) -> (out: SecByte)
         out == spec_sanitize_sec_byte(b),
 {
     match b {
-        SecByte::Param(_) => SecByte::Secret,
+        SecByte::Param(_) | SecByte::CallerXmm(_) => SecByte::Secret,
         x => x,
     }
 }
@@ -3766,6 +5044,7 @@ proof fn lemma_build_valid_cached_site(
         cfg.wf(sbx_stack_pre.len(), sbx_arena_pre.len()),
         sbx_cfg.wf(sbx_stack_pre.len(), sbx_arena_pre.len()),
         sbx_cfg.rdata == cfg.rdata && sbx_cfg.rdata_base == cfg.rdata_base,
+        sbx_cfg.extra_pub == cfg.extra_pub && sbx_cfg.extra_pub_base == cfg.extra_pub_base,
         sbx_cfg.stack_base == cfg.stack_base && sbx_cfg.arena_base == cfg.arena_base,
         sbx_stack_init.len() == sbx_stack_pre.len(),
         sbx_arena_init.len() == sbx_arena_pre.len(),
@@ -3831,6 +5110,8 @@ proof fn lemma_build_valid_cached_site(
         c.sbx_fin@.regs.len() == 128,
         c.sbx_fin@.rip == c.fallthrough,
         spec_ms_x64_exit_abi_ok(c.sbx_fin@.regs, c.sbx_fin@.flags, (c.sub_rsp + 8) as u64),
+        c.sbx_init@.ymm == Some(spec_simd_entry_ymm_rel()),
+        c.sbx_fin@.ymm == Some(spec_simd_entry_ymm_rel()) || c.sbx_fin@.ymm == Some(spec_simd_exit_ymm_rel()),
         c.ret_rax == spec_sanitize_return_word(spec_read_reg_rel(c.sbx_fin@.regs, 0u8, Width::W64, true)),
     ensures
         spec_valid_cached_site(c, cfg),
@@ -3843,6 +5124,7 @@ proof fn lemma_build_valid_cached_site(
 
     assert forall|a: u64| #[trigger] sbx_i.mem_readable[a] implies (
         spec_in_rdata(cfg, a)
+            || spec_in_extra_pub(cfg, a)
             || spec_in_range(a, c.arg1_ptr, c.arg1_len)
             || spec_in_range(a, c.arg2_ptr, c.arg2_len)
             || spec_in_range(a, c.arg3_ptr, c.arg3_len)
@@ -3850,7 +5132,7 @@ proof fn lemma_build_valid_cached_site(
             || spec_in_range(a, frame_lo, frame_total)
     ) by {
         lemma_rel_mem_lookup(sbx_cpu_pre, sbx_cfg, sbx_stack_pre, sbx_arena_pre, a);
-        if !spec_in_rdata(cfg, a) {
+        if !spec_in_rdata(cfg, a) && !spec_in_extra_pub(cfg, a) {
             if (cfg.stack_base as int) <= (a as int) && (a as int) < (cfg.stack_base as int) + sbx_cfg.stack_perm@.len() {
                 let off: int = (a as int) - (cfg.stack_base as int);
                 assert(((cfg.stack_base + off) as u64) == a);
@@ -3882,6 +5164,8 @@ proof fn lemma_build_valid_cached_site(
     assert forall|a: u64| #[trigger] sbx_i.mem_readable[a] implies (
         if spec_in_rdata(cfg, a) {
             sbx_i.mem[a] == SecByte::Public(cfg.rdata@[(a as int) - (cfg.rdata_base as int)])
+        } else if spec_in_extra_pub(cfg, a) {
+            sbx_i.mem[a] == SecByte::Public(cfg.extra_pub@[(a as int) - (cfg.extra_pub_base as int)])
         } else if spec_in_range(a, c.sub_rsp, 8) {
             sbx_i.mem[a] == SecByte::Public(spec_extract_byte(c.fallthrough, (a as int) - (c.sub_rsp as int)))
         } else {
@@ -3890,6 +5174,16 @@ proof fn lemma_build_valid_cached_site(
     ) by {
         lemma_rel_mem_lookup(sbx_cpu_pre, sbx_cfg, sbx_stack_pre, sbx_arena_pre, a);
         if spec_in_rdata(cfg, a) {
+            if spec_in_range(a, c.sub_rsp, 8) {
+                let k: int = (a as int) - (c.sub_rsp as int);
+                assert(0 <= k < 8);
+                assert(a == ((c.sub_rsp + k) as u64));
+                assert(pre_rel.mem_writable[(c.sub_rsp + k) as u64]);
+                lemma_rel_mem_lookup(sbx_cpu_pre, sbx_cfg, sbx_stack_pre, sbx_arena_pre, a);
+                lemma_writable_implies_readable(sbx_cfg, sbx_stack_pre.len(), sbx_arena_pre.len(), a);
+                assert(false);
+            }
+        } else if spec_in_extra_pub(cfg, a) {
             if spec_in_range(a, c.sub_rsp, 8) {
                 let k: int = (a as int) - (c.sub_rsp as int);
                 assert(0 <= k < 8);
@@ -4008,6 +5302,7 @@ fn verify_and_build_cached_site(
 
     let mut sbx_cpu = RelCpu {
         regs: [SecByte::Secret; 128],
+        ymm: init_ms_x64_ymm(),
         flags: RelFlags {
             cf: SecBit::Secret,
             pf: SecBit::Secret,
@@ -4037,6 +5332,8 @@ fn verify_and_build_cached_site(
     let sbx_cfg = MemLayout {
         rdata: cfg.rdata,
         rdata_base: cfg.rdata_base,
+        extra_pub: cfg.extra_pub,
+        extra_pub_base: cfg.extra_pub_base,
         stack_perm: sbx_stack_perm,
         stack_base: cfg.stack_base,
         arena_perm: sbx_arena_perm,
@@ -4164,6 +5461,21 @@ fn apply_cached_site_to_caller(
         of: SecBit::Secret,
         df: SecBit::Public(false),
     };
+    let mut yi: usize = 0;
+    while yi < 512
+        invariant
+            yi <= 512,
+            forall|k: int| 0 <= k < yi ==> #[trigger] cpu.ymm@[k] == (
+                if (k / 32) >= 6 && (k % 32) < 16 { old(cpu).ymm@[k] } else { SecByte::Secret }
+            ),
+            forall|k: int| yi <= k < 512 ==> #[trigger] cpu.ymm@[k] == old(cpu).ymm@[k],
+        decreases 512 - yi,
+    {
+        if (yi / 32) < 6 || (yi % 32) >= 16 {
+            cpu.ymm[yi] = SecByte::Secret;
+        }
+        yi += 1;
+    }
     cpu.rip = site_entry.fallthrough;
 
     proof {
@@ -4357,6 +5669,11 @@ fn try_apply_or_verify_contract(
         by {
             lemma_rel_mem_lookup(*cpu, cfg, stack@, arena@, a);
         };
+        assert forall|a: u64| #[trigger] spec_in_extra_pub(cfg, a) implies
+            caller_pre.mem[a] == SecByte::Public(cfg.extra_pub@[(a as int) - (cfg.extra_pub_base as int)])
+        by {
+            lemma_rel_mem_lookup(*cpu, cfg, stack@, arena@, a);
+        };
         assert(spec_caller_matches_site(caller_pre, cfg, stack@.len(), arena@.len(), site_entry));
     }
 
@@ -4431,6 +5748,7 @@ pub fn verify_function_ct_with_contracts(
     }
     let mut steps: usize = 0;
     let mut last_rip: u64 = cpu.rip;
+    let mut touched_simd: bool = false;
 
     while steps < max_steps
         invariant
@@ -4451,7 +5769,9 @@ pub fn verify_function_ct_with_contracts(
         decreases max_steps - steps,
     {
         if cpu.rip == sentinel_rip {
-            if !check_ms_x64_exit_abi(cpu, entry_rsp + 8) {
+            if !check_ms_x64_exit_abi(cpu, entry_rsp + 8)
+                || (touched_simd && !check_ms_x64_exit_ymm(&cpu.ymm))
+            {
                 return Err(CtViolation { rip: last_rip, kind: CtViolationKind::AbiViolation });
             }
             proof {
@@ -4474,6 +5794,9 @@ pub fn verify_function_ct_with_contracts(
             Some(x) => x,
             None => return Err(CtViolation { rip: curr_rip, kind: CtViolationKind::DecodeOrTrapError }),
         };
+        if matches!(inst, X86Inst::Simd(_)) {
+            touched_simd = true;
+        }
         let ghost pre_step_rel = spec_to_rel_state(*cpu, cfg, stack@, arena@);
         match step_inst_ct_exec(cpu, cfg, stack, arena, inst, len) {
             Ok(()) => {
@@ -4507,7 +5830,9 @@ pub fn verify_function_ct_with_contracts(
     }
 
     if cpu.rip == sentinel_rip {
-        if !check_ms_x64_exit_abi(cpu, entry_rsp + 8) {
+        if !check_ms_x64_exit_abi(cpu, entry_rsp + 8)
+            || (touched_simd && !check_ms_x64_exit_ymm(&cpu.ymm))
+        {
             return Err(CtViolation { rip: last_rip, kind: CtViolationKind::AbiViolation });
         }
         proof {
@@ -4737,6 +6062,7 @@ pub fn verify_function_ct_with_release(
 
     let mut steps: usize = 0;
     let mut last_rip: u64 = cpu.rip;
+    let mut touched_simd: bool = false;
 
     while steps < max_steps
         invariant
@@ -4791,7 +6117,9 @@ pub fn verify_function_ct_with_release(
         }
 
         if cpu.rip == sentinel_rip {
-            if !release_done || pending_ret_rip.is_some() || !check_ms_x64_exit_abi(cpu, entry_rsp + 8) {
+            if !release_done || pending_ret_rip.is_some() || !check_ms_x64_exit_abi(cpu, entry_rsp + 8)
+                || (touched_simd && !check_ms_x64_exit_ymm(&cpu.ymm))
+            {
                 return Err(CtViolation { rip: last_rip, kind: CtViolationKind::AbiViolation });
             }
             proof {
@@ -4821,6 +6149,9 @@ pub fn verify_function_ct_with_release(
             Some(x) => x,
             None => return Err(CtViolation { rip: curr_rip, kind: CtViolationKind::DecodeOrTrapError }),
         };
+        if matches!(inst, X86Inst::Simd(_)) {
+            touched_simd = true;
+        }
 
         let mut dst_ptr_before_call: u64 = 0;
         let mut is_release_call: bool = false;
@@ -4918,7 +6249,9 @@ pub fn verify_function_ct_with_release(
     }
 
     if cpu.rip == sentinel_rip {
-        if !release_done || pending_ret_rip.is_some() || !check_ms_x64_exit_abi(cpu, entry_rsp + 8) {
+        if !release_done || pending_ret_rip.is_some() || !check_ms_x64_exit_abi(cpu, entry_rsp + 8)
+            || (touched_simd && !check_ms_x64_exit_ymm(&cpu.ymm))
+        {
             return Err(CtViolation { rip: last_rip, kind: CtViolationKind::AbiViolation });
         }
         proof {

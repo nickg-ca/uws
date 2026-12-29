@@ -1495,9 +1495,9 @@ fn ntt_layer(f: &mut Poly, len: usize, nb: usize)
     }
 }
 
-/// FIPS 203 Algorithm 9: in-place forward NTT.
+/// Scalar FIPS 203 Algorithm 9: in-place forward NTT.
 #[inline(never)]
-pub fn ntt(f: &mut Poly)
+pub(crate) fn ntt_scalar(f: &mut Poly)
     requires
         spec_poly_canon(old(f)@),
     ensures
@@ -1529,6 +1529,22 @@ pub fn ntt(f: &mut Poly)
         assert(spec_ntt_layers(f5, 4, 32) == spec_ntt_layers(f6, 2, 64));
         assert(spec_ntt_layers(f6, 2, 64) == spec_ntt_layers(f@, 1, 128));
         assert(spec_ntt_layers(f@, 1, 128) == f@);
+    }
+}
+
+/// FIPS 203 Algorithm 9: in-place forward NTT (`AVX2` accelerated when enabled).
+#[inline(never)]
+pub fn ntt(f: &mut Poly)
+    requires
+        spec_poly_canon(old(f)@),
+    ensures
+        final(f)@ == spec_ntt(old(f)@),
+        spec_poly_canon(final(f)@),
+{
+    if (crate::simd_hs::hs_simd_caps() & crate::simd_hs::SIMD_CAP_AVX2) != 0 {
+        crate::simd_hs::mlkem_ntt_avx2(f);
+    } else {
+        ntt_scalar(f);
     }
 }
 
@@ -1647,9 +1663,9 @@ fn inv_ntt_layer(f: &mut Poly, len: usize, nb: usize)
     }
 }
 
-/// FIPS 203 Algorithm 10: in-place inverse NTT (including the final `* 3303`).
+/// Scalar FIPS 203 Algorithm 10: in-place inverse NTT (including the final `* 3303`).
 #[inline(never)]
-pub fn inv_ntt(f: &mut Poly)
+pub(crate) fn inv_ntt_scalar(f: &mut Poly)
     requires
         spec_poly_canon(old(f)@),
     ensures
@@ -1704,6 +1720,22 @@ pub fn inv_ntt(f: &mut Poly)
     }
 }
 
+/// FIPS 203 Algorithm 10: in-place inverse NTT (`AVX2` accelerated when enabled).
+#[inline(never)]
+pub fn inv_ntt(f: &mut Poly)
+    requires
+        spec_poly_canon(old(f)@),
+    ensures
+        final(f)@ == spec_inv_ntt(old(f)@),
+        spec_poly_canon(final(f)@),
+{
+    if (crate::simd_hs::hs_simd_caps() & crate::simd_hs::SIMD_CAP_AVX2) != 0 {
+        crate::simd_hs::mlkem_invntt_avx2(f);
+    } else {
+        inv_ntt_scalar(f);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Exec: Algorithms 11 and 12
 // ---------------------------------------------------------------------------
@@ -1729,9 +1761,9 @@ proof fn lemma_bcm_c1(a0: int, a1: int, b0: int, b1: int)
     vstd::arithmetic::div_mod::lemma_add_mod_noop(a0 * b1, a1 * b0, 3329);
 }
 
-/// `acc <- acc + MultiplyNTTs(f, g)` (Algorithms 11 and 12), coefficient-wise `mod q`.
+/// Scalar `acc <- acc + MultiplyNTTs(f, g)` (Algorithms 11 and 12), coefficient-wise `mod q`.
 #[inline(never)]
-pub fn multiply_ntts_acc(acc: &mut Poly, f: &Poly, g: &Poly)
+pub(crate) fn multiply_ntts_acc_scalar(acc: &mut Poly, f: &Poly, g: &Poly)
     requires
         spec_poly_canon(old(acc)@),
         spec_poly_canon(f@),
@@ -1819,6 +1851,24 @@ pub fn multiply_ntts_acc(acc: &mut Poly, f: &Poly, g: &Poly)
         assert forall|m: int| 0 <= m < 256 implies acc@[m] < 3329 by {
             assert(spec_add_q(old(acc)@[m] as int, spec_multiply_ntts(f@, g@)[m] as int) < 3329);
         }
+    }
+}
+
+/// `acc <- acc + MultiplyNTTs(f, g)` (`AVX2` accelerated when enabled).
+#[inline(never)]
+pub fn multiply_ntts_acc(acc: &mut Poly, f: &Poly, g: &Poly)
+    requires
+        spec_poly_canon(old(acc)@),
+        spec_poly_canon(f@),
+        spec_poly_canon(g@),
+    ensures
+        final(acc)@ == spec_poly_add(old(acc)@, spec_multiply_ntts(f@, g@)),
+        spec_poly_canon(final(acc)@),
+{
+    if (crate::simd_hs::hs_simd_caps() & crate::simd_hs::SIMD_CAP_AVX2) != 0 {
+        crate::simd_hs::mlkem_basemul_acc_avx2(acc, f, g);
+    } else {
+        multiply_ntts_acc_scalar(acc, f, g);
     }
 }
 

@@ -970,6 +970,215 @@ pub open spec fn eval_dshift_bt_spec(
 }
 
 #[verifier::opaque]
+pub open spec fn eval_bmi2_adx_spec(
+    inst: X86Inst,
+    inst_len: u64,
+    s: SpecConcreteState,
+) -> Option<(SpecConcreteState, SpecObs)> {
+    let curr_rip = s.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Mulx { width, dst_hi, dst_lo, src } => {
+            if !matches!(width, Width::W32 | Width::W64) || dst_hi >= 16u8 || dst_lo >= 16u8 {
+                None
+            } else {
+                match spec_resolve_rm_concrete(s, src, width, fallthrough) {
+                    Some((loc, mr)) => match spec_read_loc_concrete(s, loc, width, true) {
+                        Some(vb) => {
+                            let va = spec_read_reg_concrete(s.regs, 2u8, width, true);
+                            let (lo, hi, _ovf) = spec_compute_mul128(false, width, va, vb);
+                            // Per Intel SDM: if dst_lo == dst_hi, dst_hi receives the high half.
+                            let r1 = spec_write_reg_concrete(s.regs, dst_lo, width, true, lo);
+                            let r2 = spec_write_reg_concrete(r1, dst_hi, width, true, hi);
+                            Some((
+                                SpecConcreteState { regs: r2, rip: fallthrough, ..s },
+                                SpecObs { mem_read: mr, ..spec_obs_base(curr_rip, fallthrough) },
+                            ))
+                        }
+                        None => None,
+                    },
+                    None => None,
+                }
+            }
+        }
+        X86Inst::Adcx { width, dst_reg, src } => {
+            if !matches!(width, Width::W32 | Width::W64) || dst_reg >= 16u8 {
+                None
+            } else {
+                match spec_resolve_rm_concrete(s, src, width, fallthrough) {
+                    Some((loc, mr)) => match spec_read_loc_concrete(s, loc, width, true) {
+                        Some(vb) => {
+                            let va = spec_read_reg_concrete(s.regs, dst_reg, width, true);
+                            let (res, cf_out) = spec_compute_adcx_adox(va, vb, s.flags.cf, width);
+                            let f_out = ArchFlags { cf: cf_out, ..s.flags };
+                            Some((
+                                SpecConcreteState {
+                                    regs: spec_write_reg_concrete(s.regs, dst_reg, width, true, res),
+                                    flags: f_out,
+                                    rip: fallthrough,
+                                    ..s
+                                },
+                                SpecObs { mem_read: mr, ..spec_obs_base(curr_rip, fallthrough) },
+                            ))
+                        }
+                        None => None,
+                    },
+                    None => None,
+                }
+            }
+        }
+        X86Inst::Adox { width, dst_reg, src } => {
+            if !matches!(width, Width::W32 | Width::W64) || dst_reg >= 16u8 {
+                None
+            } else {
+                match spec_resolve_rm_concrete(s, src, width, fallthrough) {
+                    Some((loc, mr)) => match spec_read_loc_concrete(s, loc, width, true) {
+                        Some(vb) => {
+                            let va = spec_read_reg_concrete(s.regs, dst_reg, width, true);
+                            let (res, of_out) = spec_compute_adcx_adox(va, vb, s.flags.of, width);
+                            let f_out = ArchFlags { of: of_out, ..s.flags };
+                            Some((
+                                SpecConcreteState {
+                                    regs: spec_write_reg_concrete(s.regs, dst_reg, width, true, res),
+                                    flags: f_out,
+                                    rip: fallthrough,
+                                    ..s
+                                },
+                                SpecObs { mem_read: mr, ..spec_obs_base(curr_rip, fallthrough) },
+                            ))
+                        }
+                        None => None,
+                    },
+                    None => None,
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+#[verifier::opaque]
+pub open spec fn spec_step_bmi2_adx_ct(
+    inst: X86Inst,
+    inst_len: u64,
+    rel: SpecRelState,
+) -> Option<SpecRelState> {
+    let curr_rip = rel.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Mulx { width, dst_hi, dst_lo, src } => {
+            if !matches!(width, Width::W32 | Width::W64) || dst_hi >= 16u8 || dst_lo >= 16u8 {
+                None
+            } else {
+                match spec_resolve_rm_ct(rel, src, width, fallthrough) {
+                    Some((loc, _mr)) => match spec_read_loc_ct(rel, loc, width, true) {
+                        Some(sw_b) => {
+                            let sw_a = spec_read_reg_rel(rel.regs, 2u8, width, true);
+                            let (sw_lo, sw_hi) = match (spec_word_to_public(sw_a, width), spec_word_to_public(sw_b, width)) {
+                                (Some(va), Some(vb)) => {
+                                    let (lo, hi, _ovf) = spec_compute_mul128(false, width, va, vb);
+                                    (spec_word_from_public(lo), spec_word_from_public(hi))
+                                }
+                                _ => (spec_word_secret(), spec_word_secret()),
+                            };
+                            let r1 = spec_write_reg_rel(rel.regs, dst_lo, width, true, sw_lo);
+                            let r2 = spec_write_reg_rel(r1, dst_hi, width, true, sw_hi);
+                            Some(SpecRelState { regs: r2, rip: fallthrough, ..rel })
+                        }
+                        None => None,
+                    },
+                    None => None,
+                }
+            }
+        }
+        X86Inst::Adcx { width, dst_reg, src } => {
+            if !matches!(width, Width::W32 | Width::W64) || dst_reg >= 16u8 {
+                None
+            } else {
+                match spec_resolve_rm_ct(rel, src, width, fallthrough) {
+                    Some((loc, _mr)) => match spec_read_loc_ct(rel, loc, width, true) {
+                        Some(sw_b) => {
+                            let sw_a = spec_read_reg_rel(rel.regs, dst_reg, width, true);
+                            match (spec_word_to_public(sw_a, width), spec_word_to_public(sw_b, width), rel.flags.cf) {
+                                (Some(va), Some(vb), SecBit::Public(cf_in)) => {
+                                    let (res, cf_out) = spec_compute_adcx_adox(va, vb, cf_in, width);
+                                    Some(SpecRelState {
+                                        regs: spec_write_reg_rel(rel.regs, dst_reg, width, true, spec_word_from_public(res)),
+                                        flags: RelFlags { cf: SecBit::Public(cf_out), ..rel.flags },
+                                        rip: fallthrough,
+                                        ..rel
+                                    })
+                                }
+                                _ => Some(SpecRelState {
+                                    regs: spec_write_reg_rel(rel.regs, dst_reg, width, true, spec_word_secret()),
+                                    flags: RelFlags { cf: SecBit::Secret, ..rel.flags },
+                                    rip: fallthrough,
+                                    ..rel
+                                }),
+                            }
+                        }
+                        None => None,
+                    },
+                    None => None,
+                }
+            }
+        }
+        X86Inst::Adox { width, dst_reg, src } => {
+            if !matches!(width, Width::W32 | Width::W64) || dst_reg >= 16u8 {
+                None
+            } else {
+                match spec_resolve_rm_ct(rel, src, width, fallthrough) {
+                    Some((loc, _mr)) => match spec_read_loc_ct(rel, loc, width, true) {
+                        Some(sw_b) => {
+                            let sw_a = spec_read_reg_rel(rel.regs, dst_reg, width, true);
+                            match (spec_word_to_public(sw_a, width), spec_word_to_public(sw_b, width), rel.flags.of) {
+                                (Some(va), Some(vb), SecBit::Public(of_in)) => {
+                                    let (res, of_out) = spec_compute_adcx_adox(va, vb, of_in, width);
+                                    Some(SpecRelState {
+                                        regs: spec_write_reg_rel(rel.regs, dst_reg, width, true, spec_word_from_public(res)),
+                                        flags: RelFlags { of: SecBit::Public(of_out), ..rel.flags },
+                                        rip: fallthrough,
+                                        ..rel
+                                    })
+                                }
+                                _ => Some(SpecRelState {
+                                    regs: spec_write_reg_rel(rel.regs, dst_reg, width, true, spec_word_secret()),
+                                    flags: RelFlags { of: SecBit::Secret, ..rel.flags },
+                                    rip: fallthrough,
+                                    ..rel
+                                }),
+                            }
+                        }
+                        None => None,
+                    },
+                    None => None,
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+#[verifier::opaque]
+pub open spec fn spec_step_bmi2_adx_obs_ct(
+    inst: X86Inst,
+    inst_len: u64,
+    rel: SpecRelState,
+) -> SpecObs {
+    let curr_rip = rel.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Mulx { width, src, .. }
+        | X86Inst::Adcx { width, src, .. }
+        | X86Inst::Adox { width, src, .. } => match spec_resolve_rm_ct(rel, src, width, fallthrough) {
+            Some((_, mr)) => SpecObs { mem_read: mr, ..spec_obs_base(curr_rip, fallthrough) },
+            None => spec_obs_base(curr_rip, fallthrough),
+        },
+        _ => spec_obs_base(curr_rip, fallthrough),
+    }
+}
+
+#[verifier::opaque]
 pub open spec fn eval_mul_div_spec(
     inst: X86Inst,
     inst_len: u64,
@@ -1701,6 +1910,10 @@ pub open spec fn eval_inst_raw_spec(
             eval_dshift_bt_spec(inst, inst_len, s),
         X86Inst::Mul { .. } | X86Inst::Div { .. } =>
             eval_mul_div_spec(inst, inst_len, s),
+        X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. } =>
+            eval_bmi2_adx_spec(inst, inst_len, s),
+        X86Inst::Simd(si) =>
+            crate::isa::simd::eval_simd_inst_spec(si, inst_len, s),
         X86Inst::Bswap { .. } | X86Inst::Setcc { .. } | X86Inst::Cmovcc { .. } =>
             eval_misc_cond_spec(inst, inst_len, s),
         X86Inst::Push { .. } | X86Inst::Pop { .. } | X86Inst::Leave
@@ -3041,6 +3254,10 @@ pub open spec fn spec_step_inst_ct(
             spec_step_dshift_bt_ct(inst, inst_len, rel),
         X86Inst::Mul { .. } | X86Inst::Div { .. } =>
             spec_step_mul_div_ct(inst, inst_len, rel),
+        X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. } =>
+            spec_step_bmi2_adx_ct(inst, inst_len, rel),
+        X86Inst::Simd(si) =>
+            crate::isa::simd::spec_step_simd_ct(si, inst_len, rel),
         X86Inst::Bswap { .. } | X86Inst::Setcc { .. } | X86Inst::Cmovcc { .. } =>
             spec_step_misc_cond_ct(inst, inst_len, rel),
         X86Inst::Push { .. } | X86Inst::Pop { .. } | X86Inst::Leave
@@ -3838,6 +4055,10 @@ pub open spec fn spec_step_obs_raw_ct(
             spec_step_dshift_bt_obs_ct(inst, inst_len, rel),
         X86Inst::Mul { .. } | X86Inst::Div { .. } =>
             spec_step_mul_div_obs_ct(inst, inst_len, rel),
+        X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. } =>
+            spec_step_bmi2_adx_obs_ct(inst, inst_len, rel),
+        X86Inst::Simd(si) =>
+            crate::isa::simd::spec_step_simd_obs_ct(si, inst_len, rel),
         X86Inst::Bswap { .. } | X86Inst::Setcc { .. } | X86Inst::Cmovcc { .. } =>
             spec_step_misc_cond_obs_ct(inst, inst_len, rel),
         X86Inst::Push { .. } | X86Inst::Pop { .. } | X86Inst::Leave
@@ -4231,7 +4452,53 @@ proof fn lemma_eval_hlt_iret_mem_write_frame(
 /// `(w_addr as int) + (w_len as int) <= u64::MAX + 1` and `s_next.mem[a] == s.mem[a]` for every
 /// address `a` outside `[w_addr, w_addr + w_len)`.
 #[verifier::spinoff_prover]
-#[verifier::rlimit(40)]
+#[verifier::rlimit(80)]
+proof fn lemma_eval_simd_mem_write_frame(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInput,
+    s: SpecConcreteState,
+)
+    requires
+        eval_inst_ext_spec(inst, inst_len, ext, s).is_some(),
+        matches!(inst, X86Inst::Simd(_)),
+    ensures
+        ({
+            let (s_next, obs) = eval_inst_ext_spec(inst, inst_len, ext, s).unwrap();
+            match obs.mem_write {
+                None => s_next.mem == s.mem,
+                Some((w_addr, w_len)) =>
+                    (w_addr as int) + (w_len as int) <= (u64::MAX as int) + 1
+                    && (forall|a: u64| !((w_addr as int) <= (a as int) && (a as int) < (w_addr as int) + (w_len as int)) ==>
+                        #[trigger] s_next.mem[a] == s.mem[a]),
+            }
+        }),
+{
+    reveal(eval_inst_ext_spec);
+    reveal(eval_inst_raw_spec);
+    reveal(crate::isa::simd::eval_simd_inst_spec);
+    if let X86Inst::Simd(si) = inst {
+        use crate::isa::simd::SimdInst;
+        match si {
+            SimdInst::VmovdquStore { .. } | SimdInst::VmovdqaStore { .. } | SimdInst::Vextracti128 { dst_is_mem: true, .. } => {
+                let (s_next, obs) = eval_inst_ext_spec(inst, inst_len, ext, s).unwrap();
+                let (w_addr, w_len) = obs.mem_write.unwrap();
+                assert forall|a: u64| !((w_addr as int) <= (a as int) && (a as int) < (w_addr as int) + (w_len as int)) implies
+                    #[trigger] s_next.mem[a] == s.mem[a]
+                by {
+                    lemma_all_u64_set_contains(a);
+                };
+            }
+            SimdInst::VmovdFromXmm { dst: RegOrMem::Mem(_), .. } | SimdInst::VmovqFromXmm { dst: RegOrMem::Mem(_), .. } => {
+                reveal(spec_write_mem_concrete);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(120)]
 pub proof fn lemma_eval_inst_mem_write_frame(
     inst: X86Inst,
     inst_len: u64,
@@ -4295,6 +4562,12 @@ pub proof fn lemma_eval_inst_mem_write_frame(
         X86Inst::Mul { .. } | X86Inst::Div { .. } => {
             reveal(eval_mul_div_spec);
         }
+        X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. } => {
+            reveal(eval_bmi2_adx_spec);
+        }
+        X86Inst::Simd(_) => {
+            lemma_eval_simd_mem_write_frame(inst, inst_len, ext, s);
+        }
         X86Inst::Bswap { .. } | X86Inst::Setcc { .. } | X86Inst::Cmovcc { .. } => {
             reveal(eval_misc_cond_spec);
             if let X86Inst::Setcc { cc, has_rex, dst } = inst {
@@ -4350,6 +4623,14 @@ pub open spec fn spec_inst_writes_mem(inst: X86Inst) -> bool {
         | X86Inst::Cmpxchg { dst: RegOrMem::Mem(_), .. } => true,
         X86Inst::AluBin { bin_op, dst: RegOrMem::Mem(_), .. } =>
             bin_op != AluOp::Cmp && bin_op != AluOp::Test,
+        X86Inst::Simd(si) => matches!(
+            si,
+            crate::isa::simd::SimdInst::VmovdquStore { .. }
+                | crate::isa::simd::SimdInst::VmovdqaStore { .. }
+                | crate::isa::simd::SimdInst::Vextracti128 { dst_is_mem: true, .. }
+                | crate::isa::simd::SimdInst::VmovdFromXmm { dst: RegOrMem::Mem(_), .. }
+                | crate::isa::simd::SimdInst::VmovqFromXmm { dst: RegOrMem::Mem(_), .. }
+        ),
         _ => false,
     }
 }
@@ -4375,6 +4656,14 @@ pub fn inst_writes_mem_exec(inst: X86Inst) -> (b: bool)
         | X86Inst::Cmpxchg { dst: RegOrMem::Mem(_), .. } => true,
         X86Inst::AluBin { bin_op, dst: RegOrMem::Mem(_), .. } =>
             !matches!(bin_op, AluOp::Cmp | AluOp::Test),
+        X86Inst::Simd(si) => matches!(
+            si,
+            crate::isa::simd::SimdInst::VmovdquStore { .. }
+                | crate::isa::simd::SimdInst::VmovdqaStore { .. }
+                | crate::isa::simd::SimdInst::Vextracti128 { dst_is_mem: true, .. }
+                | crate::isa::simd::SimdInst::VmovdFromXmm { dst: RegOrMem::Mem(_), .. }
+                | crate::isa::simd::SimdInst::VmovqFromXmm { dst: RegOrMem::Mem(_), .. }
+        ),
         _ => false,
     }
 }
@@ -4547,6 +4836,57 @@ proof fn lemma_step_ct_mem_write_frame_stack_rep_rmw(
 /// - `mem_write == None` implies `rel_step.mem == rel_pre.mem`;
 /// - `mem_write == Some((w_ea, w_u8))` implies `rel_step.mem[a] == rel_pre.mem[a]` outside `[w_ea, w_ea + w_u8)`.
 #[verifier::spinoff_prover]
+#[verifier::rlimit(80)]
+proof fn lemma_step_ct_mem_write_frame_simd(
+    inst: X86Inst,
+    inst_len: u64,
+    rel_pre: SpecRelState,
+)
+    requires
+        spec_step_inst_ct(inst, inst_len, rel_pre).is_some(),
+        matches!(inst, X86Inst::Simd(_)),
+    ensures
+        ({
+            let rel_step = spec_step_inst_ct(inst, inst_len, rel_pre).unwrap();
+            let raw_obs = spec_step_obs_raw_ct(inst, inst_len, rel_pre);
+            let obs = spec_step_obs_ct(inst, inst_len, rel_pre);
+            obs.mem_write == raw_obs.mem_write
+                && match raw_obs.mem_write {
+                    None => rel_step.mem == rel_pre.mem,
+                    Some((w_addr, w_len)) =>
+                        (w_addr as int) + (w_len as int) <= (u64::MAX as int) + 1
+                        && (forall|a: u64| !((w_addr as int) <= (a as int) && (a as int) < (w_addr as int) + (w_len as int)) ==>
+                            #[trigger] rel_step.mem[a] == rel_pre.mem[a]),
+                }
+        }),
+{
+    reveal(spec_step_inst_ct);
+    reveal(spec_step_obs_ct);
+    reveal(spec_step_obs_raw_ct);
+    reveal(crate::isa::simd::spec_step_simd_ct);
+    reveal(crate::isa::simd::spec_step_simd_obs_ct);
+    if let X86Inst::Simd(si) = inst {
+        use crate::isa::simd::SimdInst;
+        match si {
+            SimdInst::VmovdquStore { .. } | SimdInst::VmovdqaStore { .. } | SimdInst::Vextracti128 { dst_is_mem: true, .. } => {
+                let rel_step = spec_step_inst_ct(inst, inst_len, rel_pre).unwrap();
+                let raw_obs = spec_step_obs_raw_ct(inst, inst_len, rel_pre);
+                let (w_addr, w_len) = raw_obs.mem_write.unwrap();
+                assert forall|a: u64| !((w_addr as int) <= (a as int) && (a as int) < (w_addr as int) + (w_len as int)) implies
+                    #[trigger] rel_step.mem[a] == rel_pre.mem[a]
+                by {
+                    lemma_all_u64_set_contains(a);
+                };
+            }
+            SimdInst::VmovdFromXmm { dst: RegOrMem::Mem(_), .. } | SimdInst::VmovqFromXmm { dst: RegOrMem::Mem(_), .. } => {
+                reveal(spec_write_mem_rel);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
 #[verifier::rlimit(50)]
 pub proof fn lemma_step_ct_mem_write_frame(
     inst: X86Inst,
@@ -4620,6 +4960,17 @@ pub proof fn lemma_step_ct_mem_write_frame(
             reveal(spec_read_mem_rel);
             reveal(spec_step_mul_div_ct);
             reveal(spec_step_mul_div_obs_ct);
+        }
+        X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. } => {
+            reveal(spec_step_inst_ct);
+            reveal(spec_step_obs_ct);
+            reveal(spec_step_obs_raw_ct);
+            reveal(spec_read_mem_rel);
+            reveal(spec_step_bmi2_adx_ct);
+            reveal(spec_step_bmi2_adx_obs_ct);
+        }
+        X86Inst::Simd(_) => {
+            lemma_step_ct_mem_write_frame_simd(inst, inst_len, rel_pre);
         }
         X86Inst::Bswap { .. } | X86Inst::Setcc { .. } | X86Inst::Cmovcc { .. } => {
             reveal(spec_step_inst_ct);

@@ -190,27 +190,27 @@ const _: () = {
     assert!(TLS_POOL_SIZE == 128);
     assert!(size_of::<uws_net::ConnMeta>() == 32);
     assert!(size_of::<uws_net::TxMeta>() == 8);
-    assert!(size_of::<NetState>() == 0x520178);
+    assert!(size_of::<NetState>() == 0x520978);
     assert!(offset_of!(NetState, isn_secret) == 0x00);
     assert!(offset_of!(NetState, tls) == 0x68);
-    assert!(size_of::<TlsTcpConn>() == 0xa2d8);
-    assert!(size_of::<[TlsTcpConn; TLS_POOL_SIZE]>() == 128 * 0xa2d8);
-    assert!(offset_of!(NetState, tcp0) == 0x516c68);
-    assert!(offset_of!(NetState, tcp1) == 0x51ae68);
+    assert!(size_of::<TlsTcpConn>() == 0xa2e8);
+    assert!(size_of::<[TlsTcpConn; TLS_POOL_SIZE]>() == 128 * 0xa2e8);
+    assert!(offset_of!(NetState, tcp0) == 0x517468);
+    assert!(offset_of!(NetState, tcp1) == 0x51b668);
     assert!(size_of::<uws_net::TcpConn>() == 0x4200);
     assert!(offset_of!(uws_net::TcpConn, rx_len) == 0x4000);
-    // `NetState` scalar metadata spans `[0x20..0x68)` and `[0x51f068..0x520178)`, disjoint from
-    // `isn_secret` (`[0x00..0x20)`) and `tls` (`[0x68..0x516c68)`).
+    // `NetState` scalar metadata spans `[0x20..0x68)` and `[0x51f868..0x520978)`, disjoint from
+    // `isn_secret` (`[0x00..0x20)`) and `tls` (`[0x68..0x517468)`).
     assert!(
         offset_of!(NetState, active_tx_slot) >= 0x20 && offset_of!(NetState, active_tx_slot) < 0x68
     );
-    assert!(offset_of!(NetState, mac) >= 0x51f068);
-    assert!(offset_of!(NetState, ip) >= 0x51f068);
-    assert!(offset_of!(NetState, router_mac) >= 0x51f068);
-    assert!(offset_of!(NetState, ip_id) >= 0x51f068);
-    assert!(offset_of!(NetState, ipv6) >= 0x51f068);
-    assert!(offset_of!(NetState, conn_meta) == 0x51f148);
-    assert!(offset_of!(NetState, last_tx_meta) == 0x520170);
+    assert!(offset_of!(NetState, mac) >= 0x51f868);
+    assert!(offset_of!(NetState, ip) >= 0x51f868);
+    assert!(offset_of!(NetState, router_mac) >= 0x51f868);
+    assert!(offset_of!(NetState, ip_id) >= 0x51f868);
+    assert!(offset_of!(NetState, ipv6) >= 0x51f868);
+    assert!(offset_of!(NetState, conn_meta) == 0x51f948);
+    assert!(offset_of!(NetState, last_tx_meta) == 0x520970);
     assert!(size_of::<uws_net::Ipv6NetState>() == 0xa8);
 
     assert!(offset_of!(TlsTcpConn, rx_buf) == 0x00);

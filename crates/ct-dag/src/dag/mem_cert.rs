@@ -567,87 +567,94 @@ impl ProofCtx {
                 }
                 // General multi-byte dynamic offset: `wb_add_node = AluVal(Add, W64, off_node, Const(wb))`
                 let wb_add_node = dag.alu_val(Width::W64, AluOp::Add, off_node, wb_n);
-                let bound_step_opt =
-                    self.prove_ule(dag, wb_add_node, reg_spec.len_node)
-                        .or_else(|| {
-                            // Reassociate `Add(Add(sd, Add(rel, AddrVal(ix, d))), wb)` -> `Add(sd, Add(rel, AddrVal(ix, d + wb)))`
-                            // (e.g. `movzwl 0x10(%r8, %rcx, 1)` inside displaced `eth.payload` slice where `rcx + 18 <= ip_len`).
+                let bound_step_opt = self
+                    .prove_ule(dag, wb_add_node, reg_spec.len_node)
+                    .or_else(|| {
+                        self.try_prove_ule_reassoc_disp(
+                            dag,
+                            off_node,
+                            wb,
+                            wb_add_node,
+                            reg_spec.len_node,
+                        )
+                    })
+                    .or_else(|| {
+                        // Reassociate `Add(Add(sd, Add(rel, AddrVal(ix, d))), wb)` -> `Add(sd, Add(rel, AddrVal(ix, d + wb)))`
+                        // (e.g. `movzwl 0x10(%r8, %rcx, 1)` inside displaced `eth.payload` slice where `rcx + 18 <= ip_len`).
+                        if let Some(SymNode::AluVal {
+                            bin_op: AluOp::Add,
+                            w: Width::W64,
+                            a: sd_n,
+                            b: inner,
+                            cf_in: AbsFlagPub::Const(false),
+                        }) = dag.nodes.get(off_node as usize).copied()
+                        {
                             if let Some(SymNode::AluVal {
                                 bin_op: AluOp::Add,
                                 w: Width::W64,
-                                a: sd_n,
-                                b: inner,
+                                a: rel,
+                                b: ix_d,
                                 cf_in: AbsFlagPub::Const(false),
-                            }) = dag.nodes.get(off_node as usize).copied()
+                            }) = dag.nodes.get(inner as usize).copied()
                             {
-                                if let Some(SymNode::AluVal {
-                                    bin_op: AluOp::Add,
-                                    w: Width::W64,
-                                    a: rel,
-                                    b: ix_d,
-                                    cf_in: AbsFlagPub::Const(false),
-                                }) = dag.nodes.get(inner as usize).copied()
-                                {
-                                    let (ix_base, d0) = dag.as_base_plus_disp(ix_d);
-                                    if d0 < (1u64 << 32) {
-                                        let ix_dw = dag.addr_offset(ix_base, d0.wrapping_add(wb));
-                                        // Warm up leaf `Ule(ix_dw, y)` for every `Ule(rel + y, K)` fact so the
-                                        // relational sum tactic can pair `rel + ix_dw <= rel + y <= K`
-                                        // (e.g. `parse_dns_a_response @ 0x14000ffd8`: `y = ip_len`).
-                                        let ys: Vec<u16> = self
-                                            .ule_indices
-                                            .iter()
-                                            .filter_map(|&i| match self.steps[i as usize].out {
-                                                Constraint::Ule { a: s, .. } => {
-                                                    match dag.nodes.get(s as usize).copied() {
-                                                        Some(SymNode::AluVal {
-                                                            bin_op: AluOp::Add,
-                                                            w: Width::W64,
-                                                            a: sa,
-                                                            b: sb,
-                                                            cf_in: AbsFlagPub::Const(false),
-                                                        }) if sa == rel && sb != ix_d => Some(sb),
-                                                        _ => None,
-                                                    }
+                                let (ix_base, d0) = dag.as_base_plus_disp(ix_d);
+                                if d0 < (1u64 << 32) {
+                                    let ix_dw = dag.addr_offset(ix_base, d0.wrapping_add(wb));
+                                    // Warm up leaf `Ule(ix_dw, y)` for every `Ule(rel + y, K)` fact so the
+                                    // relational sum tactic can pair `rel + ix_dw <= rel + y <= K`
+                                    // (e.g. `parse_dns_a_response @ 0x14000ffd8`: `y = ip_len`).
+                                    let ys: Vec<u16> = self
+                                        .ule_indices
+                                        .iter()
+                                        .filter_map(|&i| match self.steps[i as usize].out {
+                                            Constraint::Ule { a: s, .. } => {
+                                                match dag.nodes.get(s as usize).copied() {
+                                                    Some(SymNode::AluVal {
+                                                        bin_op: AluOp::Add,
+                                                        w: Width::W64,
+                                                        a: sa,
+                                                        b: sb,
+                                                        cf_in: AbsFlagPub::Const(false),
+                                                    }) if sa == rel && sb != ix_d => Some(sb),
+                                                    _ => None,
                                                 }
-                                                _ => None,
-                                            })
-                                            .take(8)
-                                            .collect();
-                                        for y in ys {
-                                            let (s_w, n_w) = (self.steps.len(), dag.nodes.len());
-                                            if self.prove_ule(dag, ix_dw, y).is_none() {
-                                                self.rollback_to(dag, s_w, n_w);
                                             }
+                                            _ => None,
+                                        })
+                                        .take(8)
+                                        .collect();
+                                    for y in ys {
+                                        let (s_w, n_w) = (self.steps.len(), dag.nodes.len());
+                                        if self.prove_ule(dag, ix_dw, y).is_none() {
+                                            self.rollback_to(dag, s_w, n_w);
                                         }
-                                        let rel_dw =
-                                            dag.alu_val(Width::W64, AluOp::Add, rel, ix_dw);
-                                        let shifted =
-                                            dag.alu_val(Width::W64, AluOp::Add, sd_n, rel_dw);
-                                        if let Some(u_sh) =
-                                            self.prove_ule(dag, shifted, reg_spec.len_node)
+                                    }
+                                    let rel_dw = dag.alu_val(Width::W64, AluOp::Add, rel, ix_dw);
+                                    let shifted = dag.alu_val(Width::W64, AluOp::Add, sd_n, rel_dw);
+                                    if let Some(u_sh) =
+                                        self.prove_ule(dag, shifted, reg_spec.len_node)
+                                    {
+                                        if let Some(eq_sh) =
+                                            self.prove_eq(dag, shifted, wb_add_node)
                                         {
-                                            if let Some(eq_sh) =
-                                                self.prove_eq(dag, shifted, wb_add_node)
-                                            {
-                                                return self.try_emit(
-                                                    dag,
-                                                    Constraint::Ule {
-                                                        a: wb_add_node,
-                                                        b: reg_spec.len_node,
-                                                    },
-                                                    ProofRule::SubstConstraint {
-                                                        c_idx: u_sh,
-                                                        eq_idx: eq_sh,
-                                                    },
-                                                );
-                                            }
+                                            return self.try_emit(
+                                                dag,
+                                                Constraint::Ule {
+                                                    a: wb_add_node,
+                                                    b: reg_spec.len_node,
+                                                },
+                                                ProofRule::SubstConstraint {
+                                                    c_idx: u_sh,
+                                                    eq_idx: eq_sh,
+                                                },
+                                            );
                                         }
                                     }
                                 }
                             }
-                            None
-                        });
+                        }
+                        None
+                    });
                 let Some(bound_step) = bound_step_opt else {
                     if std::env::var("M2_DIAG_MEM").ok().is_some_and(|v| {
                         v.parse::<u64>()
@@ -1417,6 +1424,22 @@ impl ProofCtx {
                         }
                     } else {
                         out.push(dag.addr_val(None, Some(ix), scale, tot_disp, u64::MAX));
+                    }
+                }
+                if let (Some(cb), Some(cbase)) = (dag.const_of(b), dag.const_of(base)) {
+                    if cb >= cbase {
+                        if let Some(tot_disp) = (cb - cbase).checked_add(disp) {
+                            let cand = if scale == 1 && tot_disp == 0 {
+                                ix
+                            } else if scale == 1 {
+                                dag.addr_offset(ix, tot_disp)
+                            } else {
+                                dag.addr_val(None, Some(ix), scale, tot_disp, u64::MAX)
+                            };
+                            if !out.contains(&cand) {
+                                out.push(cand);
+                            }
+                        }
                     }
                 }
                 if let Some((x, y)) = sum_pair_of(dag, b) {
@@ -2264,5 +2287,251 @@ impl ProofCtx {
             out.push(sub_off);
         }
         out
+    }
+
+    /// Build a validated `MemAccessCert` for a vector access of `n` bytes (`1 <= n <= 32`).
+    #[allow(clippy::too_many_arguments)]
+    /// Prove `Ule(Add(off_node, wb), len_node)` by folding a constant displacement on either:
+    /// - 1-level: `Add(AddrVal(b, d0), wb)` / `Add(Add(b, d0), wb)` -> `Add(b, d0 + wb)`
+    /// - 2-level: `Add(Add(rel, AddrVal(ix, d0)), wb)` -> `Add(rel, AddrVal(ix, d0 + wb))`
+    ///   (e.g. unrolled SIMD loads `[r9 + 16]` after a preceding loop where `r9 = pt + (k8*512 + (k1*64 + 512))`).
+    fn try_prove_ule_reassoc_disp(
+        &mut self,
+        dag: &mut SymDag,
+        off_node: u16,
+        wb: u64,
+        wb_add_node: u16,
+        len_node: u16,
+    ) -> Option<u16> {
+        let (off_base, d0) = dag.as_base_plus_disp(off_node);
+        if off_base != off_node && d0 > 0 && d0 < (1u64 << 32) {
+            if let Some(d_sum) = d0.checked_add(wb) {
+                let (s_f, n_f) = (self.steps.len(), dag.nodes.len());
+                let c_sum = dag.const_u64(d_sum);
+                let flat = dag.alu_val(Width::W64, AluOp::Add, off_base, c_sum);
+                if let Some(u_flat) = self.prove_ule(dag, flat, len_node) {
+                    if let Some(eq_flat) = self.prove_eq(dag, flat, wb_add_node) {
+                        if let Some(st) = self.try_emit(
+                            dag,
+                            Constraint::Ule {
+                                a: wb_add_node,
+                                b: len_node,
+                            },
+                            ProofRule::SubstConstraint {
+                                c_idx: u_flat,
+                                eq_idx: eq_flat,
+                            },
+                        ) {
+                            return Some(st);
+                        }
+                    }
+                }
+                self.rollback_to(dag, s_f, n_f);
+            }
+        }
+        if let Some(SymNode::AddrVal {
+            base: None,
+            index: Some(ix),
+            scale,
+            disp: d0,
+            mask: u64::MAX,
+        }) = dag.nodes.get(off_node as usize).copied()
+        {
+            if scale >= 2 && d0 < (1u64 << 32) {
+                if let Some(d_sum) = d0.checked_add(wb) {
+                    let (s_f, n_f) = (self.steps.len(), dag.nodes.len());
+                    let flat = dag.addr_val(None, Some(ix), scale, d_sum, u64::MAX);
+                    if let Some(u_flat) = self.prove_ule(dag, flat, len_node) {
+                        if let Some(eq_flat) = self.prove_eq(dag, flat, wb_add_node) {
+                            if let Some(st) = self.try_emit(
+                                dag,
+                                Constraint::Ule {
+                                    a: wb_add_node,
+                                    b: len_node,
+                                },
+                                ProofRule::SubstConstraint {
+                                    c_idx: u_flat,
+                                    eq_idx: eq_flat,
+                                },
+                            ) {
+                                return Some(st);
+                            }
+                        }
+                    }
+                    self.rollback_to(dag, s_f, n_f);
+                }
+            }
+        }
+        if let Some(SymNode::AluVal {
+            bin_op: AluOp::Add,
+            w: Width::W64,
+            a: rel,
+            b: ix_d,
+            cf_in: AbsFlagPub::Const(false),
+        }) = dag.nodes.get(off_node as usize).copied()
+        {
+            let (ix_base, d0) = dag.as_base_plus_disp(ix_d);
+            if ix_base != ix_d && d0 > 0 && d0 < (1u64 << 32) {
+                if let Some(d_sum) = d0.checked_add(wb) {
+                    let (s_f, n_f) = (self.steps.len(), dag.nodes.len());
+                    let ix_dw = dag.addr_offset(ix_base, d_sum);
+                    let shifted = dag.alu_val(Width::W64, AluOp::Add, rel, ix_dw);
+                    if let Some(u_sh) = self.prove_ule(dag, shifted, len_node) {
+                        if let Some(eq_sh) = self.prove_eq(dag, shifted, wb_add_node) {
+                            if let Some(st) = self.try_emit(
+                                dag,
+                                Constraint::Ule {
+                                    a: wb_add_node,
+                                    b: len_node,
+                                },
+                                ProofRule::SubstConstraint {
+                                    c_idx: u_sh,
+                                    eq_idx: eq_sh,
+                                },
+                            ) {
+                                return Some(st);
+                            }
+                        }
+                    }
+                    self.rollback_to(dag, s_f, n_f);
+                    // Also try splitting `d_sum = c_sub + rem` whenever a `Sub(y, c_sub)` bound
+                    // exists (e.g. a loop tail following a `c_sub`-stride loop: `512 + (k1*64 + rem)`).
+                    let mut c_subs: Vec<u64> = Vec::new();
+                    for nd in &dag.nodes {
+                        let cs = match *nd {
+                            SymNode::AluVal {
+                                bin_op: AluOp::Sub,
+                                w: Width::W64,
+                                b,
+                                cf_in: AbsFlagPub::Const(false),
+                                ..
+                            } => dag.const_of(b),
+                            _ => None,
+                        };
+                        if let Some(c) = cs {
+                            if c > 0 && c <= d_sum && d_sum - c > 0 && !c_subs.contains(&c) {
+                                c_subs.push(c);
+                                if c_subs.len() >= 4 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    for c_sub in c_subs {
+                        let (s_c, n_c) = (self.steps.len(), dag.nodes.len());
+                        let rem = d_sum - c_sub;
+                        let c_sub_n = dag.const_u64(c_sub);
+                        let rem_n = dag.const_u64(rem);
+                        let ix_rem = dag.alu_val(Width::W64, AluOp::Add, ix_base, rem_n);
+                        let inner = dag.alu_val(Width::W64, AluOp::Add, c_sub_n, ix_rem);
+                        let shifted = dag.alu_val(Width::W64, AluOp::Add, rel, inner);
+                        if let Some(u_sh) = self.prove_ule(dag, shifted, len_node) {
+                            if let Some(eq_sh) = self.prove_eq(dag, shifted, wb_add_node) {
+                                if let Some(st) = self.try_emit(
+                                    dag,
+                                    Constraint::Ule {
+                                        a: wb_add_node,
+                                        b: len_node,
+                                    },
+                                    ProofRule::SubstConstraint {
+                                        c_idx: u_sh,
+                                        eq_idx: eq_sh,
+                                    },
+                                ) {
+                                    return Some(st);
+                                }
+                            }
+                        }
+                        self.rollback_to(dag, s_c, n_c);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn prove_vec_mem_access(
+        &mut self,
+        dag: &mut SymDag,
+        regions: &[MemRegionSpec],
+        rdata_base: u64,
+        rdata: &[u8],
+        regs: &[AbsByte; 128],
+        addr: MemAddr,
+        fallthrough: u64,
+        n: u64,
+        is_load: bool,
+    ) -> Option<MemAccessCert> {
+        let base_w = match n {
+            1 => Width::W8,
+            2 => Width::W16,
+            4 => Width::W32,
+            8 | 16 | 32 => Width::W64,
+            _ => return None,
+        };
+        let mut mc = self.prove_mem_access(
+            dag,
+            regions,
+            rdata_base,
+            rdata,
+            regs,
+            addr,
+            fallthrough,
+            base_w,
+            is_load,
+        )?;
+        if n <= 8 {
+            return Some(mc);
+        }
+        let reg_spec = regions.get(mc.region_idx as usize)?;
+        let wb_n = dag.const_u64(n);
+        if let Some(c_off) = mc.const_off {
+            mc.wb_add_node = dag.const_u64((c_off as u64).checked_add(n)?);
+            mc.no_ovf_step = None;
+            mc.bound_step = if dag.const_of(reg_spec.len_node).is_some() {
+                None
+            } else {
+                self.prove_ule(dag, mc.wb_add_node, reg_spec.len_node)
+            };
+        } else {
+            let wb_add_node = dag.alu_val(Width::W64, AluOp::Add, mc.off_node, wb_n);
+            mc.wb_add_node = wb_add_node;
+            mc.no_ovf_step = self.prove_no_overflow_add(dag, mc.off_node, wb_n);
+            mc.bound_step = self
+                .prove_ule(dag, wb_add_node, reg_spec.len_node)
+                .or_else(|| {
+                    self.try_prove_ule_reassoc_disp(
+                        dag,
+                        mc.off_node,
+                        n,
+                        wb_add_node,
+                        reg_spec.len_node,
+                    )
+                });
+        }
+        mc.load_pub_node = None;
+        mc.sub_range = None;
+        if check_mem_addr_is_node(
+            &dag.nodes,
+            dag.num_vars,
+            &self.steps,
+            regs,
+            addr,
+            fallthrough,
+            &mc,
+        ) && uws_x86_ct::symbolic::step::mem::check_mem_access_in_bounds_n(
+            &dag.nodes,
+            dag.num_vars,
+            regions,
+            rdata_base,
+            rdata,
+            &self.steps,
+            n,
+            &mc,
+        ) {
+            Some(mc)
+        } else {
+            None
+        }
     }
 }

@@ -162,7 +162,7 @@ pub(super) fn try_synthesize_rep_strided_copy(
         return None;
     }
     if cur_ovs.iter().any(|ov| {
-        matches!(ov.val, AbsByte::Param(_))
+        matches!(ov.val, AbsByte::Param(_) | AbsByte::CallerXmm(_))
             && (ov.region_idx == src_ridx
                 || cur_prs.iter().any(|pr| pr.region_idx == ov.region_idx))
     }) {

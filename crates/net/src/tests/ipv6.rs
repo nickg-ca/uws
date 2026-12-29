@@ -104,10 +104,14 @@ fn test_dual_stack_struct_layouts() {
     assert_eq!(offset_of!(TlsTcpConn, origin_verify_token_buf), 0x9f08);
     assert_eq!(offset_of!(TlsTcpConn, keys), 0x9f48);
 
-    assert_eq!(size_of::<TlsTcpConn>(), 0xa2d8);
+    assert_eq!(size_of::<TlsTcpConn>(), 0xa2e8);
     assert_eq!(offset_of!(TlsTcpConn, peer_ip6), 0xa2b0);
     assert_eq!(offset_of!(TlsTcpConn, local_ip6), 0xa2c0);
     assert_eq!(offset_of!(TlsTcpConn, peer_is_ipv6), 0xa2d0);
+    assert_eq!(offset_of!(TlsTcpConn, peer_wscale), 0xa2d8);
+    assert_eq!(offset_of!(TlsTcpConn, cwnd), 0xa2dc);
+    assert_eq!(offset_of!(TlsTcpConn, ssthresh), 0xa2e0);
+    assert_eq!(offset_of!(TlsTcpConn, cwnd_cnt), 0xa2e4);
 
     assert_eq!(size_of::<TcpConn>(), 0x4200);
     assert_eq!(offset_of!(TcpConn, rx_buf), 0x00);
@@ -118,26 +122,26 @@ fn test_dual_stack_struct_layouts() {
 
     assert_eq!(size_of::<Ipv6NetState>(), 0xa8);
 
-    assert_eq!(size_of::<NetState>(), 0x520178);
+    assert_eq!(size_of::<NetState>(), 0x520978);
     assert_eq!(offset_of!(NetState, isn_secret), 0x00);
     assert_eq!(offset_of!(NetState, active_tx_slot), 0x20);
     assert_eq!(offset_of!(NetState, tls), 0x68);
-    assert_eq!(offset_of!(NetState, tcp0), 0x516c68);
-    assert_eq!(offset_of!(NetState, tcp1), 0x51ae68);
-    assert_eq!(offset_of!(NetState, xid), 0x51f068);
-    assert_eq!(offset_of!(NetState, ip_id), 0x51f076);
-    assert_eq!(offset_of!(NetState, mac), 0x51f07c);
-    assert_eq!(offset_of!(NetState, router_mac), 0x51f082);
-    assert_eq!(offset_of!(NetState, conn_meta), 0x51f148);
-    assert_eq!(offset_of!(NetState, active_lo), 0x520148);
-    assert_eq!(offset_of!(NetState, active_hi), 0x520150);
-    assert_eq!(offset_of!(NetState, tx_pending_lo), 0x520158);
-    assert_eq!(offset_of!(NetState, tx_pending_hi), 0x520160);
-    assert_eq!(offset_of!(NetState, tx_rr_quantum), 0x520168);
-    assert_eq!(offset_of!(NetState, tx_offload_flags), 0x520169);
-    assert_eq!(offset_of!(NetState, last_tx_meta), 0x520170);
-    assert_eq!(offset_of!(NetState, ip), 0x51f088);
-    assert_eq!(offset_of!(NetState, ipv6), 0x51f0a0);
+    assert_eq!(offset_of!(NetState, tcp0), 0x517468);
+    assert_eq!(offset_of!(NetState, tcp1), 0x51b668);
+    assert_eq!(offset_of!(NetState, xid), 0x51f868);
+    assert_eq!(offset_of!(NetState, ip_id), 0x51f876);
+    assert_eq!(offset_of!(NetState, mac), 0x51f87c);
+    assert_eq!(offset_of!(NetState, router_mac), 0x51f882);
+    assert_eq!(offset_of!(NetState, conn_meta), 0x51f948);
+    assert_eq!(offset_of!(NetState, active_lo), 0x520948);
+    assert_eq!(offset_of!(NetState, active_hi), 0x520950);
+    assert_eq!(offset_of!(NetState, tx_pending_lo), 0x520958);
+    assert_eq!(offset_of!(NetState, tx_pending_hi), 0x520960);
+    assert_eq!(offset_of!(NetState, tx_rr_quantum), 0x520968);
+    assert_eq!(offset_of!(NetState, tx_offload_flags), 0x520969);
+    assert_eq!(offset_of!(NetState, last_tx_meta), 0x520970);
+    assert_eq!(offset_of!(NetState, ip), 0x51f888);
+    assert_eq!(offset_of!(NetState, ipv6), 0x51f8a0);
     assert_eq!(size_of::<TlsTcpConn>() % 8, 0);
     assert_eq!(size_of::<TcpConn>() % 8, 0);
     assert_eq!(size_of::<Ipv6NetState>() % 8, 0);
@@ -477,7 +481,9 @@ fn test_syn_cookie_v6_and_pool_isolation() {
         let secret = [0x42u8; 32];
         net.set_isn_secret(secret);
         net.set_syn_cookie_epoch(10);
-        let c1 = compute_syn_cookie_v6(&secret, &PEER_GUA, 54321, &MY_GUA, HTTPS_PORT, 1000, 10);
+        let d6 = encode_syn_cookie_data6(TCP_MSS as u16, Some(7), true);
+        let c1 =
+            compute_syn_cookie_v6(&secret, &PEER_GUA, 54321, &MY_GUA, HTTPS_PORT, 1000, 10, d6);
         assert!(verify_syn_cookie_v6(
             &secret, &PEER_GUA, 54321, &MY_GUA, HTTPS_PORT, 1000, c1, 10
         ));
@@ -487,6 +493,20 @@ fn test_syn_cookie_v6_and_pool_isolation() {
         assert!(!verify_syn_cookie_v6(
             &secret, &PEER_GUA, 54321, &MY_GUA, HTTPS_PORT, 1000, c1, 12
         ));
+        assert_eq!(
+            decode_syn_cookie_data6((c1 & 0x3f) as u8, true),
+            (7, true, 1220)
+        );
+        // Tampering ANY bit in `data6` MUST fail MAC verification.
+        for bit in 0..6u32 {
+            let tampered = c1 ^ (1u32 << bit);
+            assert!(
+                !verify_syn_cookie_v6(
+                    &secret, &PEER_GUA, 54321, &MY_GUA, HTTPS_PORT, 1000, tampered, 10
+                ),
+                "tampered IPv6 data6 bit {bit} must be rejected"
+            );
+        }
 
         // Family isolation + /64 fair-share handshake limit (16 slots)
         for i in 0..16usize {
