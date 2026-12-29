@@ -348,14 +348,14 @@ pub fn classify_caller_ptr(
     regions: &[MemRegionSpec],
     n: u16,
 ) -> Option<(u8, Option<u32>, Option<u16>)> {
-    let mut probe_dag = dag.clone();
-    let mut probe_ctx = ctx.clone();
+    let s0 = ctx.steps.len();
+    let n0 = dag.nodes.len();
     let mut visited: Vec<u16> = Vec::new();
-    let res =
-        classify_caller_ptr_depth(&mut probe_dag, &mut probe_ctx, regions, n, 4, &mut visited)?;
-    *dag = probe_dag;
-    *ctx = probe_ctx;
-    Some(res)
+    let res = classify_caller_ptr_depth(dag, ctx, regions, n, 4, &mut visited);
+    if res.is_none() {
+        ctx.rollback_to(dag, s0, n0);
+    }
+    res
 }
 
 /// Returns whether a constant-base caller region referenced by a callee pointer argument should be

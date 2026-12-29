@@ -10,20 +10,14 @@ impl ProofCtx {
             return (node, None);
         }
         let _g = prof::Guard::new(&prof::NORM_NS, &prof::NORM_CNT);
-        let idx = node as usize;
-        if let Some(&(g, canon, eq_opt)) = self.norm_cache.get(idx) {
-            if g == self.norm_cache_gen {
-                return (canon, eq_opt);
-            }
-        }
-        if idx >= self.norm_cache.len() {
-            self.norm_cache.resize(idx + 1, (0, 0, None));
+        if let Some(hit) = self.norm_cache_get(node) {
+            return hit;
         }
         // Insert identity sentinel first so any self-referential rewrite terminates cleanly.
-        self.norm_cache[idx] = (self.norm_cache_gen, node, None);
+        self.norm_cache_set(node, node, None);
         let res = self.normalize_node_uncached(dag, node);
-        if idx < self.norm_cache.len() {
-            self.norm_cache[idx] = (self.norm_cache_gen, res.0, res.1);
+        if (node as usize) < self.norm_cache.len() {
+            self.norm_cache_set(node, res.0, res.1);
         }
         res
     }

@@ -1215,7 +1215,8 @@ impl<'a> BundleBuilder<'a> {
             ));
         }
 
-        let mut dag = SymDag::from_nodes(slots[b_idx].num_vars, slots[b_idx].entry_nodes.clone());
+        let mut dag =
+            SymDag::from_nodes(slots[b_idx].num_vars, (*slots[b_idx].entry_nodes).clone());
         let assumptions = slots[b_idx].assumptions.clone();
         // NOTE: Do NOT call `ctx.set_rdata(...)` in M2 mode — frozen
         // `crates/x86-ct/src/m2.rs::check_m2_block_exec` invokes `check_proof_steps` (without

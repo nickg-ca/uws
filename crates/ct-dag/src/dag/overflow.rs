@@ -17,10 +17,8 @@ impl ProofCtx {
     ) -> Option<u16> {
         let key = (4u8, a, b);
         let d = depth;
-        if let Some(&(ep, fd)) = self.fail_cache.get(&key) {
-            if ep == self.fail_epoch() && d <= fd {
-                return None;
-            }
+        if self.fail_cache_hit(key, d) {
+            return None;
         }
         let n0 = dag.nodes.len();
         let s0 = self.steps.len();
@@ -29,7 +27,7 @@ impl ProofCtx {
             if self.active_goals.is_empty() && (self.steps.len() > s0 || dag.nodes.len() > n0) {
                 self.rollback_to(dag, s0, n0);
             }
-            self.fail_cache.insert(key, (self.fail_epoch(), d));
+            self.fail_cache_insert(key, d);
         }
         res
     }

@@ -10,9 +10,44 @@ use super::{
 };
 use std::collections::HashSet;
 use uws_ct_dag::dag::{
-    ProofCtx, REG_RSP, SymDag, abs_word_from_node, lookup_override_local, raw_word_node_w32,
-    raw_word_node_w64, raw_word_node_w64_from_word, write_reg_local,
+    FxHashMap, ProofCtx, REG_RSP, SymDag, abs_word_from_node, lookup_override_local,
+    raw_word_node_w32, raw_word_node_w64, raw_word_node_w64_from_word, write_reg_local,
 };
+
+#[inline]
+fn build_override_map(ovs: &[TrackedMemByte]) -> FxHashMap<(u8, u32), AbsByte> {
+    let mut map = FxHashMap::with_capacity_and_hasher(ovs.len(), Default::default());
+    for ov in ovs {
+        map.insert((ov.region_idx, ov.off), ov.val);
+    }
+    map
+}
+
+#[inline]
+fn lookup_override_abs_fast(
+    ovs: &[TrackedMemByte],
+    map: Option<&FxHashMap<(u8, u32), AbsByte>>,
+    r_idx: u8,
+    off: u32,
+) -> AbsByte {
+    match map {
+        Some(m) => m.get(&(r_idx, off)).copied().unwrap_or(AbsByte::Secret),
+        None => lookup_override_abs_exec(ovs, ovs.len(), r_idx, off),
+    }
+}
+
+#[inline]
+fn lookup_override_opt_fast(
+    ovs: &[TrackedMemByte],
+    map: Option<&FxHashMap<(u8, u32), AbsByte>>,
+    r_idx: u8,
+    off: u32,
+) -> Option<AbsByte> {
+    match map {
+        Some(m) => m.get(&(r_idx, off)).copied(),
+        None => lookup_override_local(ovs, r_idx, off),
+    }
+}
 use uws_ct_dag::loops::HeaderVarKind;
 use uws_x86_ct::isa::model::{AluOp, Width};
 use uws_x86_ct::symbolic::domain::{
@@ -1162,6 +1197,9 @@ fn infer_slot_var_subst_prefix(
         // Pass A: bind against symbolic `PubExpr` sources first (skipping dead/killed GPRs)
         // so live symbolic stack/register variables take priority over stale constants.
         // Pass B: fall back to concrete `Const` sources for any still-unbound local vars.
+        let slot_ov_map =
+            (slot.entry_overrides.len() >= 12).then(|| build_override_map(&slot.entry_overrides));
+        let dest_ov_map = (dest_ovs.len() >= 12).then(|| build_override_map(dest_ovs));
         for &allow_const_src in &[false, true] {
             for r in 0..16usize {
                 if r == (REG_RSP as usize) || killed_regs[r] {
@@ -1189,11 +1227,12 @@ fn infer_slot_var_subst_prefix(
                 let mut src_b = [AbsByte::Secret; 8];
                 slot_b[0] = ov.val;
                 src_b[0] =
-                    lookup_override_abs_exec(dest_ovs, dest_ovs.len(), ov.region_idx, ov.off);
+                    lookup_override_abs_fast(dest_ovs, dest_ov_map.as_ref(), ov.region_idx, ov.off);
                 let mut nb = 1usize;
                 while nb < 8 {
-                    let sb = lookup_override_local(
+                    let sb = lookup_override_opt_fast(
                         &slot.entry_overrides,
+                        slot_ov_map.as_ref(),
                         ov.region_idx,
                         ov.off + (nb as u32),
                     )
@@ -1207,9 +1246,9 @@ fn infer_slot_var_subst_prefix(
                         break;
                     }
                     slot_b[nb] = sb;
-                    src_b[nb] = lookup_override_abs_exec(
+                    src_b[nb] = lookup_override_abs_fast(
                         dest_ovs,
-                        dest_ovs.len(),
+                        dest_ov_map.as_ref(),
                         ov.region_idx,
                         ov.off + (nb as u32),
                     );
@@ -1912,11 +1951,12 @@ pub(super) fn synthesize_loop_latch_slot(
         edge_ctx.rollback_to(src_dag, s0, n0);
     }
 
+    let dest_ov_map = (dest_ovs.len() >= 12).then(|| build_override_map(dest_ovs));
     for ov in &latch_ovs {
         if matches!(ov.val, AbsByte::Secret) {
             continue;
         }
-        let sb = lookup_override_abs_exec(dest_ovs, dest_ovs.len(), ov.region_idx, ov.off);
+        let sb = lookup_override_abs_fast(dest_ovs, dest_ov_map.as_ref(), ov.region_idx, ov.off);
         let s0 = edge_ctx.steps.len();
         let n0 = src_dag.nodes.len();
         if prove_abs_byte_embed_subsumes(src_dag, edge_ctx, ov.val, &emb_map, sb).is_err() {
@@ -2129,7 +2169,7 @@ pub(super) fn synthesize_loop_latch_slot(
         outer_vars: h_slot.num_vars,
         header_vars: Vec::new(),
         entry_node_len,
-        entry_nodes: comp_nodes,
+        entry_nodes: std::rc::Rc::new(comp_nodes),
         assumptions: comp_assumps,
         entry_core: comp_core,
         entry_overrides: comp_ovs,
@@ -2313,7 +2353,7 @@ pub fn widen_header_slot(
         }
     }
     if dropped_const_stack_ov && !loop_written_rsp_disps.is_empty() {
-        let mut tmp_dag = SymDag::from_nodes(slot.num_vars, slot.entry_nodes.clone());
+        let mut tmp_dag = SymDag::from_nodes(slot.num_vars, (*slot.entry_nodes).clone());
         let rsp_off_opt =
             raw_word_node_w64(&mut tmp_dag, &slot.entry_core.regs, REG_RSP).and_then(|rsp_n| {
                 let base_n = regions.first()?.base_node;
@@ -2475,7 +2515,7 @@ pub fn widen_header_slot(
         is_outer_node[ni] = ok;
     }
 
-    let mut slot_dag = SymDag::from_nodes(slot.num_vars, slot.entry_nodes.clone());
+    let mut slot_dag = SymDag::from_nodes(slot.num_vars, (*slot.entry_nodes).clone());
     let mut new_core = slot.entry_core;
     let is_m2_pub_unk = regions
         .first()
@@ -3422,7 +3462,7 @@ pub fn widen_header_slot(
             &kept_prs,
         );
     slot.entry_node_len = comp_nodes.len() as u16;
-    slot.entry_nodes = comp_nodes;
+    slot.entry_nodes = std::rc::Rc::new(comp_nodes);
     slot.entry_core = comp_core;
     slot.entry_overrides = comp_ovs;
     slot.assumptions = comp_assumps;
@@ -3483,11 +3523,13 @@ pub(super) fn edge_can_subsume_fast(
     {
         return false;
     }
+    let src_ov_map = (dst.entry_overrides.len() >= 8 && src_ovs.len() >= 16)
+        .then(|| build_override_map(src_ovs));
     for ov in &dst.entry_overrides {
         if matches!(ov.val, AbsByte::Secret) {
             continue;
         }
-        let sb = lookup_override_abs_exec(src_ovs, src_ovs.len(), ov.region_idx, ov.off);
+        let sb = lookup_override_abs_fast(src_ovs, src_ov_map.as_ref(), ov.region_idx, ov.off);
         if !byte_ok(ov.val, sb) {
             return false;
         }
@@ -3621,9 +3663,11 @@ pub(super) fn build_edge_cert_to_slot(
         .map_err(|_| "if_flag mismatch".to_string())?,
     ];
 
+    let src_ov_map = (dst.entry_overrides.len() >= 12 && src_ovs.len() >= 12)
+        .then(|| build_override_map(src_ovs));
     let mut ov_eq_steps = Vec::with_capacity(dst.entry_overrides.len());
     for ov in &dst.entry_overrides {
-        let sb = lookup_override_abs_exec(src_ovs, src_ovs.len(), ov.region_idx, ov.off);
+        let sb = lookup_override_abs_fast(src_ovs, src_ov_map.as_ref(), ov.region_idx, ov.off);
         let st = prove_abs_byte_embed_subsumes(edge_dag, edge_ctx, ov.val, &node_map, sb)
             .map_err(|_| format!("override (r={}, off={}) mismatch", ov.region_idx, ov.off))?;
         ov_eq_steps.push(st);
@@ -3836,6 +3880,8 @@ pub fn plan_widen_slot_for_join_with_prune(
         }
     }
 
+    let dest_ov_map = (slot.entry_overrides.len() >= 12 && dest_ovs.len() >= 12)
+        .then(|| build_override_map(dest_ovs));
     let mut keep_ov = vec![true; slot.entry_overrides.len()];
     for (oi, ov) in slot.entry_overrides.iter().enumerate() {
         if dead_stack_rsp_off.is_some_and(|rsp_off| ov.region_idx == 0 && ov.off < rsp_off) {
@@ -3851,7 +3897,7 @@ pub fn plan_widen_slot_for_join_with_prune(
             changed = true;
             continue;
         }
-        let sb = lookup_override_abs_exec(dest_ovs, dest_ovs.len(), ov.region_idx, ov.off);
+        let sb = lookup_override_abs_fast(dest_ovs, dest_ov_map.as_ref(), ov.region_idx, ov.off);
         if prove_abs_byte_embed_subsumes(edge_dag, edge_ctx, ov.val, &node_map, sb).is_err() {
             keep_ov[oi] = false;
             changed = true;

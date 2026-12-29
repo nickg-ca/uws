@@ -71,6 +71,33 @@ impl Hasher for FxHasher {
 
 pub type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
+/// Bijective avalanche hasher for packed `u64` step keys (`tag | a<<8 | b<<24`).
+/// Unlike raw `FxHasher::write_u64`, ensures full bit dispersion in both low bits (`h1`)
+/// and high 7 bits (`h2`) of `hashbrown` SwissTable control bytes.
+#[derive(Default, Clone, Copy)]
+struct MixHasher(u64);
+
+impl Hasher for MixHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = FxHasher(self.0);
+        h.write(bytes);
+        self.0 = h.finish();
+    }
+    #[inline]
+    fn write_u64(&mut self, x: u64) {
+        let z = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let z = (z ^ (z >> 27)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        self.0 = z ^ (z >> 31);
+    }
+}
+
+type BinStepMap = HashMap<u64, u16, BuildHasherDefault<MixHasher>>;
+
 pub mod prof {
     use super::*;
     pub static TRY_EMIT_NS: AtomicU64 = AtomicU64::new(0);
@@ -524,11 +551,51 @@ impl Hash for SymNodeKey {
 
 /// Hash-consed symbolic expression DAG over `num_vars` universally quantified `u64` inputs.
 #[derive(Clone, Debug)]
+struct SymDagIndex {
+    synced_len: usize,
+    map: FxHashMap<SymNodeKey, u16>,
+    /// `rhs -> indices of SymNode::AluVal { bin_op: Sub, w: W64, b: rhs, cf_in: Const(false) }`
+    sub_w64_by_rhs: FxHashMap<u16, Vec<u16>>,
+}
+
+#[derive(Clone, Debug)]
 pub struct SymDag {
     pub num_vars: u16,
     pub nodes: Vec<SymNode>,
     /// O(1) hash-cons lookup table (`SymNodeKey -> first node index`), synchronized with `nodes`.
-    intern_map: std::cell::RefCell<(usize, FxHashMap<SymNodeKey, u16>)>,
+    intern_map: std::cell::RefCell<SymDagIndex>,
+}
+
+#[inline]
+fn record_node_aux(sub_w64_by_rhs: &mut FxHashMap<u16, Vec<u16>>, idx: u16, node: SymNode) {
+    if let SymNode::AluVal {
+        bin_op: AluOp::Sub,
+        w: Width::W64,
+        b: rhs,
+        cf_in: AbsFlagPub::Const(false),
+        ..
+    } = node
+    {
+        sub_w64_by_rhs.entry(rhs).or_default().push(idx);
+    }
+}
+
+#[inline]
+fn unrecord_node_aux(sub_w64_by_rhs: &mut FxHashMap<u16, Vec<u16>>, idx: u16, node: SymNode) {
+    if let SymNode::AluVal {
+        bin_op: AluOp::Sub,
+        w: Width::W64,
+        b: rhs,
+        cf_in: AbsFlagPub::Const(false),
+        ..
+    } = node
+    {
+        if let Some(v) = sub_w64_by_rhs.get_mut(&rhs) {
+            if v.last().copied() == Some(idx) {
+                v.pop();
+            }
+        }
+    }
 }
 
 impl SymDag {
@@ -544,7 +611,11 @@ impl SymDag {
         Self {
             num_vars,
             nodes,
-            intern_map: std::cell::RefCell::new((num_vars as usize, map)),
+            intern_map: std::cell::RefCell::new(SymDagIndex {
+                synced_len: num_vars as usize,
+                map,
+                sub_w64_by_rhs: FxHashMap::default(),
+            }),
         }
     }
 
@@ -554,34 +625,46 @@ impl SymDag {
             len.next_power_of_two().max(64),
             Default::default(),
         );
+        let mut sub_w64_by_rhs: FxHashMap<u16, Vec<u16>> = FxHashMap::default();
         for (idx, &n) in nodes.iter().enumerate() {
-            map.entry(SymNodeKey(n)).or_insert(idx as u16);
+            if *map.entry(SymNodeKey(n)).or_insert(idx as u16) == idx as u16 {
+                record_node_aux(&mut sub_w64_by_rhs, idx as u16, n);
+            }
         }
         Self {
             num_vars,
             nodes,
-            intern_map: std::cell::RefCell::new((len, map)),
+            intern_map: std::cell::RefCell::new(SymDagIndex {
+                synced_len: len,
+                map,
+                sub_w64_by_rhs,
+            }),
         }
     }
 
     #[inline]
-    fn sync_index(&self, st: &mut (usize, FxHashMap<SymNodeKey, u16>)) {
+    fn sync_index(&self, st: &mut SymDagIndex) {
         let cur = self.nodes.len();
-        if st.0 == cur {
+        if st.synced_len == cur {
             return;
         }
-        if st.0 < cur {
-            for idx in st.0..cur {
-                st.1.entry(SymNodeKey(self.nodes[idx]))
-                    .or_insert(idx as u16);
+        if st.synced_len < cur {
+            for idx in st.synced_len..cur {
+                let n = self.nodes[idx];
+                if *st.map.entry(SymNodeKey(n)).or_insert(idx as u16) == idx as u16 {
+                    record_node_aux(&mut st.sub_w64_by_rhs, idx as u16, n);
+                }
             }
-            st.0 = cur;
+            st.synced_len = cur;
         } else {
-            st.1.clear();
+            st.map.clear();
+            st.sub_w64_by_rhs.clear();
             for (idx, &n) in self.nodes.iter().enumerate() {
-                st.1.entry(SymNodeKey(n)).or_insert(idx as u16);
+                if *st.map.entry(SymNodeKey(n)).or_insert(idx as u16) == idx as u16 {
+                    record_node_aux(&mut st.sub_w64_by_rhs, idx as u16, n);
+                }
             }
-            st.0 = cur;
+            st.synced_len = cur;
         }
     }
 
@@ -592,14 +675,16 @@ impl SymDag {
             return;
         }
         let st = self.intern_map.get_mut();
-        if st.0 == cur {
-            for idx in saved_len..cur {
-                let k = SymNodeKey(self.nodes[idx]);
-                if st.1.get(&k).copied() == Some(idx as u16) {
-                    st.1.remove(&k);
+        if st.synced_len == cur {
+            for idx in (saved_len..cur).rev() {
+                let n = self.nodes[idx];
+                let k = SymNodeKey(n);
+                if st.map.get(&k).copied() == Some(idx as u16) {
+                    st.map.remove(&k);
+                    unrecord_node_aux(&mut st.sub_w64_by_rhs, idx as u16, n);
                 }
             }
-            st.0 = saved_len;
+            st.synced_len = saved_len;
         }
         self.nodes.truncate(saved_len);
     }
@@ -621,30 +706,56 @@ impl SymDag {
     pub fn find(&self, node: SymNode) -> Option<u16> {
         let mut st = self.intern_map.borrow_mut();
         self.sync_index(&mut st);
-        st.1.get(&SymNodeKey(node)).copied()
+        st.map.get(&SymNodeKey(node)).copied()
+    }
+
+    #[inline]
+    pub(super) fn collect_sub_w64_lhs_by_rhs(
+        &self,
+        rhs: u16,
+        exclude_lhs: u16,
+        out: &mut Vec<u16>,
+    ) {
+        let mut st = self.intern_map.borrow_mut();
+        self.sync_index(&mut st);
+        if let Some(indices) = st.sub_w64_by_rhs.get(&rhs) {
+            for &idx in indices {
+                if let Some(SymNode::AluVal { a: cand, .. }) = self.nodes.get(idx as usize).copied()
+                {
+                    if cand != exclude_lhs && !out.contains(&cand) {
+                        out.push(cand);
+                    }
+                }
+            }
+        }
     }
 
     #[inline]
     pub fn intern(&mut self, node: SymNode) -> u16 {
         let cur = self.nodes.len();
         let st = self.intern_map.get_mut();
-        if st.0 != cur {
-            if st.0 < cur {
-                for idx in st.0..cur {
-                    st.1.entry(SymNodeKey(self.nodes[idx]))
-                        .or_insert(idx as u16);
+        if st.synced_len != cur {
+            if st.synced_len < cur {
+                for idx in st.synced_len..cur {
+                    let n = self.nodes[idx];
+                    if *st.map.entry(SymNodeKey(n)).or_insert(idx as u16) == idx as u16 {
+                        record_node_aux(&mut st.sub_w64_by_rhs, idx as u16, n);
+                    }
                 }
-                st.0 = cur;
+                st.synced_len = cur;
             } else {
-                st.1.clear();
+                st.map.clear();
+                st.sub_w64_by_rhs.clear();
                 for (idx, &n) in self.nodes.iter().enumerate() {
-                    st.1.entry(SymNodeKey(n)).or_insert(idx as u16);
+                    if *st.map.entry(SymNodeKey(n)).or_insert(idx as u16) == idx as u16 {
+                        record_node_aux(&mut st.sub_w64_by_rhs, idx as u16, n);
+                    }
                 }
-                st.0 = cur;
+                st.synced_len = cur;
             }
         }
         let key = SymNodeKey(node);
-        if let Some(&idx) = st.1.get(&key) {
+        if let Some(&idx) = st.map.get(&key) {
             return idx;
         }
         let idx = u16::try_from(cur).expect("SymDag node count exceeded u16::MAX");
@@ -654,8 +765,9 @@ impl SymDag {
             self.num_vars
         );
         self.nodes.push(node);
-        st.1.insert(key, idx);
-        st.0 = cur + 1;
+        st.map.insert(key, idx);
+        record_node_aux(&mut st.sub_w64_by_rhs, idx, node);
+        st.synced_len = cur + 1;
         idx
     }
 
@@ -1373,19 +1485,27 @@ pub fn width_mask(w: Width) -> u64 {
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct StepKey(u8, u16, u16, u16, u16);
+struct StepKey(u64, u16);
+
+#[inline]
+fn pack_step_key(tag: u8, a: u16, b: u16, c: u16, d: u16) -> StepKey {
+    StepKey(
+        (tag as u64) | ((a as u64) << 8) | ((b as u64) << 24) | ((c as u64) << 40),
+        d,
+    )
+}
 
 #[inline]
 fn constraint_key(c: Constraint) -> StepKey {
     match c {
-        Constraint::Eq { a, b } => StepKey(0, a, b, 0, 0),
-        Constraint::Ule { a, b } => StepKey(1, a, b, 0, 0),
-        Constraint::Ult { a, b } => StepKey(2, a, b, 0, 0),
-        Constraint::Ne { a, b } => StepKey(3, a, b, 0, 0),
-        Constraint::NoOverflowAdd { a, b } => StepKey(4, a, b, 0, 0),
-        Constraint::RegionValid { base, len } => StepKey(5, base, len, 0, 0),
-        Constraint::Disjoint { b1, l1, b2, l2 } => StepKey(6, b1, l1, b2, l2),
-        Constraint::FlagEq { flag_node, val } => StepKey(7, flag_node, val as u16, 0, 0),
+        Constraint::Eq { a, b } => pack_step_key(0, a, b, 0, 0),
+        Constraint::Ule { a, b } => pack_step_key(1, a, b, 0, 0),
+        Constraint::Ult { a, b } => pack_step_key(2, a, b, 0, 0),
+        Constraint::Ne { a, b } => pack_step_key(3, a, b, 0, 0),
+        Constraint::NoOverflowAdd { a, b } => pack_step_key(4, a, b, 0, 0),
+        Constraint::RegionValid { base, len } => pack_step_key(5, base, len, 0, 0),
+        Constraint::Disjoint { b1, l1, b2, l2 } => pack_step_key(6, b1, l1, b2, l2),
+        Constraint::FlagEq { flag_node, val } => pack_step_key(7, flag_node, val as u16, 0, 0),
         Constraint::DivValid {
             signed,
             w,
@@ -1399,32 +1519,60 @@ fn constraint_key(c: Constraint) -> StepKey {
                 Width::W32 => 2,
                 Width::W64 => 3,
             };
-            StepKey(8 + (wt * 2) + (signed as u8), lo, hi, div, 0)
+            pack_step_key(8 + (wt * 2) + (signed as u8), lo, hi, div, 0)
         }
     }
+}
+
+#[inline]
+fn slot_gen(gens: &[u32], idx: u16) -> u32 {
+    gens.get(idx as usize).copied().unwrap_or(0)
+}
+
+#[inline]
+fn constraint_bin_key(c: Constraint) -> Option<u64> {
+    let (tag, a, b) = match c {
+        Constraint::Eq { a, b } => (0u64, a, b),
+        Constraint::Ule { a, b } => (1u64, a, b),
+        Constraint::Ult { a, b } => (2u64, a, b),
+        Constraint::Ne { a, b } => (3u64, a, b),
+        Constraint::NoOverflowAdd { a, b } => (4u64, a, b),
+        Constraint::RegionValid { base, len } => (5u64, base, len),
+        Constraint::FlagEq { flag_node, val } => (7u64, flag_node, val as u16),
+        Constraint::Disjoint { .. } | Constraint::DivValid { .. } => return None,
+    };
+    Some(tag | ((a as u64) << 8) | ((b as u64) << 24))
 }
 
 #[derive(Clone, Debug)]
 pub struct ProofCtx {
     pub assumptions: Vec<Constraint>,
     pub steps: Vec<VerifiedStep>,
-    step_index: FxHashMap<StepKey, u16>,
+    bin_step_index: BinStepMap,
+    ext_step_index: FxHashMap<StepKey, u16>,
     ule_by_lhs: FxHashMap<u16, Vec<u16>>,
     ule_by_rhs: FxHashMap<u16, Vec<u16>>,
     ult_by_lhs: FxHashMap<u16, Vec<u16>>,
     ult_by_rhs: FxHashMap<u16, Vec<u16>>,
     eq_adj: FxHashMap<u16, Vec<(u16, u16, bool)>>,
+    ne_counts: FxHashMap<u16, u32>,
     ule_indices: Vec<u16>,
-    norm_cache: Vec<(u32, u16, Option<u16>)>,
+    /// `(norm_cache_gen, canon, eq_opt, canon_node_gen, eq_step_gen)`
+    norm_cache: Vec<(u32, u16, Option<u16>, u32, u32)>,
     norm_cache_gen: u32,
+    /// Per-node and per-step slot generations bumped on `rollback_to` so invalidation is O(delta).
+    node_gens: Vec<u32>,
+    node_gen_counter: u32,
+    step_gens: Vec<u32>,
+    step_gen_counter: u32,
     /// Incremented whenever new premises are imported or `saturate_from` derives new facts.
     /// Speculative helper steps emitted inside `prove_*` do NOT bump this epoch, so negative
     /// proof cache entries stay warm across recursive proof search instead of thrashing.
     sat_epoch: u32,
-    /// Negative cache: `(goal kind, a, b) -> ((assumptions.len(), sat_epoch), depth)` of the
-    /// last failed attempt. Affects only speed/completeness; every emitted step is still
-    /// checked by `check_single_proof_step`.
-    fail_cache: FxHashMap<(u8, u16, u16), ((usize, u32), u8)>,
+    /// Negative cache: `(goal kind, a, b) -> ((assumptions.len(), sat_epoch), depth, gen_a, gen_b)`.
+    /// Affects only speed/completeness; every emitted step is still checked by `check_single_proof_step`.
+    fail_cache: FxHashMap<(u8, u16, u16), ((usize, u32), u8, u32, u32)>,
+    fail_cache_gc_at: usize,
     /// Active recursive proof goals `(kind, a, b)` to avoid re-entrant cycles.
     active_goals: Vec<(u8, u16, u16)>,
     /// Epoch incremented only when `Ule`, `Ult`, or `Eq` steps are added/removed (or DAG truncated).
@@ -1445,17 +1593,24 @@ impl ProofCtx {
         Self {
             assumptions,
             steps: Vec::new(),
-            step_index: FxHashMap::default(),
+            bin_step_index: BinStepMap::default(),
+            ext_step_index: FxHashMap::default(),
             ule_by_lhs: FxHashMap::default(),
             ule_by_rhs: FxHashMap::default(),
             ult_by_lhs: FxHashMap::default(),
             ult_by_rhs: FxHashMap::default(),
             eq_adj: FxHashMap::default(),
+            ne_counts: FxHashMap::default(),
             ule_indices: Vec::new(),
             norm_cache: Vec::new(),
             norm_cache_gen: 1,
+            node_gens: Vec::new(),
+            node_gen_counter: 1,
+            step_gens: Vec::new(),
+            step_gen_counter: 1,
             sat_epoch: 0,
             fail_cache: FxHashMap::default(),
+            fail_cache_gc_at: 16_384,
             active_goals: Vec::new(),
             max_epoch: 1,
             max_cache: std::cell::RefCell::new(Vec::new()),
@@ -1473,17 +1628,24 @@ impl ProofCtx {
         let mut ctx = Self {
             assumptions,
             steps: Vec::with_capacity(steps.len()),
-            step_index: FxHashMap::with_capacity_and_hasher(steps.len(), Default::default()),
+            bin_step_index: BinStepMap::with_capacity_and_hasher(steps.len(), Default::default()),
+            ext_step_index: FxHashMap::default(),
             ule_by_lhs: FxHashMap::default(),
             ule_by_rhs: FxHashMap::default(),
             ult_by_lhs: FxHashMap::default(),
             ult_by_rhs: FxHashMap::default(),
             eq_adj: FxHashMap::default(),
+            ne_counts: FxHashMap::default(),
             ule_indices: Vec::new(),
             norm_cache: Vec::new(),
             norm_cache_gen: 1,
+            node_gens: Vec::new(),
+            node_gen_counter: 1,
+            step_gens: Vec::new(),
+            step_gen_counter: 1,
             sat_epoch: 0,
             fail_cache: FxHashMap::default(),
+            fail_cache_gc_at: 16_384,
             active_goals: Vec::new(),
             max_epoch: 1,
             max_cache: std::cell::RefCell::new(Vec::new()),
@@ -1499,6 +1661,63 @@ impl ProofCtx {
         ctx
     }
     #[inline]
+    pub(super) fn fail_cache_hit(&self, key: (u8, u16, u16), d: u8) -> bool {
+        if let Some(&(ep, fd, ga, gb)) = self.fail_cache.get(&key) {
+            if ep == self.fail_epoch()
+                && d <= fd
+                && ga == slot_gen(&self.node_gens, key.1)
+                && gb == slot_gen(&self.node_gens, key.2)
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[inline]
+    pub(super) fn fail_cache_insert(&mut self, key: (u8, u16, u16), d: u8) {
+        if self.fail_cache.len() > self.fail_cache_gc_at {
+            let ng = &self.node_gens;
+            let ep = self.fail_epoch();
+            self.fail_cache
+                .retain(|&(_, fa, fb), &mut (cep, _, ga, gb)| {
+                    cep == ep && ga == slot_gen(ng, fa) && gb == slot_gen(ng, fb)
+                });
+            self.fail_cache_gc_at = (self.fail_cache.len().saturating_mul(2)).max(16_384);
+        }
+        let ga = slot_gen(&self.node_gens, key.1);
+        let gb = slot_gen(&self.node_gens, key.2);
+        self.fail_cache.insert(key, (self.fail_epoch(), d, ga, gb));
+    }
+    #[inline]
+    pub(super) fn norm_cache_get(&self, node: u16) -> Option<(u16, Option<u16>)> {
+        let &(g, canon, eq_opt, cg, eg) = self.norm_cache.get(node as usize)?;
+        if g == self.norm_cache_gen
+            && cg == slot_gen(&self.node_gens, canon)
+            && match eq_opt {
+                Some(si) => eg == slot_gen(&self.step_gens, si),
+                None => true,
+            }
+        {
+            Some((canon, eq_opt))
+        } else {
+            None
+        }
+    }
+    #[inline]
+    pub(super) fn norm_cache_set(&mut self, node: u16, canon: u16, eq_opt: Option<u16>) {
+        let idx = node as usize;
+        if idx >= self.norm_cache.len() {
+            self.norm_cache.resize(idx + 1, (0, 0, None, 0, 0));
+        }
+        let cg = slot_gen(&self.node_gens, canon);
+        let eg = eq_opt.map_or(0, |si| slot_gen(&self.step_gens, si));
+        self.norm_cache[idx] = (self.norm_cache_gen, canon, eq_opt, cg, eg);
+    }
+    #[inline]
+    pub(super) fn has_ne_on(&self, node: u16) -> bool {
+        self.ne_counts.get(&node).copied().unwrap_or(0) > 0
+    }
+    #[inline]
     fn bump_max_epoch(&mut self) {
         self.max_epoch = self.max_epoch.wrapping_add(1);
         if self.max_epoch == 0 {
@@ -1508,7 +1727,13 @@ impl ProofCtx {
     }
     #[inline]
     fn index_step(&mut self, idx: u16, out: Constraint) {
-        self.step_index.entry(constraint_key(out)).or_insert(idx);
+        if let Some(bk) = constraint_bin_key(out) {
+            self.bin_step_index.entry(bk).or_insert(idx);
+        } else {
+            self.ext_step_index
+                .entry(constraint_key(out))
+                .or_insert(idx);
+        }
         match out {
             Constraint::Ule { a, b } => {
                 self.ule_by_lhs.entry(a).or_default().push(idx);
@@ -1525,6 +1750,12 @@ impl ProofCtx {
                 self.eq_adj.entry(a).or_default().push((b, idx, true));
                 self.eq_adj.entry(b).or_default().push((a, idx, false));
                 self.bump_max_epoch();
+            }
+            Constraint::Ne { a, b } => {
+                *self.ne_counts.entry(a).or_insert(0) += 1;
+                if b != a {
+                    *self.ne_counts.entry(b).or_insert(0) += 1;
+                }
             }
             _ => {}
         }
@@ -1548,13 +1779,22 @@ impl ProofCtx {
         if self.steps.len() <= saved_steps && dag.nodes.len() <= saved_nodes {
             return;
         }
+        let old_steps = self.steps.len();
+        let old_nodes = dag.nodes.len();
+        let steps_popped = old_steps > saved_steps;
         let mut order_or_eq_popped = false;
         while self.steps.len() > saved_steps {
             let idx = (self.steps.len() - 1) as u16;
             let st = self.steps.pop().unwrap();
-            let k = constraint_key(st.out);
-            if self.step_index.get(&k).copied() == Some(idx) {
-                self.step_index.remove(&k);
+            if let Some(bk) = constraint_bin_key(st.out) {
+                if self.bin_step_index.get(&bk).copied() == Some(idx) {
+                    self.bin_step_index.remove(&bk);
+                }
+            } else {
+                let k = constraint_key(st.out);
+                if self.ext_step_index.get(&k).copied() == Some(idx) {
+                    self.ext_step_index.remove(&k);
+                }
             }
             match st.out {
                 Constraint::Ule { a, b } => {
@@ -1599,34 +1839,65 @@ impl ProofCtx {
                         }
                     }
                 }
+                Constraint::Ne { a, b } => {
+                    if let Some(c) = self.ne_counts.get_mut(&a) {
+                        *c = c.saturating_sub(1);
+                    }
+                    if b != a {
+                        if let Some(c) = self.ne_counts.get_mut(&b) {
+                            *c = c.saturating_sub(1);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
-        let nodes_truncated = dag.nodes.len() > saved_nodes;
+        if steps_popped {
+            self.step_gen_counter = self.step_gen_counter.wrapping_add(1);
+            if self.step_gen_counter == 0 {
+                self.step_gen_counter = 1;
+                self.step_gens.clear();
+                self.norm_cache_gen = self.norm_cache_gen.wrapping_add(1);
+                if self.norm_cache_gen == 0 {
+                    self.norm_cache.clear();
+                    self.norm_cache_gen = 1;
+                }
+            }
+            if self.step_gens.len() < old_steps {
+                self.step_gens.resize(old_steps, 0);
+            }
+            self.step_gens[saved_steps..old_steps].fill(self.step_gen_counter);
+        }
+        let nodes_truncated = old_nodes > saved_nodes;
         if nodes_truncated {
             dag.truncate(saved_nodes);
-            self.fail_cache.retain(|&(_, fa, fb), _| {
-                (fa as usize) < saved_nodes && (fb as usize) < saved_nodes
-            });
+            self.node_gen_counter = self.node_gen_counter.wrapping_add(1);
+            if self.node_gen_counter == 0 {
+                self.node_gen_counter = 1;
+                self.node_gens.clear();
+                self.fail_cache.clear();
+                self.fail_cache_gc_at = 16_384;
+                self.norm_cache.clear();
+            }
+            if self.node_gens.len() < old_nodes {
+                self.node_gens.resize(old_nodes, 0);
+            }
+            self.node_gens[saved_nodes..old_nodes].fill(self.node_gen_counter);
         }
         if self.norm_cache.len() > saved_nodes {
             self.norm_cache.truncate(saved_nodes);
-        }
-        let cur_gen = self.norm_cache_gen;
-        for slot in &mut self.norm_cache {
-            if slot.0 == cur_gen
-                && ((slot.1 as usize) >= saved_nodes
-                    || slot.2.is_some_and(|si| (si as usize) >= saved_steps))
-            {
-                slot.0 = 0;
-            }
         }
         if order_or_eq_popped || nodes_truncated {
             self.bump_max_epoch();
         }
     }
+    #[inline]
     pub fn find_step(&self, target: &Constraint) -> Option<u16> {
-        self.step_index.get(&constraint_key(*target)).copied()
+        if let Some(bk) = constraint_bin_key(*target) {
+            self.bin_step_index.get(&bk).copied()
+        } else {
+            self.ext_step_index.get(&constraint_key(*target)).copied()
+        }
     }
     /// Prove `Eq(n, Const(val))` using known `Eq(x, Const(c))` facts in `eq_adj` plus `Congruence`
     /// and `EvalConst`. Returns `(val, eq_step_idx)` where `steps[eq_step_idx].out == Eq(n, Const(val))`.

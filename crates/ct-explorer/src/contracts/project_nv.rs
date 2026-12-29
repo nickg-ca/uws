@@ -7,10 +7,18 @@
 
 use crate::contracts::DEFAULT_STEADY_STATE_SENTINEL_RIP;
 use crate::contracts::rsp_bounds::check_safety_func_stack_ok_mirror;
-use crate::explorer::{OwnedAltExitSpec, OwnedBlockCert, diagnose_owned_bundle};
+use crate::explorer::{
+    OwnedAltExitSpec, OwnedBlockCert, OwnedBlockReleaseCert, OwnedCallReleaseCert,
+    OwnedFuncReleaseCert, OwnedInstReleaseCert, check_partial_secrecy_bundle,
+    diagnose_owned_bundle,
+};
+use uws_x86_ct::isa::model::ReleasePointSpec;
 use uws_x86_ct::symbolic::block::check_symbolic_block_cert;
-use uws_x86_ct::symbolic::cert::SymbolicPolicy;
-use uws_x86_ct::symbolic::cert::{BlockCert, FuncCert, check_func_wf_exec};
+use uws_x86_ct::symbolic::cert::{
+    BlockCert, FuncCert, M3CallRangeBind, M3EdgeRangeMap, M3ExitRangeTransfer,
+    M3RepStridedCopyCert, PubMemRange, PubRangeAccessCert, PubRangeOp, PubRangeSurviveCert,
+    PubRangeWriteCert, ReleaseWitness, SymbolicPolicy, check_func_wf_exec,
+};
 
 use std::collections::{HashMap, HashSet};
 
@@ -151,6 +159,244 @@ fn ov_uses_dropped(ov: &TrackedMemByte, dropped_nodes: &HashSet<u16>) -> bool {
     matches!(ov.val, AbsByte::PubExpr { node, .. } if dropped_nodes.contains(&node))
 }
 
+fn pub_mem_range_uses_dropped(pr: &PubMemRange, dropped: &HashSet<u16>) -> bool {
+    dropped.contains(&pr.off_node) || dropped.contains(&pr.len_node)
+}
+
+fn mem_access_uses_dropped(mc: &MemAccessCert, dropped: &HashSet<u16>) -> bool {
+    mc.base_node.is_some_and(|n| dropped.contains(&n))
+        || mc.index_node.is_some_and(|n| dropped.contains(&n))
+        || dropped.contains(&mc.raw_addr_node)
+        || dropped.contains(&mc.addr_node)
+        || dropped.contains(&mc.off_node)
+        || dropped.contains(&mc.off_add_node)
+        || dropped.contains(&mc.wb_add_node)
+        || mc.load_pub_node.is_some_and(|n| dropped.contains(&n))
+        || mc.sub_range.is_some_and(|sr| {
+            dropped.contains(&sr.lo_const_node) || dropped.contains(&sr.hi_const_node)
+        })
+        || mc
+            .stride_slot
+            .is_some_and(|ss| dropped.contains(&ss.idx_node) || dropped.contains(&ss.mul_node))
+        || mc.inv_val_cert.is_some_and(|iv| {
+            dropped.contains(&iv.val_node)
+                || dropped.contains(&iv.lo_const_node)
+                || dropped.contains(&iv.hi_const_node)
+                || dropped.contains(&iv.ptr_off_node)
+                || dropped.contains(&iv.ptr_end_node)
+        })
+}
+
+fn release_witness_uses_dropped(rw: &ReleaseWitness, dropped: &HashSet<u16>) -> bool {
+    match rw {
+        ReleaseWitness::Reg { var_node, .. } => dropped.contains(var_node),
+        ReleaseWitness::MemSlice {
+            rsp_hint,
+            ptr_node,
+            ptr_slot_mem,
+            off_node,
+            off_add_node,
+            len_node,
+            len_slot_mem,
+            end_add_node,
+            ..
+        } => {
+            rsp_hint.is_some_and(|h| dropped.contains(&h.node))
+                || dropped.contains(ptr_node)
+                || ptr_slot_mem
+                    .as_ref()
+                    .is_some_and(|mc| mem_access_uses_dropped(mc, dropped))
+                || dropped.contains(off_node)
+                || dropped.contains(off_add_node)
+                || dropped.contains(len_node)
+                || len_slot_mem
+                    .as_ref()
+                    .is_some_and(|mc| mem_access_uses_dropped(mc, dropped))
+                || dropped.contains(end_add_node)
+        }
+    }
+}
+
+fn pub_range_access_uses_dropped(pr: &PubRangeAccessCert, dropped: &HashSet<u16>) -> bool {
+    dropped.contains(&pr.access_end_node) || dropped.contains(&pr.range_end_node)
+}
+
+fn pub_range_survive_uses_dropped(ps: &PubRangeSurviveCert, dropped: &HashSet<u16>) -> bool {
+    dropped.contains(&ps.w_end_node) || dropped.contains(&ps.pr_end_node)
+}
+
+fn pub_range_write_uses_dropped(pw: &PubRangeWriteCert, dropped: &HashSet<u16>) -> bool {
+    dropped.contains(&pw.new_off_node)
+        || dropped.contains(&pw.new_len_node)
+        || dropped.contains(&pw.write_off_node)
+        || dropped.contains(&pw.write_len_node)
+        || dropped.contains(&pw.write_end_node)
+        || dropped.contains(&pw.old_end_node)
+        || dropped.contains(&pw.new_end_node)
+}
+
+fn pub_range_op_uses_dropped(op: &PubRangeOp, dropped: &HashSet<u16>) -> bool {
+    match op {
+        PubRangeOp::Merge {
+            new_off_node,
+            new_len_node,
+            end_a_node,
+            end_b_node,
+            new_end_node,
+            ..
+        } => {
+            dropped.contains(new_off_node)
+                || dropped.contains(new_len_node)
+                || dropped.contains(end_a_node)
+                || dropped.contains(end_b_node)
+                || dropped.contains(new_end_node)
+        }
+        PubRangeOp::PromoteOvs {
+            new_off_node,
+            new_len_node,
+            const_end_node,
+            ..
+        } => {
+            dropped.contains(new_off_node)
+                || dropped.contains(new_len_node)
+                || dropped.contains(const_end_node)
+        }
+    }
+}
+
+fn edge_range_map_uses_dropped(em: &M3EdgeRangeMap, dropped: &HashSet<u16>) -> bool {
+    dropped.contains(&em.dst_end_node) || dropped.contains(&em.src_end_node)
+}
+
+fn call_range_bind_uses_dropped(cb: &M3CallRangeBind, dropped: &HashSet<u16>) -> bool {
+    cb.shifted_off_node.is_some_and(|n| dropped.contains(&n))
+        || dropped.contains(&cb.callee_end_node)
+        || dropped.contains(&cb.caller_end_node)
+}
+
+fn exit_range_transfer_uses_dropped(et: &M3ExitRangeTransfer, dropped: &HashSet<u16>) -> bool {
+    dropped.contains(&et.caller_off_node)
+        || dropped.contains(&et.caller_len_node)
+        || et.callee_end_node.is_some_and(|n| dropped.contains(&n))
+}
+
+fn rep_strided_copy_uses_dropped(rc: &M3RepStridedCopyCert, dropped: &HashSet<u16>) -> bool {
+    rc.slot_cert
+        .is_some_and(|ss| dropped.contains(&ss.idx_node) || dropped.contains(&ss.mul_node))
+        || dropped.contains(&rc.slot_base_node)
+        || dropped.contains(&rc.rel_off_node)
+        || dropped.contains(&rc.win_lo_const_node)
+        || dropped.contains(&rc.rel_end_node)
+        || dropped.contains(&rc.win_hi_const_node)
+        || dropped.contains(&rc.dst_off_add_node)
+        || dropped.contains(&rc.src_delta_const_node)
+        || dropped.contains(&rc.src_align_add_node)
+}
+
+fn m3_inst_uses_dropped(ic: &OwnedInstReleaseCert, dropped: &HashSet<u16>) -> bool {
+    ic.releases
+        .iter()
+        .any(|r| release_witness_uses_dropped(r, dropped))
+        || ic
+            .pub_range_load
+            .as_ref()
+            .is_some_and(|pr| pub_range_access_uses_dropped(pr, dropped))
+        || ic
+            .pub_range_write
+            .as_ref()
+            .is_some_and(|pw| pub_range_write_uses_dropped(pw, dropped))
+        || ic
+            .secret_store_survive
+            .iter()
+            .any(|ps| pub_range_survive_uses_dropped(ps, dropped))
+}
+
+fn m3_call_uses_dropped(cc: &OwnedCallReleaseCert, dropped: &HashSet<u16>) -> bool {
+    cc.pre_releases
+        .iter()
+        .any(|r| release_witness_uses_dropped(r, dropped))
+        || cc
+            .region_pub_binds
+            .iter()
+            .flatten()
+            .any(|cb| call_range_bind_uses_dropped(cb, dropped))
+        || cc
+            .entry_range_binds
+            .iter()
+            .flatten()
+            .any(|cb| call_range_bind_uses_dropped(cb, dropped))
+        || cc
+            .exit_range_transfers
+            .iter()
+            .any(|et| exit_range_transfer_uses_dropped(et, dropped))
+        || cc
+            .ret_edge_ranges
+            .iter()
+            .any(|em| edge_range_map_uses_dropped(em, dropped))
+        || cc
+            .post_call_pub_range_ops
+            .iter()
+            .any(|op| pub_range_op_uses_dropped(op, dropped))
+        || cc
+            .alt_exit_range_transfers
+            .iter()
+            .any(|et| exit_range_transfer_uses_dropped(et, dropped))
+        || cc
+            .alt_ret_edge_ranges
+            .iter()
+            .any(|em| edge_range_map_uses_dropped(em, dropped))
+        || cc
+            .alt_post_call_pub_range_ops
+            .iter()
+            .any(|op| pub_range_op_uses_dropped(op, dropped))
+}
+
+fn m3_block_uses_dropped(mb: &OwnedBlockReleaseCert, dropped: &HashSet<u16>) -> bool {
+    mb.entry_pub_ranges
+        .iter()
+        .any(|pr| pub_mem_range_uses_dropped(pr, dropped))
+        || mb
+            .inst_certs
+            .iter()
+            .any(|ic| m3_inst_uses_dropped(ic, dropped))
+        || mb
+            .term_releases
+            .iter()
+            .any(|r| release_witness_uses_dropped(r, dropped))
+        || mb
+            .term_pub_range_load
+            .as_ref()
+            .is_some_and(|pr| pub_range_access_uses_dropped(pr, dropped))
+        || mb
+            .term_pub_range_write
+            .as_ref()
+            .is_some_and(|pw| pub_range_write_uses_dropped(pw, dropped))
+        || mb
+            .term_rep_strided_copy
+            .as_ref()
+            .is_some_and(|rc| rep_strided_copy_uses_dropped(rc, dropped))
+        || mb
+            .term_pub_range_ops
+            .iter()
+            .any(|op| pub_range_op_uses_dropped(op, dropped))
+        || mb
+            .edge_ranges
+            .iter()
+            .any(|em| edge_range_map_uses_dropped(em, dropped))
+        || mb
+            .edge2_ranges
+            .iter()
+            .any(|em| edge_range_map_uses_dropped(em, dropped))
+        || mb
+            .call_cert
+            .as_ref()
+            .is_some_and(|cc| m3_call_uses_dropped(cc, dropped))
+        || mb
+            .exit_ranges
+            .iter()
+            .any(|em| edge_range_map_uses_dropped(em, dropped))
+}
+
 fn for_each_edge_ref<'a>(term: &'a OwnedTermCert, mut f: impl FnMut(&'a OwnedEdgeCert)) {
     match term {
         OwnedTermCert::Jmp(e) | OwnedTermCert::Fallthrough { edge: e, .. } => f(e),
@@ -283,9 +529,11 @@ fn scrub_edge(
 struct ProjEnv<'a> {
     table: &'a BoundaryContractTable,
     orig_internals: &'a HashMap<u16, OwnedFuncCert>,
+    orig_m3_internals: Option<&'a HashMap<u16, OwnedFuncReleaseCert>>,
     orig_stubs: &'a HashMap<u16, (u64, usize, u16)>,
     local_isr_idx: Option<u16>,
     new_internals: HashMap<u16, OwnedFuncCert>,
+    new_m3_internals: HashMap<u16, OwnedFuncReleaseCert>,
     new_stubs: HashMap<u16, (u64, usize, u16)>,
     internal_proj_cache: HashMap<(u16, Vec<u16>), u16>,
     stub_proj_cache: HashMap<(u64, usize, u16), u16>,
@@ -305,6 +553,7 @@ impl<'a> ProjEnv<'a> {
     fn project_func(
         &mut self,
         func: &mut OwnedFuncCert,
+        m3_func: Option<&OwnedFuncReleaseCert>,
         dropped_vars: &HashSet<u16>,
         is_root: bool,
     ) -> Result<(), String> {
@@ -328,7 +577,27 @@ impl<'a> ProjEnv<'a> {
         {
             return Err("dropped var referenced in func spec".to_string());
         }
-        if !is_root
+        if let Some(mf) = m3_func {
+            if mf.blocks.len() != func.blocks.len() {
+                return Err("m3_func block count mismatch".to_string());
+            }
+            if mf
+                .entry_pub_ranges
+                .iter()
+                .any(|pr| pub_mem_range_uses_dropped(pr, &fn_dropped))
+                || mf
+                    .exit_pub_ranges
+                    .iter()
+                    .any(|pr| pub_mem_range_uses_dropped(pr, &fn_dropped))
+                || mf
+                    .alt_exit_pub_ranges
+                    .iter()
+                    .any(|pr| pub_mem_range_uses_dropped(pr, &fn_dropped))
+            {
+                return Err("dropped var referenced in m3 func pub_ranges".to_string());
+            }
+        }
+        if (!is_root || m3_func.is_some())
             && (func
                 .entry_overrides
                 .iter()
@@ -338,7 +607,7 @@ impl<'a> ProjEnv<'a> {
                     .iter()
                     .any(|o| ov_uses_dropped(o, &fn_dropped)))
         {
-            return Err("dropped var referenced in internal callee overrides".to_string());
+            return Err("dropped var referenced in func overrides".to_string());
         }
 
         scrub_regs(&mut func.entry_core.regs, &fn_dropped);
@@ -391,6 +660,11 @@ impl<'a> ProjEnv<'a> {
         let mut kept_ov_indices: Vec<Vec<usize>> = Vec::with_capacity(n_blocks);
         for bi in 0..n_blocks {
             let bn_dropped = compute_dropped_nodes(&func.blocks[bi].nodes, &block_dropped_vars[bi]);
+            if let Some(mf) = m3_func {
+                if !bn_dropped.is_empty() && m3_block_uses_dropped(&mf.blocks[bi], &bn_dropped) {
+                    return Err(format!("dropped var referenced in m3 block[{bi}]"));
+                }
+            }
             scrub_regs(&mut func.blocks[bi].entry_core.regs, &bn_dropped);
             let mut kept = Vec::with_capacity(func.blocks[bi].entry_overrides.len());
             let mut new_ovs = Vec::with_capacity(func.blocks[bi].entry_overrides.len());
@@ -511,10 +785,26 @@ impl<'a> ProjEnv<'a> {
                                     existing
                                 } else {
                                     let mut cloned = orig_callee.clone();
-                                    self.project_func(&mut cloned, &callee_dropped, false)?;
+                                    let orig_m3_callee = self
+                                        .orig_m3_internals
+                                        .map(|m| {
+                                            m.get(&old_idx).ok_or_else(|| {
+                                                format!("missing m3 internal callee {old_idx}")
+                                            })
+                                        })
+                                        .transpose()?;
+                                    self.project_func(
+                                        &mut cloned,
+                                        orig_m3_callee,
+                                        &callee_dropped,
+                                        false,
+                                    )?;
                                     let idx = self.alloc_idx()?;
                                     let callee_entry_regs = cloned.entry_core.regs;
                                     self.new_internals.insert(idx, cloned);
+                                    if let Some(mc) = orig_m3_callee {
+                                        self.new_m3_internals.insert(idx, mc.clone());
+                                    }
                                     self.internal_proj_cache.insert(cache_key, idx);
                                     for b in 0..128usize {
                                         if callee_entry_regs[b] == AbsByte::Secret {
@@ -1633,16 +1923,18 @@ pub fn try_project_unit_nonvol_mask(
     let mut env = ProjEnv {
         table,
         orig_internals: &full_unit.internal_callees,
+        orig_m3_internals: None,
         orig_stubs: &full_unit.stub_targets,
         local_isr_idx: full_unit.local_isr_idx,
         new_internals: full_unit.internal_callees.clone(),
+        new_m3_internals: HashMap::new(),
         new_stubs: full_unit.stub_targets.clone(),
         internal_proj_cache: HashMap::new(),
         stub_proj_cache: HashMap::new(),
         next_local_idx: max_existing + 1,
     };
 
-    env.project_func(&mut root_cert, &unpromoted_dropped_vars, true)?;
+    env.project_func(&mut root_cert, None, &unpromoted_dropped_vars, true)?;
 
     // Prune unreachable internal callees / stubs and re-index densely in topological order
     // (0 = root, then reachable internal callees in reverse postorder, then stubs, then ISR).
@@ -1819,6 +2111,1085 @@ pub fn try_project_unit_nonvol_mask(
         m3_root_cert: None,
         m3_internal_callees: HashMap::new(),
     })
+}
+
+/// Attempt to project a full-`nv_mask` M3 `CompositionalUnitCert` (with `m3_root_cert` and
+/// `m3_internal_callees`) to `target_nv_mask` by scrubbing dropped pure preserved non-volatile
+/// registers without introducing `SingleTracePromote` (which M3 forbids), verifying the projected
+/// unit fail-closed with `check_partial_secrecy_bundle`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_project_secrecy_unit_nonvol_mask(
+    pe: &PeSections,
+    table: &BoundaryContractTable,
+    isr_cert: &OwnedFuncCert,
+    isr_m3_cert: &OwnedFuncReleaseCert,
+    rps: &[ReleasePointSpec],
+    full_unit: &CompositionalUnitCert,
+    base_spec: &DeclaredFnSpec,
+    target_nv_mask: u16,
+) -> Result<CompositionalUnitCert, String> {
+    let full_nv = full_unit.key.2;
+    if target_nv_mask == full_nv {
+        return Ok(full_unit.clone());
+    }
+    if (target_nv_mask & !full_nv) != 0 {
+        return Err(format!(
+            "target_nv_mask {target_nv_mask:#x} is not a subset of {full_nv:#x}"
+        ));
+    }
+    let m3_root = full_unit
+        .m3_root_cert
+        .as_ref()
+        .ok_or_else(|| "full M3 unit missing m3_root_cert".to_string())?;
+
+    let mut dropped_vars: HashSet<u16> = HashSet::new();
+    for &r in &WIN64_NONVOLATILE_REGS {
+        if (full_nv & (1u16 << r)) != 0
+            && (target_nv_mask & (1u16 << r)) == 0
+            && base_spec.is_pure_preserved_nonvol_reg(r)
+        {
+            if let AbsByte::PubExpr { node, byte_idx: 0 } =
+                full_unit.root_cert.entry_core.regs[(r as usize) * 8]
+            {
+                if node == 0 || node >= full_unit.root_cert.entry_func_node_len {
+                    return Err(format!(
+                        "root nonvol reg r{r} node {node} out of entry range"
+                    ));
+                }
+                if let Some(&SymNode::Var(vid)) = full_unit.root_cert.func_nodes.get(node as usize)
+                {
+                    dropped_vars.insert(vid);
+                } else {
+                    return Err(format!("root nonvol reg r{r} node {node} is not Var"));
+                }
+            } else {
+                return Err(format!("root nonvol reg r{r} is not PubExpr"));
+            }
+        }
+    }
+    if dropped_vars.is_empty() {
+        return Err("no pure preserved nonvol regs dropped".to_string());
+    }
+
+    let max_existing = full_unit
+        .internal_callees
+        .keys()
+        .chain(full_unit.stub_targets.keys())
+        .chain(full_unit.local_isr_idx.iter())
+        .copied()
+        .max()
+        .unwrap_or(0);
+
+    let mut root_cert = full_unit.root_cert.clone();
+    let mut env = ProjEnv {
+        table,
+        orig_internals: &full_unit.internal_callees,
+        orig_m3_internals: Some(&full_unit.m3_internal_callees),
+        orig_stubs: &full_unit.stub_targets,
+        local_isr_idx: full_unit.local_isr_idx,
+        new_internals: full_unit.internal_callees.clone(),
+        new_m3_internals: full_unit.m3_internal_callees.clone(),
+        new_stubs: full_unit.stub_targets.clone(),
+        internal_proj_cache: HashMap::new(),
+        stub_proj_cache: HashMap::new(),
+        next_local_idx: max_existing + 1,
+    };
+
+    env.project_func(&mut root_cert, Some(m3_root), &dropped_vars, true)?;
+
+    let mut m3_root_proj = m3_root.clone();
+    let mut m3_internals_proj = env.new_m3_internals;
+    // Drop/trim any `PubRangeOp::PromoteOvs` whose `StackFrame` slice lost a saved non-volatile
+    // register override when `dropped_vars` were scrubbed to `AbsByte::Secret`.
+    repair_m3_promote_ovs(pe, rps, &mut root_cert, &mut m3_root_proj);
+    for (&old_ci, f) in env.new_internals.iter_mut() {
+        if let Some(mf) = m3_internals_proj.get_mut(&old_ci) {
+            repair_m3_promote_ovs(pe, rps, f, mf);
+        }
+    }
+    env.new_m3_internals = m3_internals_proj;
+
+    // Prune unreachable internal callees / stubs and re-index densely in topological order.
+    let mut reachable_callees: HashSet<u16> = HashSet::new();
+    let mut visited_funcs: HashSet<u16> = HashSet::new();
+    let mut internal_postorder: Vec<u16> = Vec::new();
+    fn dfs_topo_m3(
+        fi: u16,
+        root: &OwnedFuncCert,
+        internals: &HashMap<u16, OwnedFuncCert>,
+        visited: &mut HashSet<u16>,
+        reachable: &mut HashSet<u16>,
+        postorder: &mut Vec<u16>,
+    ) {
+        if !visited.insert(fi) {
+            return;
+        }
+        let fref = if fi == 0 {
+            root
+        } else if let Some(f) = internals.get(&fi) {
+            f
+        } else {
+            return;
+        };
+        let mut callees: Vec<u16> = Vec::new();
+        for blk in &fref.blocks {
+            if let OwnedTermCert::Call(cc) = &blk.term {
+                let ci = cc.callee_idx;
+                reachable.insert(ci);
+                if internals.contains_key(&ci) && !callees.contains(&ci) {
+                    callees.push(ci);
+                }
+            }
+        }
+        callees.sort_unstable();
+        for ci in callees {
+            dfs_topo_m3(ci, root, internals, visited, reachable, postorder);
+        }
+        if fi != 0 {
+            postorder.push(fi);
+        }
+    }
+    dfs_topo_m3(
+        0,
+        &root_cert,
+        &env.new_internals,
+        &mut visited_funcs,
+        &mut reachable_callees,
+        &mut internal_postorder,
+    );
+    internal_postorder.reverse();
+
+    let mut old_to_new: HashMap<u16, u16> = HashMap::new();
+    old_to_new.insert(0, 0);
+    let mut next_idx = 1u16;
+    for old_ci in internal_postorder {
+        old_to_new.insert(old_ci, next_idx);
+        next_idx += 1;
+    }
+    let mut reach_other: Vec<u16> = reachable_callees
+        .iter()
+        .copied()
+        .filter(|ci| !old_to_new.contains_key(ci))
+        .collect();
+    reach_other.sort_unstable();
+    for old_ci in reach_other {
+        old_to_new.insert(old_ci, next_idx);
+        next_idx += 1;
+    }
+
+    let rewrite_calls = |func: &mut OwnedFuncCert| {
+        for blk in &mut func.blocks {
+            if let OwnedTermCert::Call(cc) = &mut blk.term {
+                cc.callee_idx = old_to_new[&cc.callee_idx];
+            }
+        }
+    };
+    rewrite_calls(&mut root_cert);
+
+    let total_funcs = next_idx as usize;
+    let mut partial_funcs: Vec<Option<OwnedFuncCert>> = vec![None; total_funcs];
+    let mut partial_m3_funcs: Vec<Option<OwnedFuncReleaseCert>> = vec![None; total_funcs];
+    let mut wf_stub_owned: Vec<Option<(OwnedFuncCert, OwnedFuncReleaseCert)>> =
+        vec![None; total_funcs];
+    partial_funcs[0] = Some(root_cert.clone());
+    partial_m3_funcs[0] = Some(m3_root_proj.clone());
+
+    let mut internal_callees: HashMap<u16, OwnedFuncCert> = HashMap::new();
+    let mut m3_internal_callees: HashMap<u16, OwnedFuncReleaseCert> = HashMap::new();
+    let mut stub_targets: HashMap<u16, (u64, usize, u16)> = HashMap::new();
+    let mut stub_indices: HashSet<u16> = HashSet::new();
+    let mut local_isr_idx: Option<u16> = None;
+
+    for (&old_ci, &new_ci) in &old_to_new {
+        if old_ci == 0 {
+            continue;
+        }
+        if env.local_isr_idx == Some(old_ci) {
+            local_isr_idx = Some(new_ci);
+            partial_funcs[new_ci as usize] = Some(isr_cert.clone());
+            partial_m3_funcs[new_ci as usize] = Some(isr_m3_cert.clone());
+        } else if let Some(&(rip, variant, nv_mask)) = env.new_stubs.get(&old_ci) {
+            stub_targets.insert(new_ci, (rip, variant, nv_mask));
+            stub_indices.insert(new_ci);
+            let contract = table
+                .lookup_by_rip(rip)
+                .ok_or_else(|| format!("unknown boundary stub {rip:#x}"))?;
+            let spec = contract
+                .spec_variant(variant)
+                .ok_or_else(|| format!("unknown stub variant {variant}"))?
+                .project_nonvol_mask(nv_mask);
+            let wf_fn = spec.to_wf_stub_cert_for_partial_check();
+            let wf_m3 = spec.to_wf_stub_release_cert_for_partial_check();
+            partial_funcs[new_ci as usize] = Some(wf_fn.clone());
+            partial_m3_funcs[new_ci as usize] = Some(wf_m3.clone());
+            wf_stub_owned[new_ci as usize] = Some((wf_fn, wf_m3));
+        } else if let Some(mut f) = env.new_internals.remove(&old_ci) {
+            let mf = env
+                .new_m3_internals
+                .remove(&old_ci)
+                .ok_or_else(|| format!("missing projected m3 callee {old_ci}"))?;
+            rewrite_calls(&mut f);
+            partial_funcs[new_ci as usize] = Some(f.clone());
+            partial_m3_funcs[new_ci as usize] = Some(mf.clone());
+            internal_callees.insert(new_ci, f);
+            m3_internal_callees.insert(new_ci, mf);
+        } else {
+            return Err(format!("missing projected callee {old_ci}"));
+        }
+    }
+
+    let partial_funcs: Vec<OwnedFuncCert> = partial_funcs
+        .into_iter()
+        .map(|o| o.ok_or_else(|| "missing func slot in M3 partial_funcs".to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let partial_m3_funcs: Vec<OwnedFuncReleaseCert> = partial_m3_funcs
+        .into_iter()
+        .map(|o| o.ok_or_else(|| "missing m3 func slot in M3 partial_m3_funcs".to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let wf_stub_refs: Vec<Option<(&OwnedFuncCert, &OwnedFuncReleaseCert)>> = wf_stub_owned
+        .iter()
+        .map(|o| o.as_ref().map(|(f, m)| (f, m)))
+        .collect();
+
+    check_partial_secrecy_bundle(
+        pe.code_base,
+        &pe.code,
+        pe.rdata_base,
+        &pe.rdata,
+        rps,
+        &partial_funcs,
+        &partial_m3_funcs,
+        &stub_indices,
+        &wf_stub_refs,
+    )?;
+
+    let mut boundary_calls: Vec<BoundaryCallEdge> = Vec::new();
+    let mut seen_stubs: HashSet<(u64, usize, u16)> = HashSet::new();
+    for &(rip, variant, nv_mask) in stub_targets.values() {
+        if seen_stubs.insert((rip, variant, nv_mask)) {
+            if let Some(c) = table.lookup_by_rip(rip) {
+                if let Some(sp) = c.spec_variant(variant) {
+                    boundary_calls.push(BoundaryCallEdge {
+                        caller_name: root_cert.name.clone(),
+                        callee_id: c.id,
+                        callee_rip: rip,
+                        spec_variant: variant,
+                        nonvol_mask: nv_mask,
+                        caller_stack_len: base_spec.max_stack_bytes,
+                        call_stack_headroom: 0,
+                        callee_max_stack_bytes: sp.max_stack_bytes,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(CompositionalUnitCert {
+        key: (full_unit.key.0, full_unit.key.1, target_nv_mask),
+        name: root_cert.name.clone(),
+        root_cert,
+        internal_callees,
+        stub_targets,
+        local_isr_idx,
+        boundary_calls,
+        declared_spec: Some(base_spec.project_nonvol_mask(target_nv_mask)),
+        m3_root_cert: Some(m3_root_proj),
+        m3_internal_callees,
+    })
+}
+
+fn find_or_push_const(nodes: &mut Vec<SymNode>, val: u64) -> Option<u16> {
+    if let Some(pos) = nodes.iter().position(|n| *n == SymNode::Const(val)) {
+        return u16::try_from(pos).ok();
+    }
+    if nodes.len() >= MAX_BLOCK_NODES {
+        return None;
+    }
+    let idx = u16::try_from(nodes.len()).ok()?;
+    nodes.push(SymNode::Const(val));
+    Some(idx)
+}
+
+fn remap_mem_access_ref(mc: &mut MemAccessCert, remap: &impl Fn(u16) -> u16) {
+    remap_mem_access(mc, remap);
+}
+
+fn remap_release_witness(rw: &mut ReleaseWitness, remap: &impl Fn(u16) -> u16) {
+    match rw {
+        ReleaseWitness::Reg { var_node, .. } => *var_node = remap(*var_node),
+        ReleaseWitness::MemSlice {
+            rsp_hint,
+            ptr_node,
+            ptr_slot_mem,
+            off_node,
+            off_add_node,
+            len_node,
+            len_slot_mem,
+            end_add_node,
+            ..
+        } => {
+            if let Some(h) = rsp_hint {
+                remap_pub_op_hint(h, remap);
+            }
+            *ptr_node = remap(*ptr_node);
+            if let Some(mc) = ptr_slot_mem {
+                remap_mem_access_ref(mc, remap);
+            }
+            *off_node = remap(*off_node);
+            *off_add_node = remap(*off_add_node);
+            *len_node = remap(*len_node);
+            if let Some(mc) = len_slot_mem {
+                remap_mem_access_ref(mc, remap);
+            }
+            *end_add_node = remap(*end_add_node);
+        }
+    }
+}
+
+fn remap_pub_range_op(op: &mut PubRangeOp, remap: &impl Fn(u16) -> u16) {
+    match op {
+        PubRangeOp::Merge {
+            new_off_node,
+            new_len_node,
+            end_a_node,
+            end_b_node,
+            new_end_node,
+            ..
+        } => {
+            *new_off_node = remap(*new_off_node);
+            *new_len_node = remap(*new_len_node);
+            *end_a_node = remap(*end_a_node);
+            *end_b_node = remap(*end_b_node);
+            *new_end_node = remap(*new_end_node);
+        }
+        PubRangeOp::PromoteOvs {
+            new_off_node,
+            new_len_node,
+            const_end_node,
+            ..
+        } => {
+            *new_off_node = remap(*new_off_node);
+            *new_len_node = remap(*new_len_node);
+            *const_end_node = remap(*const_end_node);
+        }
+    }
+}
+
+fn remap_m3_edge_range_map(em: &mut M3EdgeRangeMap, remap: &impl Fn(u16) -> u16) {
+    em.dst_end_node = remap(em.dst_end_node);
+    em.src_end_node = remap(em.src_end_node);
+}
+
+fn remap_m3_block(mb: &mut OwnedBlockReleaseCert, remap: &impl Fn(u16) -> u16) {
+    for pr in &mut mb.entry_pub_ranges {
+        pr.off_node = remap(pr.off_node);
+        pr.len_node = remap(pr.len_node);
+    }
+    for ic in &mut mb.inst_certs {
+        for r in &mut ic.releases {
+            remap_release_witness(r, remap);
+        }
+        if let Some(ref mut pr) = ic.pub_range_load {
+            pr.access_end_node = remap(pr.access_end_node);
+            pr.range_end_node = remap(pr.range_end_node);
+        }
+        if let Some(ref mut pw) = ic.pub_range_write {
+            pw.new_off_node = remap(pw.new_off_node);
+            pw.new_len_node = remap(pw.new_len_node);
+            pw.write_off_node = remap(pw.write_off_node);
+            pw.write_len_node = remap(pw.write_len_node);
+            pw.write_end_node = remap(pw.write_end_node);
+            pw.old_end_node = remap(pw.old_end_node);
+            pw.new_end_node = remap(pw.new_end_node);
+        }
+        for ps in &mut ic.secret_store_survive {
+            ps.w_end_node = remap(ps.w_end_node);
+            ps.pr_end_node = remap(ps.pr_end_node);
+        }
+    }
+    for r in &mut mb.term_releases {
+        remap_release_witness(r, remap);
+    }
+    if let Some(ref mut pr) = mb.term_pub_range_load {
+        pr.access_end_node = remap(pr.access_end_node);
+        pr.range_end_node = remap(pr.range_end_node);
+    }
+    if let Some(ref mut pw) = mb.term_pub_range_write {
+        pw.new_off_node = remap(pw.new_off_node);
+        pw.new_len_node = remap(pw.new_len_node);
+        pw.write_off_node = remap(pw.write_off_node);
+        pw.write_len_node = remap(pw.write_len_node);
+        pw.write_end_node = remap(pw.write_end_node);
+        pw.old_end_node = remap(pw.old_end_node);
+        pw.new_end_node = remap(pw.new_end_node);
+    }
+    if let Some(ref mut rc) = mb.term_rep_strided_copy {
+        if let Some(ref mut ss) = rc.slot_cert {
+            ss.idx_node = remap(ss.idx_node);
+            ss.mul_node = remap(ss.mul_node);
+        }
+        rc.slot_base_node = remap(rc.slot_base_node);
+        rc.rel_off_node = remap(rc.rel_off_node);
+        rc.win_lo_const_node = remap(rc.win_lo_const_node);
+        rc.rel_end_node = remap(rc.rel_end_node);
+        rc.win_hi_const_node = remap(rc.win_hi_const_node);
+        rc.dst_off_add_node = remap(rc.dst_off_add_node);
+        rc.src_delta_const_node = remap(rc.src_delta_const_node);
+        rc.src_align_add_node = remap(rc.src_align_add_node);
+    }
+    for op in &mut mb.term_pub_range_ops {
+        remap_pub_range_op(op, remap);
+    }
+    for em in &mut mb.edge_ranges {
+        remap_m3_edge_range_map(em, remap);
+    }
+    for em in &mut mb.edge2_ranges {
+        remap_m3_edge_range_map(em, remap);
+    }
+    for em in &mut mb.exit_ranges {
+        remap_m3_edge_range_map(em, remap);
+    }
+    if let Some(ref mut cc) = mb.call_cert {
+        for r in &mut cc.pre_releases {
+            remap_release_witness(r, remap);
+        }
+        for cb in cc.region_pub_binds.iter_mut().flatten() {
+            cb.shifted_off_node = cb.shifted_off_node.map(remap);
+            cb.callee_end_node = remap(cb.callee_end_node);
+            cb.caller_end_node = remap(cb.caller_end_node);
+        }
+        for cb in cc.entry_range_binds.iter_mut().flatten() {
+            cb.shifted_off_node = cb.shifted_off_node.map(remap);
+            cb.callee_end_node = remap(cb.callee_end_node);
+            cb.caller_end_node = remap(cb.caller_end_node);
+        }
+        for et in &mut cc.exit_range_transfers {
+            et.caller_off_node = remap(et.caller_off_node);
+            et.caller_len_node = remap(et.caller_len_node);
+            et.callee_end_node = et.callee_end_node.map(remap);
+        }
+        for em in &mut cc.ret_edge_ranges {
+            remap_m3_edge_range_map(em, remap);
+        }
+        for op in &mut cc.post_call_pub_range_ops {
+            remap_pub_range_op(op, remap);
+        }
+        for et in &mut cc.alt_exit_range_transfers {
+            et.caller_off_node = remap(et.caller_off_node);
+            et.caller_len_node = remap(et.caller_len_node);
+            et.callee_end_node = et.callee_end_node.map(remap);
+        }
+        for em in &mut cc.alt_ret_edge_ranges {
+            remap_m3_edge_range_map(em, remap);
+        }
+        for op in &mut cc.alt_post_call_pub_range_ops {
+            remap_pub_range_op(op, remap);
+        }
+    }
+}
+
+/// Find `SymNode::Const(val)` within `func.blocks[di].nodes[..entry_node_len]`, or insert it
+/// at `entry_node_len` (shifting all internal nodes of `di` up by 1 and inserting the matching
+/// constant node into every incoming edge's `node_map`).
+fn find_or_insert_entry_const(
+    func: &mut OwnedFuncCert,
+    m3_func: &mut OwnedFuncReleaseCert,
+    di: usize,
+    val: u64,
+) -> Option<u16> {
+    let enl = func.blocks[di].entry_node_len as usize;
+    if let Some(pos) = func.blocks[di].nodes[..enl]
+        .iter()
+        .position(|n| *n == SymNode::Const(val))
+    {
+        return u16::try_from(pos).ok();
+    }
+    if func.blocks[di].nodes.len() >= MAX_BLOCK_NODES {
+        return None;
+    }
+    let insert_at = func.blocks[di].entry_node_len;
+    let insert_u = insert_at as usize;
+    let empty_vids: HashMap<u16, u16> = HashMap::new();
+    let num_func_vars = func.num_func_vars as usize;
+    let efn_len = func.entry_func_node_len;
+
+    // Ensure every predecessor block can supply `Const(val)` in `node_map`.
+    let n_blocks = func.blocks.len();
+    for pi in 0..n_blocks {
+        let mut hits = false;
+        for_each_edge_ref(&func.blocks[pi].term, |e| {
+            if e.target_block as usize == di {
+                hits = true;
+            }
+        });
+        if hits && find_or_push_const(&mut func.blocks[pi].nodes, val).is_none() {
+            return None;
+        }
+    }
+    for pi in 0..n_blocks {
+        let mut hits = false;
+        for_each_edge_ref(&func.blocks[pi].term, |e| {
+            if e.target_block as usize == di {
+                hits = true;
+            }
+        });
+        if hits {
+            let src_const_opt = func.blocks[pi]
+                .nodes
+                .iter()
+                .position(|n| *n == SymNode::Const(val))
+                .and_then(|p| u16::try_from(p).ok());
+            let Some(src_c) = src_const_opt else {
+                return None;
+            };
+            // Wait: if `pi == di` (self-loop), `src_c` will shift if `src_c >= insert_at`!
+            let mapped_c = if pi == di && src_c >= insert_at {
+                src_c + 1
+            } else {
+                src_c
+            };
+            for_each_edge_mut(&mut func.blocks[pi].term, |e| {
+                if e.target_block as usize == di && insert_u <= e.node_map.len() {
+                    e.node_map.insert(insert_u, mapped_c);
+                }
+            });
+        }
+    }
+
+    let remap = |n: u16| -> u16 { if n >= insert_at { n + 1 } else { n } };
+    let blk = &mut func.blocks[di];
+    let old_ev = blk.num_entry_vars;
+    blk.nodes.insert(insert_u, SymNode::Const(val));
+    for node in &mut blk.nodes[insert_u + 1..] {
+        *node = remap_sym_node(*node, old_ev, &empty_vids, 0, &remap);
+    }
+    blk.entry_node_len += 1;
+    remap_regs_array(&mut blk.entry_core.regs, &remap);
+    blk.entry_core.flags.cf = remap_abs_flag(blk.entry_core.flags.cf, &remap);
+    blk.entry_core.flags.pf = remap_abs_flag(blk.entry_core.flags.pf, &remap);
+    blk.entry_core.flags.af = remap_abs_flag(blk.entry_core.flags.af, &remap);
+    blk.entry_core.flags.zf = remap_abs_flag(blk.entry_core.flags.zf, &remap);
+    blk.entry_core.flags.sf = remap_abs_flag(blk.entry_core.flags.sf, &remap);
+    blk.entry_core.flags.of = remap_abs_flag(blk.entry_core.flags.of, &remap);
+    for ov in &mut blk.entry_overrides {
+        ov.val = remap_abs_byte(ov.val, &remap);
+    }
+    for fv in &mut blk.fresh_vars {
+        remap_fresh_var_decl(fv, &remap);
+    }
+    for c in &mut blk.assumptions {
+        remap_constraint(c, &remap);
+    }
+    for s in &mut blk.steps {
+        remap_verified_step(s, &remap);
+    }
+    for h in &mut blk.inst_hints {
+        remap_inst_hint(h, &remap);
+    }
+    remap_term(&mut blk.term, num_func_vars, efn_len, 0, &[], &remap);
+    remap_m3_block(&mut m3_func.blocks[di], &remap);
+    Some(insert_at)
+}
+
+fn slot_idx_is_referenced_in_block(mb: &OwnedBlockReleaseCert, slot_idx: u8) -> bool {
+    if mb.edge_ranges.iter().any(|e| e.src_idx == slot_idx)
+        || mb.edge2_ranges.iter().any(|e| e.src_idx == slot_idx)
+        || mb.exit_ranges.iter().any(|e| e.src_idx == slot_idx)
+    {
+        return true;
+    }
+    if let Some(ref cc) = mb.call_cert {
+        if cc
+            .region_pub_binds
+            .iter()
+            .flatten()
+            .any(|b| b.caller_pr_idx == slot_idx)
+            || cc
+                .entry_range_binds
+                .iter()
+                .flatten()
+                .any(|b| b.caller_pr_idx == slot_idx)
+            || cc.ret_edge_ranges.iter().any(|e| e.src_idx == slot_idx)
+            || cc.alt_ret_edge_ranges.iter().any(|e| e.src_idx == slot_idx)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn decrement_src_idx_above(mb: &mut OwnedBlockReleaseCert, removed: u8) {
+    for e in &mut mb.edge_ranges {
+        if e.src_idx > removed {
+            e.src_idx -= 1;
+        }
+    }
+    for e in &mut mb.edge2_ranges {
+        if e.src_idx > removed {
+            e.src_idx -= 1;
+        }
+    }
+    for e in &mut mb.exit_ranges {
+        if e.src_idx > removed {
+            e.src_idx -= 1;
+        }
+    }
+    if let Some(ref mut cc) = mb.call_cert {
+        for b in cc.region_pub_binds.iter_mut().flatten() {
+            if b.caller_pr_idx > removed {
+                b.caller_pr_idx -= 1;
+            }
+        }
+        for b in cc.entry_range_binds.iter_mut().flatten() {
+            if b.caller_pr_idx > removed {
+                b.caller_pr_idx -= 1;
+            }
+        }
+        for e in &mut cc.ret_edge_ranges {
+            if e.src_idx > removed {
+                e.src_idx -= 1;
+            }
+        }
+        for e in &mut cc.alt_ret_edge_ranges {
+            if e.src_idx > removed {
+                e.src_idx -= 1;
+            }
+        }
+    }
+}
+
+/// Repair `PubRangeOp::PromoteOvs` entries in `m3_func` whose byte slice lost a saved non-volatile
+/// register override during projection:
+/// - Unreferenced broken `PromoteOvs` entries are dropped (shifting subsequent range indices).
+/// - Referenced broken `PromoteOvs` entries whose range still has a single maximal surviving
+///   contiguous `Const`/`PubExpr` sub-interval `[sub_lo, sub_hi)` are trimmed (updating any
+///   const-only edge map bounds; soundness is still checked fail-closed by
+///   `check_partial_secrecy_bundle`).
+fn repair_m3_promote_ovs(
+    pe: &PeSections,
+    rps: &[ReleasePointSpec],
+    func: &mut OwnedFuncCert,
+    m3_func: &mut OwnedFuncReleaseCert,
+) {
+    use uws_x86_ct::symbolic::cert::MAX_PUB_RANGES;
+    use uws_x86_ct::symbolic::domain::compute_node_var_bounds_exec;
+    use uws_x86_ct::symbolic::release::{check_releases_at_rip_exec, step_m3_inst_exec};
+
+    let n_blocks = func.blocks.len().min(m3_func.blocks.len());
+    for bi in 0..n_blocks {
+        let has_promote = m3_func.blocks[bi]
+            .term_pub_range_ops
+            .iter()
+            .any(|op| matches!(op, PubRangeOp::PromoteOvs { .. }));
+        if !has_promote {
+            continue;
+        }
+        let b = &mut func.blocks[bi];
+        let mb = &mut m3_func.blocks[bi];
+
+        // Replay `b.inst_hints` to obtain the exact end-of-block `(ov_buf[0..ov_len], prs[0..pr_len])`.
+        let mut core = b.entry_core;
+        let mut ov_buf = [TrackedMemByte {
+            region_idx: 0,
+            off: 0,
+            val: AbsByte::Secret,
+        }; MAX_OVERRIDES];
+        let mut ov_len = b.entry_overrides.len();
+        if ov_len > MAX_OVERRIDES {
+            continue;
+        }
+        ov_buf[..ov_len].copy_from_slice(&b.entry_overrides);
+        let mut prs = [PubMemRange {
+            region_idx: 0,
+            off_node: 0,
+            len_node: 0,
+        }; MAX_PUB_RANGES];
+        let mut pr_len = mb.entry_pub_ranges.len();
+        if pr_len > MAX_PUB_RANGES {
+            continue;
+        }
+        prs[..pr_len].copy_from_slice(&mb.entry_pub_ranges);
+        let mut cur_var = b.num_entry_vars;
+        let bctx = StepBlockCtx {
+            num_entry_vars: b.num_entry_vars,
+            fresh_vars: &b.fresh_vars,
+            region_invs: &func.region_invs,
+        };
+        let mut var_bounds = [0u16; MAX_BLOCK_NODES];
+        let _ = compute_node_var_bounds_exec(&b.nodes, b.num_vars, &mut var_bounds);
+        let mut replay_ok = true;
+        for (idx, hint) in b.inst_hints.iter().enumerate() {
+            let ic = mb.inst_certs[idx].as_ref();
+            if !check_releases_at_rip_exec(
+                &b.nodes,
+                b.num_vars,
+                &func.regions,
+                &b.steps,
+                pe.rdata_base,
+                &pe.rdata,
+                &mut core,
+                &ov_buf,
+                ov_len,
+                &mut prs,
+                &mut pr_len,
+                bctx,
+                &mut cur_var,
+                &var_bounds,
+                rps,
+                ic.releases,
+            ) {
+                replay_ok = false;
+                break;
+            }
+            let Ok((inst, inst_len)) = decode_at_rip(pe.code_base, &pe.code, core.rip) else {
+                replay_ok = false;
+                break;
+            };
+            let mut bound_load: Option<FreshLoadBind> = None;
+            let mut used_pub_r_idx: Option<u8> = None;
+            if !step_m3_inst_exec(
+                &b.nodes,
+                b.num_vars,
+                &func.regions,
+                &b.steps,
+                pe.rdata_base,
+                &pe.rdata,
+                &mut core,
+                &mut ov_buf,
+                &mut ov_len,
+                &mut prs,
+                &mut pr_len,
+                bctx,
+                &mut cur_var,
+                &var_bounds,
+                &mut bound_load,
+                &mut used_pub_r_idx,
+                inst,
+                inst_len as u64,
+                hint,
+                &ic,
+            ) {
+                replay_ok = false;
+                break;
+            }
+        }
+        if !replay_ok {
+            continue;
+        }
+
+        let is_byte_pub = |ridx: u8, off: u32| -> bool {
+            for i in (0..ov_len).rev() {
+                if ov_buf[i].region_idx == ridx && ov_buf[i].off == off {
+                    return matches!(ov_buf[i].val, AbsByte::Const(_) | AbsByte::PubExpr { .. });
+                }
+            }
+            false
+        };
+
+        let old_ops = std::mem::take(&mut mb.term_pub_range_ops);
+        let mut new_ops = Vec::with_capacity(old_ops.len());
+        let mut cur_pr_len = pr_len;
+        let mut aborted = false;
+        let mut trimmed_here: Vec<(u8, u64, u64, u64, u64)> = Vec::new();
+        for (op_idx, op) in old_ops.iter().copied().enumerate() {
+            if aborted {
+                new_ops.push(op);
+                continue;
+            }
+            match op {
+                PubRangeOp::Merge { .. } => {
+                    new_ops.push(op);
+                    // Merge shrinks `pr_len` by 1.
+                    cur_pr_len = cur_pr_len.saturating_sub(1);
+                }
+                PubRangeOp::PromoteOvs {
+                    region_idx,
+                    const_off,
+                    const_len,
+                    new_off_node,
+                    new_len_node,
+                    const_end_node,
+                    region_end_bound_step,
+                } => {
+                    let all_pub = (0..const_len).all(|k| {
+                        const_off
+                            .checked_add(k)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .is_some_and(|off| is_byte_pub(region_idx, off))
+                    });
+                    if all_pub {
+                        new_ops.push(op);
+                        cur_pr_len += 1;
+                        continue;
+                    }
+                    let slot_idx = cur_pr_len as u8;
+                    let used_in_later_merge = old_ops[op_idx + 1..].iter().any(|later| {
+                        matches!(
+                            *later,
+                            PubRangeOp::Merge { idx_a, idx_b, .. }
+                                if idx_a >= slot_idx || idx_b >= slot_idx
+                        )
+                    });
+                    if used_in_later_merge {
+                        new_ops.push(op);
+                        cur_pr_len += 1;
+                        aborted = true;
+                        continue;
+                    }
+                    if !slot_idx_is_referenced_in_block(mb, slot_idx) {
+                        decrement_src_idx_above(mb, slot_idx);
+                        continue;
+                    }
+                    // Referenced: try trimming to the longest surviving contiguous sub-interval.
+                    let mut best: Option<(u64, u64)> = None;
+                    let mut k = 0u64;
+                    while k < const_len {
+                        let ok = const_off
+                            .checked_add(k)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .is_some_and(|off| is_byte_pub(region_idx, off));
+                        if !ok {
+                            k += 1;
+                            continue;
+                        }
+                        let start = k;
+                        while k < const_len
+                            && const_off
+                                .checked_add(k)
+                                .and_then(|v| u32::try_from(v).ok())
+                                .is_some_and(|off| is_byte_pub(region_idx, off))
+                        {
+                            k += 1;
+                        }
+                        let len = k - start;
+                        if best.is_none_or(|(_, bl)| len > bl) {
+                            best = Some((const_off + start, len));
+                        }
+                    }
+                    let Some((sub_lo, sub_len)) = best else {
+                        new_ops.push(op);
+                        cur_pr_len += 1;
+                        aborted = true;
+                        continue;
+                    };
+                    let sub_hi = sub_lo + sub_len;
+                    let old_hi = const_off + const_len;
+                    let (n_off, n_len, n_end, n_step) = if sub_lo == const_off && sub_hi == old_hi {
+                        (
+                            new_off_node,
+                            new_len_node,
+                            const_end_node,
+                            region_end_bound_step,
+                        )
+                    } else if let (Some(off_n), Some(len_n), Some(end_n)) = (
+                        find_or_push_const(&mut b.nodes, sub_lo),
+                        find_or_push_const(&mut b.nodes, sub_len),
+                        find_or_push_const(&mut b.nodes, sub_hi),
+                    ) {
+                        let step = if sub_hi == old_hi {
+                            region_end_bound_step
+                        } else {
+                            None
+                        };
+                        (off_n, len_n, end_n, step)
+                    } else {
+                        new_ops.push(op);
+                        cur_pr_len += 1;
+                        aborted = true;
+                        continue;
+                    };
+                    // Patch `src_end_node` for any edge maps pointing to `slot_idx`.
+                    for e in &mut mb.edge_ranges {
+                        if e.src_idx == slot_idx && e.src_end_node == const_end_node {
+                            e.src_end_node = n_end;
+                        }
+                    }
+                    for e in &mut mb.edge2_ranges {
+                        if e.src_idx == slot_idx && e.src_end_node == const_end_node {
+                            e.src_end_node = n_end;
+                        }
+                    }
+                    for e in &mut mb.exit_ranges {
+                        if e.src_idx == slot_idx && e.src_end_node == const_end_node {
+                            e.src_end_node = n_end;
+                        }
+                    }
+                    if let Some(ref mut cc) = mb.call_cert {
+                        for cb in cc.region_pub_binds.iter_mut().flatten() {
+                            if cb.caller_pr_idx == slot_idx && cb.caller_end_node == const_end_node
+                            {
+                                cb.caller_end_node = n_end;
+                            }
+                        }
+                        for cb in cc.entry_range_binds.iter_mut().flatten() {
+                            if cb.caller_pr_idx == slot_idx && cb.caller_end_node == const_end_node
+                            {
+                                cb.caller_end_node = n_end;
+                            }
+                        }
+                        for e in &mut cc.ret_edge_ranges {
+                            if e.src_idx == slot_idx && e.src_end_node == const_end_node {
+                                e.src_end_node = n_end;
+                            }
+                        }
+                        for e in &mut cc.alt_ret_edge_ranges {
+                            if e.src_idx == slot_idx && e.src_end_node == const_end_node {
+                                e.src_end_node = n_end;
+                            }
+                        }
+                    }
+                    new_ops.push(PubRangeOp::PromoteOvs {
+                        region_idx,
+                        const_off: sub_lo,
+                        const_len: sub_len,
+                        new_off_node: n_off,
+                        new_len_node: n_len,
+                        const_end_node: n_end,
+                        region_end_bound_step: n_step,
+                    });
+                    if sub_lo != const_off || sub_len != const_len {
+                        trimmed_here.push((region_idx, const_off, const_len, sub_lo, sub_len));
+                    }
+                    cur_pr_len += 1;
+                }
+            }
+        }
+        mb.term_pub_range_ops = new_ops;
+        // Propagate trimmed constant `PubMemRange`s to matching `entry_pub_ranges` in other
+        // blocks of this function (e.g. loop headers that inherited `[lo, hi)` from `PromoteOvs`
+        // including the dropped prologue saved-nonvol slots at the top of `StackFrame`).
+        // Soundness is verified fail-closed by `check_partial_secrecy_bundle`.
+        for (ridx, old_lo, old_len, sub_lo, sub_len) in trimmed_here {
+            let mut dst_blocks: Vec<usize> = Vec::new();
+            for_each_edge_ref(&func.blocks[bi].term, |e| {
+                let d = e.target_block as usize;
+                if d != 0 && d < n_blocks && !dst_blocks.contains(&d) {
+                    dst_blocks.push(d);
+                }
+            });
+            let mut q = dst_blocks;
+            let mut seen = vec![false; n_blocks];
+            while let Some(di) = q.pop() {
+                if seen[di] {
+                    continue;
+                }
+                seen[di] = true;
+                let mut changed = false;
+                let n_prs = m3_func.blocks[di].entry_pub_ranges.len();
+                for pri in 0..n_prs {
+                    let pr = m3_func.blocks[di].entry_pub_ranges[pri];
+                    if pr.region_idx == ridx
+                        && func.blocks[di].nodes.get(pr.off_node as usize)
+                            == Some(&SymNode::Const(old_lo))
+                        && func.blocks[di].nodes.get(pr.len_node as usize)
+                            == Some(&SymNode::Const(old_len))
+                    {
+                        if let (Some(off_n), Some(len_n)) = (
+                            find_or_insert_entry_const(func, m3_func, di, sub_lo),
+                            find_or_insert_entry_const(func, m3_func, di, sub_len),
+                        ) {
+                            let old_end = old_lo + old_len;
+                            let new_end = sub_lo + sub_len;
+                            m3_func.blocks[di].entry_pub_ranges[pri].off_node = off_n;
+                            m3_func.blocks[di].entry_pub_ranges[pri].len_node = len_n;
+                            // Update any `pub_range_load` / `secret_store_survive` / `edge_ranges`
+                            // inside `di` that cached `Const(old_end)` for `pub_range_idx == pri`.
+                            if let Some(new_end_n) =
+                                find_or_push_const(&mut func.blocks[di].nodes, new_end)
+                            {
+                                let pri_u8 = pri as u8;
+                                let nodes_ref = &func.blocks[di].nodes;
+                                let is_old_end = |n: u16| {
+                                    nodes_ref.get(n as usize) == Some(&SymNode::Const(old_end))
+                                };
+                                for ic in &mut m3_func.blocks[di].inst_certs {
+                                    if let Some(ref mut prl) = ic.pub_range_load {
+                                        if prl.pub_range_idx == pri_u8
+                                            && is_old_end(prl.range_end_node)
+                                        {
+                                            prl.range_end_node = new_end_n;
+                                            prl.range_end_no_ovf_step = None;
+                                        }
+                                    }
+                                    for ps in &mut ic.secret_store_survive {
+                                        if ps.pub_range_idx == pri_u8 && is_old_end(ps.pr_end_node)
+                                        {
+                                            ps.pr_end_node = new_end_n;
+                                            ps.pr_end_no_ovf_step = None;
+                                        }
+                                    }
+                                }
+                                if let Some(ref mut prl) = m3_func.blocks[di].term_pub_range_load {
+                                    if prl.pub_range_idx == pri_u8 && is_old_end(prl.range_end_node)
+                                    {
+                                        prl.range_end_node = new_end_n;
+                                        prl.range_end_no_ovf_step = None;
+                                    }
+                                }
+                                for e in &mut m3_func.blocks[di].edge_ranges {
+                                    if e.src_idx == pri_u8 && is_old_end(e.src_end_node) {
+                                        e.src_end_node = new_end_n;
+                                        e.src_end_no_ovf_step = None;
+                                    }
+                                }
+                                for e in &mut m3_func.blocks[di].edge2_ranges {
+                                    if e.src_idx == pri_u8 && is_old_end(e.src_end_node) {
+                                        e.src_end_node = new_end_n;
+                                        e.src_end_no_ovf_step = None;
+                                    }
+                                }
+                                for e in &mut m3_func.blocks[di].exit_ranges {
+                                    if e.src_idx == pri_u8 && is_old_end(e.src_end_node) {
+                                        e.src_end_node = new_end_n;
+                                        e.src_end_no_ovf_step = None;
+                                    }
+                                }
+                                if let Some(ref mut cc) = m3_func.blocks[di].call_cert {
+                                    for cb in cc.region_pub_binds.iter_mut().flatten() {
+                                        if cb.caller_pr_idx == pri_u8
+                                            && is_old_end(cb.caller_end_node)
+                                        {
+                                            cb.caller_end_node = new_end_n;
+                                            cb.caller_end_no_ovf_step = None;
+                                        }
+                                    }
+                                    for cb in cc.entry_range_binds.iter_mut().flatten() {
+                                        if cb.caller_pr_idx == pri_u8
+                                            && is_old_end(cb.caller_end_node)
+                                        {
+                                            cb.caller_end_node = new_end_n;
+                                            cb.caller_end_no_ovf_step = None;
+                                        }
+                                    }
+                                    for e in &mut cc.ret_edge_ranges {
+                                        if e.src_idx == pri_u8 && is_old_end(e.src_end_node) {
+                                            e.src_end_node = new_end_n;
+                                            e.src_end_no_ovf_step = None;
+                                        }
+                                    }
+                                    for e in &mut cc.alt_ret_edge_ranges {
+                                        if e.src_idx == pri_u8 && is_old_end(e.src_end_node) {
+                                            e.src_end_node = new_end_n;
+                                            e.src_end_no_ovf_step = None;
+                                        }
+                                    }
+                                }
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    for_each_edge_ref(&func.blocks[di].term, |e| {
+                        let d2 = e.target_block as usize;
+                        if d2 != 0 && d2 < n_blocks && !seen[d2] {
+                            q.push(d2);
+                        }
+                    });
+                }
+            }
+        }
+    }
 }
 
 pub fn check_partial_module_bundle(

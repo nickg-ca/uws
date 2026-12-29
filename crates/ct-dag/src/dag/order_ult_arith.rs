@@ -1421,8 +1421,8 @@ impl ProofCtx {
                         }
                     }
                 }
-                if let Some(&(g, nb, eq_b_nb)) = self.norm_cache.get(b as usize) {
-                    if g == self.norm_cache_gen && nb != b && eq_b_nb.is_some() {
+                if let Some((nb, eq_b_nb)) = self.norm_cache_get(b) {
+                    if nb != b && eq_b_nb.is_some() {
                         push_sub_hit(nb, None, eq_b_nb);
                         if let Some(eq_cands) = self.eq_adj.get(&nb) {
                             for &(eb, eq_step, forward) in eq_cands {

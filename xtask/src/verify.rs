@@ -118,16 +118,61 @@ pub(crate) fn verify_safety_binary(efi_path: &Path, map_path: &Path, verbose: bo
         efi_path.display(),
     );
     let trampoline_ret_rip = fault_handoff::resolve_post_ebs_trampoline_ret_rip(&pe, &symbols)?;
-    let (summary, scrub_stats, exc_summary, panic_summary, stage_summary, tramp_summary) =
+    let (summary, scrub_stats, exc_summary, panic_summary, stage_summary, tramp_summary, post_ms) =
         thread::Builder::new()
             .name("xtask-verify-m2".into())
             .stack_size(128 * 1024 * 1024)
             .spawn(move || -> Result<_> {
-                let scrub_stats =
-                    fault_handoff::verify_scrub_live_secrets_zeroization(&pe, &symbols)?;
-                let exc_summary = fault_handoff::verify_cpu_exception_handler_m2(&pe, &symbols)?;
-                let panic_summary = fault_handoff::verify_panic_claim_and_scrub(&pe, &symbols)?;
-                let stage_summary = fault_handoff::verify_post_ebs_stage_handoff(&pe, &symbols)?;
+                let t_post = Instant::now();
+                let (scrub_stats, exc_summary, panic_summary, stage_summary) =
+                    thread::scope(|s| -> Result<_> {
+                        let pe_ref = &pe;
+                        let syms_ref = &symbols;
+                        let h_scrub = thread::Builder::new()
+                            .name("m2-post-scrub".into())
+                            .stack_size(64 * 1024 * 1024)
+                            .spawn_scoped(s, move || {
+                                fault_handoff::verify_scrub_live_secrets_zeroization(
+                                    pe_ref, syms_ref,
+                                )
+                            })
+                            .map_err(|e| format!("spawn m2-post-scrub: {e}"))?;
+                        let h_exc = thread::Builder::new()
+                            .name("m2-post-exc".into())
+                            .stack_size(64 * 1024 * 1024)
+                            .spawn_scoped(s, move || {
+                                fault_handoff::verify_cpu_exception_handler_m2(pe_ref, syms_ref)
+                            })
+                            .map_err(|e| format!("spawn m2-post-exc: {e}"))?;
+                        let h_panic = thread::Builder::new()
+                            .name("m2-post-panic".into())
+                            .stack_size(64 * 1024 * 1024)
+                            .spawn_scoped(s, move || {
+                                fault_handoff::verify_panic_claim_and_scrub(pe_ref, syms_ref)
+                            })
+                            .map_err(|e| format!("spawn m2-post-panic: {e}"))?;
+                        let h_stage = thread::Builder::new()
+                            .name("m2-post-stage".into())
+                            .stack_size(64 * 1024 * 1024)
+                            .spawn_scoped(s, move || {
+                                fault_handoff::verify_post_ebs_stage_handoff(pe_ref, syms_ref)
+                            })
+                            .map_err(|e| format!("spawn m2-post-stage: {e}"))?;
+                        let scrub = h_scrub
+                            .join()
+                            .map_err(|_| "m2-post-scrub panicked".to_string())??;
+                        let exc = h_exc
+                            .join()
+                            .map_err(|_| "m2-post-exc panicked".to_string())??;
+                        let panic = h_panic
+                            .join()
+                            .map_err(|_| "m2-post-panic panicked".to_string())??;
+                        let stage = h_stage
+                            .join()
+                            .map_err(|_| "m2-post-stage panicked".to_string())??;
+                        Ok((scrub, exc, panic, stage))
+                    })?;
+                let post_ms = t_post.elapsed().as_millis();
                 let (summary, layout, funcs, irq_cert_idx) =
                     boundaries::verify_safety_compositional_on_pe_opts_with_bundle(
                         &pe,
@@ -136,6 +181,7 @@ pub(crate) fn verify_safety_binary(efi_path: &Path, map_path: &Path, verbose: bo
                         boundaries::DEFAULT_MODULE_DEADLINE_SECS,
                         verbose,
                     )?;
+                let t_tramp = Instant::now();
                 let tramp_summary = fault_handoff::verify_post_ebs_enter_trampoline_m2(
                     &pe,
                     &symbols,
@@ -143,6 +189,7 @@ pub(crate) fn verify_safety_binary(efi_path: &Path, map_path: &Path, verbose: bo
                     &funcs,
                     irq_cert_idx,
                 )?;
+                let tramp_ms = t_tramp.elapsed().as_millis();
                 Ok((
                     summary,
                     scrub_stats,
@@ -150,6 +197,7 @@ pub(crate) fn verify_safety_binary(efi_path: &Path, map_path: &Path, verbose: bo
                     panic_summary,
                     stage_summary,
                     tramp_summary,
+                    (post_ms, tramp_ms),
                 ))
             })
             .map_err(|e| format!("spawn verify-m2 worker thread: {e}"))?
@@ -229,6 +277,11 @@ pub(crate) fn verify_safety_binary(efi_path: &Path, map_path: &Path, verbose: bo
             steady_state::STEADY_STATE_MIN_STACK_HEADROOM_BYTES / 1024
         ));
     }
+    eprintln!(
+        "xtask: M2 post-M2 checks wall={:.2}s (4 parallel), trampoline={:.2}s",
+        (post_ms.0 as f64) / 1000.0,
+        (post_ms.1 as f64) / 1000.0,
+    );
     eprintln!(
         "xtask: verified M2 steady-state safety & CFI (`run_network` @ {:#x}, `uws_irq_eoi_isr` @ {:#x}): {} unique funcs ({} certified instances), {} blocks, {} insts, max stack {} / {} B (headroom {} B / {:.1} KiB, incl. IRQ/ISR frame), {} indirect branches in {} ({:.2}s)",
         summary.run_network_rip,

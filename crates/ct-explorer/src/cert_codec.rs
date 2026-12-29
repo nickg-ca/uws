@@ -204,7 +204,7 @@ impl<'a> Reader<'a> {
 // Primitive / ISA / Domain encodings
 // ============================================================================
 
-fn w_width(w: &mut Writer, v: Width) {
+pub(crate) fn w_width(w: &mut Writer, v: Width) {
     w.u8(match v {
         Width::W8 => 0,
         Width::W16 => 1,
@@ -213,7 +213,7 @@ fn w_width(w: &mut Writer, v: Width) {
     });
 }
 
-fn r_width(r: &mut Reader<'_>) -> Result<Width, String> {
+pub(crate) fn r_width(r: &mut Reader<'_>) -> Result<Width, String> {
     match r.u8()? {
         0 => Ok(Width::W8),
         1 => Ok(Width::W16),
@@ -384,7 +384,7 @@ fn r_abs_byte_pub(r: &mut Reader<'_>) -> Result<AbsBytePub, String> {
     }
 }
 
-fn w_abs_byte(w: &mut Writer, v: AbsByte) {
+pub(crate) fn w_abs_byte(w: &mut Writer, v: AbsByte) {
     match v {
         AbsByte::Secret => w.u8(0),
         AbsByte::Const(b) => {
@@ -421,7 +421,7 @@ fn r_abs_byte(r: &mut Reader<'_>) -> Result<AbsByte, String> {
     }
 }
 
-fn w_sym_flags(w: &mut Writer, v: SymFlags) {
+pub(crate) fn w_sym_flags(w: &mut Writer, v: SymFlags) {
     w_abs_flag(w, v.cf);
     w_abs_flag(w, v.pf);
     w_abs_flag(w, v.af);
@@ -445,7 +445,7 @@ fn r_sym_flags(r: &mut Reader<'_>) -> Result<SymFlags, String> {
     })
 }
 
-fn w_sym_node(w: &mut Writer, n: &SymNode) {
+pub(crate) fn w_sym_node(w: &mut Writer, n: &SymNode) {
     match *n {
         SymNode::Const(c) => {
             w.u8(0);
@@ -867,7 +867,7 @@ fn r_sym_node(r: &mut Reader<'_>) -> Result<SymNode, String> {
     }
 }
 
-fn w_constraint(w: &mut Writer, c: &Constraint) {
+pub(crate) fn w_constraint(w: &mut Writer, c: &Constraint) {
     match *c {
         Constraint::Eq { a, b } => {
             w.u8(0);
@@ -1155,7 +1155,7 @@ fn r_proof_rule(r: &mut Reader<'_>) -> Result<ProofRule, String> {
     }
 }
 
-fn w_verified_step(w: &mut Writer, v: &VerifiedStep) {
+pub(crate) fn w_verified_step(w: &mut Writer, v: &VerifiedStep) {
     w_proof_rule(w, &v.rule);
     w_constraint(w, &v.out);
 }
@@ -1265,7 +1265,7 @@ fn r_region_default(r: &mut Reader<'_>) -> Result<RegionDefault, String> {
     }
 }
 
-fn w_mem_region_spec(w: &mut Writer, m: &MemRegionSpec) {
+pub(crate) fn w_mem_region_spec(w: &mut Writer, m: &MemRegionSpec) {
     w_region_kind(w, m.kind);
     w.u16(m.base_node);
     w.u16(m.len_node);
@@ -1325,7 +1325,7 @@ fn r_region_val_inv_kind(r: &mut Reader<'_>) -> Result<RegionValInvKind, String>
     }
 }
 
-fn w_region_val_inv(w: &mut Writer, v: &RegionValInv) {
+pub(crate) fn w_region_val_inv(w: &mut Writer, v: &RegionValInv) {
     w.u8(v.region_idx);
     w.u32(v.start_off);
     w.u32(v.end_off);
@@ -1345,7 +1345,7 @@ fn r_region_val_inv(r: &mut Reader<'_>) -> Result<RegionValInv, String> {
     })
 }
 
-fn w_tracked_mem_byte(w: &mut Writer, t: &TrackedMemByte) {
+pub(crate) fn w_tracked_mem_byte(w: &mut Writer, t: &TrackedMemByte) {
     w.u8(t.region_idx);
     w.u32(t.off);
     w_abs_byte(w, t.val);
@@ -2223,7 +2223,7 @@ fn r_func_cert(r: &mut Reader<'_>) -> Result<OwnedFuncCert, String> {
 // Owned M3 Certificate Types
 // ============================================================================
 
-fn w_pub_mem_range(w: &mut Writer, p: &PubMemRange) {
+pub(crate) fn w_pub_mem_range(w: &mut Writer, p: &PubMemRange) {
     w.u8(p.region_idx);
     w.u16(p.off_node);
     w.u16(p.len_node);
@@ -2775,6 +2775,18 @@ pub fn encode_declared_fn_spec(s: &DeclaredFnSpec) -> Vec<u8> {
     w.into_vec()
 }
 
+pub fn decode_declared_fn_spec(bytes: &[u8]) -> Result<DeclaredFnSpec, String> {
+    let mut r = Reader::new(bytes);
+    let spec = r_declared_fn_spec(&mut r)?;
+    if r.remaining() != 0 {
+        return Err(format!(
+            "cert_codec: trailing {} bytes after declared_fn_spec",
+            r.remaining()
+        ));
+    }
+    Ok(spec)
+}
+
 pub fn encode_steady_state_layout(l: &OwnedSteadyStateLayout) -> Vec<u8> {
     let mut w = Writer::new();
     w.u64(l.run_network_rip);
@@ -2789,7 +2801,7 @@ pub fn encode_steady_state_layout(l: &OwnedSteadyStateLayout) -> Vec<u8> {
     w.into_vec()
 }
 
-fn w_module_id(w: &mut Writer, id: BoundaryModuleId) {
+pub(crate) fn w_module_id(w: &mut Writer, id: BoundaryModuleId) {
     match id {
         BoundaryModuleId::Source(_) => {
             w.u8(1);
@@ -2806,7 +2818,7 @@ fn w_module_id(w: &mut Writer, id: BoundaryModuleId) {
     }
 }
 
-fn r_module_id(r: &mut Reader<'_>) -> Result<BoundaryModuleId, String> {
+pub(crate) fn r_module_id(r: &mut Reader<'_>) -> Result<BoundaryModuleId, String> {
     let tag = r.u8()?;
     match tag {
         0 => {

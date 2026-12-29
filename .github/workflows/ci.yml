@@ -105,6 +105,13 @@ jobs:
             ~/.cargo/git
             target
           key: verify-m2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Cache untrusted M2 compositional unit certificates (re-checked fail-closed)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: build/cert-cache
+          key: cert-cache-m2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/ct-contracts/**', 'crates/ct-explorer/**', 'crates/ct-dag/**', 'crates/x86-ct/**', 'crates/kernel/**', 'crates/tls/**', 'crates/net/**', 'crates/http/**', 'crates/gcp-codecs/**', 'crates/mmu/**', 'crates/content-format/**') }}
+          restore-keys: |
+            cert-cache-m2-${{ runner.os }}-
       - name: Verify M2 steady-state bundle
         run: cargo xtask verify-m2 --skip-verus
         env:
@@ -138,6 +145,13 @@ jobs:
             ~/.cargo/git
             target
           key: verify-m3-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Cache untrusted M3 compositional unit certificates (re-checked fail-closed)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: build/cert-cache
+          key: cert-cache-m3-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/ct-contracts/**', 'crates/ct-explorer/**', 'crates/ct-dag/**', 'crates/x86-ct/**', 'crates/kernel/**', 'crates/tls/**', 'crates/net/**', 'crates/http/**', 'crates/gcp-codecs/**', 'crates/mmu/**', 'crates/content-format/**') }}
+          restore-keys: |
+            cert-cache-m3-${{ runner.os }}-
       - name: Verify M3 steady-state secrecy bundle
         run: cargo xtask verify-m3
         env:

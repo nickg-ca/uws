@@ -1,11 +1,12 @@
 //! Partial module checks, RSP bound injection, global compositional bundle merge,
 //! and standalone / whole-kernel compositional verification entry points.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use uws_x86_ct::isa::model::ReleasePointSpec;
+use uws_x86_ct::isa::model::{ReleasePointSpec, X86Inst};
 use uws_x86_ct::symbolic::block::check_symbolic_block_cert;
 use uws_x86_ct::symbolic::cert::SymbolicPolicy;
 use uws_x86_ct::symbolic::cert::{BlockCert, FuncCert, check_func_wf_exec};
@@ -24,10 +25,9 @@ use super::super::steady_state::{
 use uws_ct_dag::dag::SymDag;
 use uws_ct_dag::pe::PeSections;
 use uws_ct_explorer::cert_cache::{
-    build_unit_cache_key, cache_dir, cache_enabled, read_cached_bytes, write_cached_bytes,
-};
-use uws_ct_explorer::cert_codec::{
-    decode_unit_cert, encode_declared_fn_spec, encode_steady_state_layout, encode_unit_cert,
+    build_layout_cache_key_and_manifest, build_spec_cache_key_and_manifest, cache_dir,
+    cache_enabled, cache_stats, load_and_rebase_cached_unit, record_cache_hit, record_cache_miss,
+    reset_cache_stats, write_cached_unit,
 };
 use uws_ct_explorer::contracts::bind::enforce_declared_exit_spec_with_release;
 pub use uws_ct_explorer::contracts::project_nv::check_partial_module_bundle;
@@ -44,8 +44,723 @@ use uws_ct_explorer::explorer::{
     BundleBuilder, OwnedAltExitSpec, OwnedBlockCert, OwnedCertifiedFunc, OwnedFuncCert,
     OwnedFuncReleaseCert, OwnedSteadyStateLayout, OwnedTermCert, SafetyExplorerConfig,
     SecrecyExplorerConfig, build_uws_irq_eoi_isr_release_cert, check_owned_safety_bundle,
-    check_owned_secrecy_bundle, check_partial_secrecy_bundle, diagnose_owned_secrecy_bundle,
+    check_owned_secrecy_bundle, check_partial_secrecy_bundle, decode_at_rip,
+    diagnose_owned_secrecy_bundle,
 };
+
+// ============================================================================
+// Phase Profiling + Static LPT Priority Heuristic + Dynamic Workqueue
+// ============================================================================
+
+fn profile_enabled(verbose: bool) -> bool {
+    verbose
+        || std::env::var("UWS_VERIFY_PROFILE")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+struct PhaseStats {
+    tag: &'static str,
+    root_ms: u128,
+    root_cache_hit: bool,
+    pool_wall_ms: u128,
+    full_units: usize,
+    full_sum_ms: u128,
+    proj_hits: usize,
+    proj_sum_ms: u128,
+    proj_fallbacks: usize,
+    fallback_sum_ms: u128,
+    cache_hits: usize,
+    cache_misses: usize,
+    speculative_unused: usize,
+    merge_prep_ms: u128,
+    check_bundle_ms: u128,
+    module_timings: Vec<(String, u128)>,
+}
+
+impl PhaseStats {
+    fn print(&self, show_top: bool) {
+        let root_src = if self.root_cache_hit {
+            "cache"
+        } else {
+            "synth"
+        };
+        eprintln!(
+            "[{}-phases] pool_wall={:.2}s | root={:.2}s ({root_src}) | full={} (sum={:.2}s) | proj={} hit (sum={:.2}s), {} fallback (sum={:.2}s) | cache={}/{} hit/miss | spec_unused={} | merge={:.2}s | check_{}_bundle={:.2}s",
+            self.tag,
+            (self.pool_wall_ms as f64) / 1000.0,
+            (self.root_ms as f64) / 1000.0,
+            self.full_units,
+            (self.full_sum_ms as f64) / 1000.0,
+            self.proj_hits,
+            (self.proj_sum_ms as f64) / 1000.0,
+            self.proj_fallbacks,
+            (self.fallback_sum_ms as f64) / 1000.0,
+            self.cache_hits,
+            self.cache_misses,
+            self.speculative_unused,
+            (self.merge_prep_ms as f64) / 1000.0,
+            self.tag,
+            (self.check_bundle_ms as f64) / 1000.0,
+        );
+        if show_top && !self.module_timings.is_empty() {
+            let mut sorted = self.module_timings.clone();
+            sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            eprintln!("[{}-phases] top-10 slowest units:", self.tag);
+            for (rank, (label, ms)) in sorted.iter().take(10).enumerate() {
+                eprintln!(
+                    "  {:2}. {:<48} {:>7.2}s",
+                    rank + 1,
+                    label,
+                    (*ms as f64) / 1000.0
+                );
+            }
+        }
+    }
+}
+
+/// Fast static LPT priority score per contract `entry_rip`: reachable internal `.text` bytes
+/// stopping at other boundary entries (bounded so total cost is a few milliseconds).
+fn compute_module_priorities(pe: &PeSections, table: &BoundaryContractTable) -> HashMap<u64, u64> {
+    const MAX_BYTES_PER_MOD: u64 = 128 * 1024;
+    const MAX_INSTS_PER_MOD: usize = 16_384;
+
+    let code_end = pe.code_base.saturating_add(pe.code.len() as u64);
+    let boundary_rips: HashSet<u64> = table.contracts.iter().map(|c| c.entry_rip).collect();
+    let mut out = HashMap::with_capacity(table.contracts.len());
+
+    for c in &table.contracts {
+        let entry = c.entry_rip;
+        if entry < pe.code_base || entry >= code_end {
+            out.insert(entry, 0);
+            continue;
+        }
+        let mut visited: HashSet<u64> = HashSet::new();
+        let mut work: Vec<u64> = vec![entry];
+        let mut total_bytes: u64 = 0;
+        let mut inst_count: usize = 0;
+
+        while let Some(mut rip) = work.pop() {
+            while rip >= pe.code_base
+                && rip < code_end
+                && inst_count < MAX_INSTS_PER_MOD
+                && total_bytes < MAX_BYTES_PER_MOD
+                && visited.insert(rip)
+            {
+                let Ok((inst, len)) = decode_at_rip(pe.code_base, &pe.code, rip) else {
+                    break;
+                };
+                let len_u64 = len as u64;
+                total_bytes = total_bytes.saturating_add(len_u64);
+                inst_count += 1;
+                let next = rip.wrapping_add(len_u64);
+                match inst {
+                    X86Inst::Jmp { target } => {
+                        if target >= pe.code_base
+                            && target < code_end
+                            && (target == entry || !boundary_rips.contains(&target))
+                            && !visited.contains(&target)
+                        {
+                            work.push(target);
+                        }
+                        break;
+                    }
+                    X86Inst::Jcc { target, .. } => {
+                        if target >= pe.code_base
+                            && target < code_end
+                            && (target == entry || !boundary_rips.contains(&target))
+                            && !visited.contains(&target)
+                        {
+                            work.push(target);
+                        }
+                        rip = next;
+                    }
+                    X86Inst::Call { target } => {
+                        if target >= pe.code_base
+                            && target < code_end
+                            && (target == entry || !boundary_rips.contains(&target))
+                            && !visited.contains(&target)
+                        {
+                            work.push(target);
+                        }
+                        rip = next;
+                    }
+                    X86Inst::Ret | X86Inst::Iretq | X86Inst::Ud2 => break,
+                    X86Inst::Hlt => {
+                        if next >= pe.code_base && next < code_end && !visited.contains(&next) {
+                            work.push(next);
+                        }
+                        break;
+                    }
+                    _ => {
+                        rip = next;
+                    }
+                }
+            }
+        }
+        out.insert(entry, total_bytes);
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SchedJob {
+    Root,
+    Full {
+        rip: u64,
+        variant: usize,
+        full_nv: u16,
+        speculative: bool,
+    },
+    Subset {
+        rip: u64,
+        variant: usize,
+        nv_mask: u16,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrioritizedJob {
+    priority: u64,
+    kind_rank: u8, // 2 = Root, 1 = Full, 0 = Subset
+    key: (u64, usize, u16),
+    job: SchedJob,
+}
+
+impl Ord for PrioritizedJob {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.priority
+            .cmp(&other.priority)
+            .then_with(|| self.kind_rank.cmp(&other.kind_rank))
+            .then_with(|| Reverse(self.key).cmp(&Reverse(other.key)))
+    }
+}
+
+impl PartialOrd for PrioritizedJob {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct RootRunOutcome {
+    unit: CompositionalUnitCert,
+    layout: OwnedSteadyStateLayout,
+    elapsed_ms: u128,
+    cache_hit: bool,
+}
+
+struct FullRunOutcome {
+    unit: CompositionalUnitCert,
+    elapsed_ms: u128,
+    cache_hit: bool,
+    label: String,
+}
+
+struct SubsetRunOutcome {
+    unit: CompositionalUnitCert,
+    projected: bool,
+    proj_ms: u128,
+    fallback_ms: u128,
+    cache_hit: bool,
+    label: String,
+}
+
+struct SchedulerResult {
+    root: RootRunOutcome,
+    module_units: Vec<CompositionalUnitCert>,
+    stats: PhaseStats,
+}
+
+/// Unified dynamic LPT priority Condvar scheduler shared by M2 and M3.
+///
+/// Overlaps `Root` (`run_network` / `serve_loop`) with statically reachable full-`nv_mask`
+/// variant-0 contracts from `t=0`. Dead/unreachable speculative contracts never abort the run
+/// (their errors are only surfaced if demanded) and are deferred once `Root` completes.
+/// Whenever a `Full` finishes, any waiting subset `nv_mask` requests for that `(rip, variant)`
+/// are woken immediately.
+#[allow(clippy::too_many_arguments)]
+fn run_compositional_scheduler<FRoot, FFull, FSubset>(
+    tag: &'static str,
+    worker_prefix: &'static str,
+    max_workers: usize,
+    table: &BoundaryContractTable,
+    func_static_refs: &HashMap<u64, HashSet<u64>>,
+    priorities: &HashMap<u64, u64>,
+    run_root: FRoot,
+    run_full: FFull,
+    run_subset: FSubset,
+) -> Result<SchedulerResult, String>
+where
+    FRoot: Fn() -> Result<RootRunOutcome, String> + Sync,
+    FFull: Fn(u64, usize, u16) -> Result<FullRunOutcome, String> + Sync,
+    FSubset:
+        Fn(u64, usize, u16, &Arc<CompositionalUnitCert>) -> Result<SubsetRunOutcome, String> + Sync,
+{
+    let t_pool = Instant::now();
+
+    struct WorkState {
+        root_done: bool,
+        root_result: Option<RootRunOutcome>,
+        heap: BinaryHeap<PrioritizedJob>,
+        queued_non_spec: usize,
+        active_non_spec: usize,
+        full_scheduled: HashSet<(u64, usize)>,
+        full_units: HashMap<(u64, usize), Arc<CompositionalUnitCert>>,
+        full_errors: HashMap<(u64, usize), String>,
+        waiting_subsets: HashMap<(u64, usize), Vec<u16>>,
+        demanded_keys: HashSet<(u64, usize, u16)>,
+        completed_units: HashMap<(u64, usize, u16), Arc<CompositionalUnitCert>>,
+        first_err: Option<String>,
+        done: bool,
+        full_units_done: usize,
+        full_sum_ms: u128,
+        proj_hits: usize,
+        proj_sum_ms: u128,
+        proj_fallbacks: usize,
+        fallback_sum_ms: u128,
+        cache_hits: usize,
+        cache_misses: usize,
+        module_timings: Vec<(String, u128)>,
+    }
+
+    let mut initial_heap = BinaryHeap::new();
+    let mut initial_full_scheduled = HashSet::new();
+
+    initial_heap.push(PrioritizedJob {
+        priority: u64::MAX,
+        kind_rank: 2,
+        key: (0, 0, 0),
+        job: SchedJob::Root,
+    });
+
+    // Pre-seed statically reachable primary (variant 0) contracts as speculative LPT jobs.
+    let mut preseed_rips: Vec<(u64, u64, u16)> = Vec::new();
+    for c in &table.contracts {
+        if c.id == BoundaryModuleId::IsrEoi || !func_static_refs.contains_key(&c.entry_rip) {
+            continue;
+        }
+        let prio = priorities.get(&c.entry_rip).copied().unwrap_or(0);
+        preseed_rips.push((prio, c.entry_rip, c.spec.preserved_nonvol_mask()));
+    }
+    preseed_rips.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (prio, rip, full_nv) in preseed_rips {
+        if initial_full_scheduled.insert((rip, 0)) {
+            initial_heap.push(PrioritizedJob {
+                priority: prio,
+                kind_rank: 1,
+                key: (rip, 0, full_nv),
+                job: SchedJob::Full {
+                    rip,
+                    variant: 0,
+                    full_nv,
+                    speculative: true,
+                },
+            });
+        }
+    }
+
+    let state = Mutex::new(WorkState {
+        root_done: false,
+        root_result: None,
+        heap: initial_heap,
+        queued_non_spec: 1, // Root
+        active_non_spec: 0,
+        full_scheduled: initial_full_scheduled,
+        full_units: HashMap::new(),
+        full_errors: HashMap::new(),
+        waiting_subsets: HashMap::new(),
+        demanded_keys: HashSet::new(),
+        completed_units: HashMap::new(),
+        first_err: None,
+        done: false,
+        full_units_done: 0,
+        full_sum_ms: 0,
+        proj_hits: 0,
+        proj_sum_ms: 0,
+        proj_fallbacks: 0,
+        fallback_sum_ms: 0,
+        cache_hits: 0,
+        cache_misses: 0,
+        module_timings: Vec::new(),
+    });
+    let cv = Condvar::new();
+
+    let enqueue_stubs = |guard: &mut WorkState, root_unit: &CompositionalUnitCert| {
+        let mut q: VecDeque<(u64, usize, u16)> = VecDeque::new();
+        let mut initial_keys: Vec<(u64, usize, u16)> =
+            root_unit.stub_targets.values().copied().collect();
+        initial_keys.sort_unstable();
+        initial_keys.dedup();
+        for k in initial_keys {
+            q.push_back(k);
+        }
+        while let Some((rip, variant, nv_mask)) = q.pop_front() {
+            if !guard.demanded_keys.insert((rip, variant, nv_mask)) {
+                continue;
+            }
+            if let Some(full_u) = guard.full_units.get(&(rip, variant)).cloned() {
+                if nv_mask == full_u.key.2 {
+                    let mut child_keys: Vec<(u64, usize, u16)> =
+                        full_u.stub_targets.values().copied().collect();
+                    child_keys.sort_unstable();
+                    child_keys.dedup();
+                    guard
+                        .completed_units
+                        .insert((rip, variant, nv_mask), full_u);
+                    for ck in child_keys {
+                        q.push_back(ck);
+                    }
+                } else {
+                    let prio = priorities.get(&rip).copied().unwrap_or(0);
+                    guard.heap.push(PrioritizedJob {
+                        priority: prio,
+                        kind_rank: 0,
+                        key: (rip, variant, nv_mask),
+                        job: SchedJob::Subset {
+                            rip,
+                            variant,
+                            nv_mask,
+                        },
+                    });
+                    guard.queued_non_spec += 1;
+                }
+            } else if let Some(err) = guard.full_errors.get(&(rip, variant)).cloned() {
+                if guard.first_err.is_none() {
+                    guard.first_err = Some(err);
+                }
+                return;
+            } else {
+                guard
+                    .waiting_subsets
+                    .entry((rip, variant))
+                    .or_default()
+                    .push(nv_mask);
+                if guard.full_scheduled.insert((rip, variant)) {
+                    let Some(contract) = table.lookup_by_rip(rip) else {
+                        if guard.first_err.is_none() {
+                            guard.first_err = Some(format!(
+                                "compositional merge: unknown boundary RIP {rip:#x}"
+                            ));
+                        }
+                        return;
+                    };
+                    if contract.id == BoundaryModuleId::IsrEoi {
+                        if guard.first_err.is_none() {
+                            guard.first_err = Some(format!(
+                                "compositional merge: non-IRQ Call targets ISR `{}` @ {rip:#x}",
+                                contract.id.name()
+                            ));
+                        }
+                        return;
+                    }
+                    let Some(base_spec) = contract.spec_variant(variant) else {
+                        if guard.first_err.is_none() {
+                            guard.first_err = Some(format!(
+                                "compositional merge: unknown variant {variant} for `{}` @ {rip:#x}",
+                                contract.id.name()
+                            ));
+                        }
+                        return;
+                    };
+                    let full_nv = base_spec.preserved_nonvol_mask();
+                    let prio = priorities.get(&rip).copied().unwrap_or(0);
+                    guard.heap.push(PrioritizedJob {
+                        priority: prio,
+                        kind_rank: 1,
+                        key: (rip, variant, full_nv),
+                        job: SchedJob::Full {
+                            rip,
+                            variant,
+                            full_nv,
+                            speculative: false,
+                        },
+                    });
+                    guard.queued_non_spec += 1;
+                }
+            }
+        }
+    };
+
+    let worker_cnt = max_workers.max(1);
+    std::thread::scope(|s| -> Result<(), String> {
+        let mut handles = Vec::with_capacity(worker_cnt);
+        for wi in 0..worker_cnt {
+            let st_ref = &state;
+            let cv_ref = &cv;
+            let root_ref = &run_root;
+            let full_ref = &run_full;
+            let sub_ref = &run_subset;
+            let stack_sz = if wi == 0 {
+                128 * 1024 * 1024
+            } else {
+                64 * 1024 * 1024
+            };
+            let h = std::thread::Builder::new()
+                .name(format!("{worker_prefix}-w{wi}"))
+                .stack_size(stack_sz)
+                .spawn_scoped(s, move || {
+                    loop {
+                        let job = {
+                            let mut guard = st_ref.lock().unwrap();
+                            loop {
+                                if guard.first_err.is_some() || guard.done {
+                                    return;
+                                }
+                                if guard.root_done
+                                    && guard.queued_non_spec == 0
+                                    && guard.active_non_spec == 0
+                                    && guard.waiting_subsets.is_empty()
+                                {
+                                    guard.done = true;
+                                    cv_ref.notify_all();
+                                    return;
+                                }
+                                if let Some(pjob) = guard.heap.pop() {
+                                    match pjob.job {
+                                        SchedJob::Full {
+                                            rip,
+                                            variant,
+                                            speculative: true,
+                                            ..
+                                        } => {
+                                            // If root already finished and nothing currently demands
+                                            // this speculative unit, defer it instead of wasting CPU.
+                                            if guard.root_done
+                                                && !guard
+                                                    .waiting_subsets
+                                                    .contains_key(&(rip, variant))
+                                            {
+                                                guard.full_scheduled.remove(&(rip, variant));
+                                                continue;
+                                            }
+                                            break pjob.job;
+                                        }
+                                        _ => {
+                                            guard.queued_non_spec -= 1;
+                                            guard.active_non_spec += 1;
+                                            break pjob.job;
+                                        }
+                                    }
+                                }
+                                guard = cv_ref.wait(guard).unwrap();
+                            }
+                        };
+
+                        match job {
+                            SchedJob::Root => match root_ref() {
+                                Ok(outcome) => {
+                                    let mut guard = st_ref.lock().unwrap();
+                                    guard.active_non_spec -= 1;
+                                    guard.root_done = true;
+                                    if outcome.cache_hit {
+                                        guard.cache_hits += 1;
+                                    } else {
+                                        guard.cache_misses += 1;
+                                    }
+                                    enqueue_stubs(&mut guard, &outcome.unit);
+                                    guard.root_result = Some(outcome);
+                                    cv_ref.notify_all();
+                                }
+                                Err(err) => {
+                                    let mut guard = st_ref.lock().unwrap();
+                                    guard.active_non_spec -= 1;
+                                    if guard.first_err.is_none() {
+                                        guard.first_err = Some(err);
+                                    }
+                                    cv_ref.notify_all();
+                                    return;
+                                }
+                            },
+                            SchedJob::Full {
+                                rip,
+                                variant,
+                                full_nv,
+                                speculative,
+                            } => match full_ref(rip, variant, full_nv) {
+                                Ok(outcome) => {
+                                    let arc_u = Arc::new(outcome.unit);
+                                    let mut guard = st_ref.lock().unwrap();
+                                    if !speculative {
+                                        guard.active_non_spec -= 1;
+                                    }
+                                    guard.full_units_done += 1;
+                                    guard.full_sum_ms += outcome.elapsed_ms;
+                                    if outcome.cache_hit {
+                                        guard.cache_hits += 1;
+                                    } else {
+                                        guard.cache_misses += 1;
+                                    }
+                                    guard
+                                        .module_timings
+                                        .push((outcome.label, outcome.elapsed_ms));
+                                    guard.full_units.insert((rip, variant), Arc::clone(&arc_u));
+                                    if let Some(waiters) =
+                                        guard.waiting_subsets.remove(&(rip, variant))
+                                    {
+                                        for nv_mask in waiters {
+                                            if nv_mask == full_nv {
+                                                guard.completed_units.insert(
+                                                    (rip, variant, nv_mask),
+                                                    Arc::clone(&arc_u),
+                                                );
+                                                enqueue_stubs(&mut guard, &arc_u);
+                                            } else {
+                                                let prio =
+                                                    priorities.get(&rip).copied().unwrap_or(0);
+                                                guard.heap.push(PrioritizedJob {
+                                                    priority: prio,
+                                                    kind_rank: 0,
+                                                    key: (rip, variant, nv_mask),
+                                                    job: SchedJob::Subset {
+                                                        rip,
+                                                        variant,
+                                                        nv_mask,
+                                                    },
+                                                });
+                                                guard.queued_non_spec += 1;
+                                            }
+                                        }
+                                    }
+                                    cv_ref.notify_all();
+                                }
+                                Err(err) => {
+                                    let mut guard = st_ref.lock().unwrap();
+                                    if !speculative {
+                                        guard.active_non_spec -= 1;
+                                    }
+                                    let is_demanded =
+                                        guard.waiting_subsets.contains_key(&(rip, variant));
+                                    if !speculative || is_demanded {
+                                        if guard.first_err.is_none() {
+                                            guard.first_err = Some(err);
+                                        }
+                                        cv_ref.notify_all();
+                                        return;
+                                    } else {
+                                        guard.full_errors.insert((rip, variant), err);
+                                        cv_ref.notify_all();
+                                    }
+                                }
+                            },
+                            SchedJob::Subset {
+                                rip,
+                                variant,
+                                nv_mask,
+                            } => {
+                                let full_u = {
+                                    let guard = st_ref.lock().unwrap();
+                                    Arc::clone(&guard.full_units[&(rip, variant)])
+                                };
+                                match sub_ref(rip, variant, nv_mask, &full_u) {
+                                    Ok(outcome) => {
+                                        let arc_u = Arc::new(outcome.unit);
+                                        let mut guard = st_ref.lock().unwrap();
+                                        guard.active_non_spec -= 1;
+                                        if outcome.projected {
+                                            guard.proj_hits += 1;
+                                            guard.proj_sum_ms += outcome.proj_ms;
+                                        } else {
+                                            guard.proj_fallbacks += 1;
+                                            guard.proj_sum_ms += outcome.proj_ms;
+                                            guard.fallback_sum_ms += outcome.fallback_ms;
+                                            if outcome.cache_hit {
+                                                guard.cache_hits += 1;
+                                            } else {
+                                                guard.cache_misses += 1;
+                                            }
+                                            guard.module_timings.push((
+                                                outcome.label,
+                                                outcome.proj_ms + outcome.fallback_ms,
+                                            ));
+                                        }
+                                        guard
+                                            .completed_units
+                                            .insert((rip, variant, nv_mask), Arc::clone(&arc_u));
+                                        enqueue_stubs(&mut guard, &arc_u);
+                                        cv_ref.notify_all();
+                                    }
+                                    Err(err) => {
+                                        let mut guard = st_ref.lock().unwrap();
+                                        guard.active_non_spec -= 1;
+                                        if guard.first_err.is_none() {
+                                            guard.first_err = Some(err);
+                                        }
+                                        cv_ref.notify_all();
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+                .map_err(|e| format!("spawn {worker_prefix} worker {wi}: {e}"))?;
+            handles.push(h);
+        }
+        for h in handles {
+            h.join()
+                .map_err(|_| format!("{worker_prefix} worker panicked"))?;
+        }
+        Ok(())
+    })?;
+
+    let final_state = state.into_inner().unwrap();
+    if let Some(err) = final_state.first_err {
+        return Err(err);
+    }
+    let root = final_state
+        .root_result
+        .ok_or_else(|| format!("{tag}: scheduler finished without root result"))?;
+
+    let demanded_mvs: HashSet<(u64, usize)> = final_state
+        .demanded_keys
+        .iter()
+        .map(|&(r, v, _)| (r, v))
+        .collect();
+    let speculative_unused = final_state
+        .full_units
+        .keys()
+        .filter(|mv| !demanded_mvs.contains(*mv))
+        .count();
+
+    if final_state.completed_units.len() != final_state.demanded_keys.len() {
+        return Err(format!(
+            "{tag}: scheduler incomplete ({} completed vs {} demanded)",
+            final_state.completed_units.len(),
+            final_state.demanded_keys.len()
+        ));
+    }
+
+    let mut module_units: Vec<CompositionalUnitCert> = final_state
+        .completed_units
+        .into_values()
+        .map(|arc_u| Arc::try_unwrap(arc_u).unwrap_or_else(|a| (*a).clone()))
+        .collect();
+    module_units.sort_by_key(|u| u.key);
+
+    let stats = PhaseStats {
+        tag,
+        root_ms: root.elapsed_ms,
+        root_cache_hit: root.cache_hit,
+        pool_wall_ms: t_pool.elapsed().as_millis(),
+        full_units: final_state.full_units_done,
+        full_sum_ms: final_state.full_sum_ms,
+        proj_hits: final_state.proj_hits,
+        proj_sum_ms: final_state.proj_sum_ms,
+        proj_fallbacks: final_state.proj_fallbacks,
+        fallback_sum_ms: final_state.fallback_sum_ms,
+        cache_hits: final_state.cache_hits,
+        cache_misses: final_state.cache_misses,
+        speculative_unused,
+        merge_prep_ms: 0,
+        check_bundle_ms: 0,
+        module_timings: final_state.module_timings,
+    };
+
+    Ok(SchedulerResult {
+        root,
+        module_units,
+        stats,
+    })
+}
 
 // ============================================================================
 // Partial Module Check + Global Compositional Bundle Merge
@@ -534,6 +1249,19 @@ pub fn merge_compositional_safety_bundle(
     module_units: Vec<CompositionalUnitCert>,
     isr_cert: OwnedFuncCert,
 ) -> Result<(Vec<OwnedFuncCert>, Option<u16>), String> {
+    let (merged, irq, _, _) =
+        merge_compositional_safety_bundle_timed(pe, layout, root_unit, module_units, isr_cert)?;
+    Ok((merged, irq))
+}
+
+fn merge_compositional_safety_bundle_timed(
+    pe: &PeSections,
+    layout: &OwnedSteadyStateLayout,
+    root_unit: CompositionalUnitCert,
+    module_units: Vec<CompositionalUnitCert>,
+    isr_cert: OwnedFuncCert,
+) -> Result<(Vec<OwnedFuncCert>, Option<u16>, u128, u128), String> {
+    let t_merge = Instant::now();
     // Assign a global node ID to every real `OwnedFuncCert`:
     //   0             = root (`root_unit.root_cert`)
     //   1..           = module roots + internal helpers of every unit
@@ -802,7 +1530,9 @@ pub fn merge_compositional_safety_bundle(
         }
     }
 
+    let merge_prep_ms = t_merge.elapsed().as_millis();
     // Final frozen Verus-verified `check_m2_bundle` check!
+    let t_check = Instant::now();
     if !check_owned_safety_bundle(
         pe.code_base,
         &pe.code,
@@ -817,9 +1547,10 @@ pub fn merge_compositional_safety_bundle(
             "frozen `check_m2_bundle` REJECTED merged compositional bundle: {diag}"
         ));
     }
+    let check_bundle_ms = t_check.elapsed().as_millis();
 
     let _ = module_specs;
-    Ok((merged, final_isr_idx))
+    Ok((merged, final_isr_idx, merge_prep_ms, check_bundle_ms))
 }
 
 fn toposort_compositional_graph(
@@ -904,6 +1635,37 @@ pub fn merge_compositional_secrecy_bundle(
     isr_cert: OwnedFuncCert,
     isr_m3_cert: OwnedFuncReleaseCert,
 ) -> Result<(Vec<OwnedFuncCert>, Vec<OwnedFuncReleaseCert>, Option<u16>), String> {
+    let (merged, merged_m3, irq, _, _) = merge_compositional_secrecy_bundle_timed(
+        pe,
+        layout,
+        rps,
+        root_unit,
+        module_units,
+        isr_cert,
+        isr_m3_cert,
+    )?;
+    Ok((merged, merged_m3, irq))
+}
+
+fn merge_compositional_secrecy_bundle_timed(
+    pe: &PeSections,
+    layout: &OwnedSteadyStateLayout,
+    rps: &[ReleasePointSpec],
+    root_unit: CompositionalUnitCert,
+    module_units: Vec<CompositionalUnitCert>,
+    isr_cert: OwnedFuncCert,
+    isr_m3_cert: OwnedFuncReleaseCert,
+) -> Result<
+    (
+        Vec<OwnedFuncCert>,
+        Vec<OwnedFuncReleaseCert>,
+        Option<u16>,
+        u128,
+        u128,
+    ),
+    String,
+> {
+    let t_merge = Instant::now();
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     enum GlobalKey {
         Root,
@@ -1117,6 +1879,8 @@ pub fn merge_compositional_secrecy_bundle(
         }
     }
 
+    let merge_prep_ms = t_merge.elapsed().as_millis();
+    let t_check = Instant::now();
     if !check_owned_secrecy_bundle(
         pe.code_base,
         &pe.code,
@@ -1143,8 +1907,15 @@ pub fn merge_compositional_secrecy_bundle(
             "frozen `check_m3_bundle` REJECTED merged compositional bundle: {diag}"
         ));
     }
+    let check_bundle_ms = t_check.elapsed().as_millis();
 
-    Ok((merged, merged_m3, final_isr_idx))
+    Ok((
+        merged,
+        merged_m3,
+        final_isr_idx,
+        merge_prep_ms,
+        check_bundle_ms,
+    ))
 }
 
 fn diagnose_safety_bundle_failure(
@@ -1425,6 +2196,59 @@ fn reconstruct_and_check_cached_safety_unit(
     reconstruct_and_check_cached_unit(pe, table, isr_cert, unit, m2_stack_top, None)
 }
 
+fn verify_cached_root_matches_layout(
+    pe: &PeSections,
+    layout: &OwnedSteadyStateLayout,
+    root_cert: &OwnedFuncCert,
+    is_m3: bool,
+) -> Result<(), String> {
+    if root_cert.entry_rip != layout.run_network_rip {
+        return Err(format!(
+            "cached root entry_rip mismatch: {:#x} != {:#x}",
+            root_cert.entry_rip, layout.run_network_rip
+        ));
+    }
+    if root_cert.expected_irq_rip != Some(layout.isr_entry_rip) {
+        return Err("cached root expected_irq_rip mismatch".to_string());
+    }
+    if root_cert.num_func_vars != layout.num_func_vars {
+        return Err("cached root num_func_vars mismatch".to_string());
+    }
+    if !root_cert.func_nodes.starts_with(&layout.func_nodes) {
+        return Err("cached root func_nodes prefix mismatch".to_string());
+    }
+    if root_cert.preconditions != layout.preconditions {
+        return Err("cached root preconditions mismatch".to_string());
+    }
+    if root_cert.regions != layout.regions {
+        return Err("cached root regions mismatch".to_string());
+    }
+    if root_cert.entry_overrides != layout.entry_overrides {
+        return Err("cached root entry_overrides mismatch".to_string());
+    }
+    if root_cert.entry_core != layout.entry_core {
+        return Err("cached root entry_core mismatch".to_string());
+    }
+    for (bi, blk) in root_cert.blocks.iter().enumerate() {
+        if matches!(blk.term, OwnedTermCert::Ret(_) | OwnedTermCert::Iretq(_)) {
+            return Err(format!(
+                "cached root block[{bi}] @ {:#x} terminates with Ret/Iretq",
+                blk.entry_core.rip
+            ));
+        }
+    }
+    let mut candidate = layout.clone();
+    candidate.func_nodes = root_cert.func_nodes.clone();
+    candidate.region_invs = root_cert.region_invs.clone();
+    crate::witness::verify_post_synthesis_layout_witness(
+        &candidate,
+        pe.rdata_base,
+        &pe.rdata,
+        is_m3,
+    )
+    .map(|_| ())
+}
+
 fn reconstruct_and_check_cached_secrecy_unit(
     pe: &PeSections,
     table: &BoundaryContractTable,
@@ -1444,6 +2268,18 @@ fn reconstruct_and_check_cached_unit(
     m2_stack_top: Option<u64>,
     m3: Option<(&OwnedFuncReleaseCert, &[ReleasePointSpec])>,
 ) -> Result<(), String> {
+    if let Some(ref sp) = unit.declared_spec {
+        sp.matches_func_cert_spec(&unit.root_cert)
+            .map_err(|e| format!("cached unit spec mismatch for `{}`: {e}", unit.name))?;
+        if m3.is_some() {
+            let m3_root = unit
+                .m3_root_cert
+                .as_ref()
+                .ok_or_else(|| "cached M3 unit: missing m3_root_cert".to_string())?;
+            sp.matches_release_func_cert_spec(m3_root)
+                .map_err(|e| format!("cached M3 unit spec mismatch for `{}`: {e}", unit.name))?;
+        }
+    }
     let total_funcs = 1
         + unit.internal_callees.len()
         + unit.stub_targets.len()
@@ -1558,7 +2394,34 @@ fn certify_declared_spec_unit(
     deadline_secs: u64,
     verbose: bool,
 ) -> Result<(CompositionalUnitCert, usize, usize, u32), String> {
-    certify_declared_spec_unit_inner(
+    let (u, b, i, o, _) = certify_declared_spec_unit_inner_with_hit(
+        pe,
+        symbols,
+        table,
+        func_static_refs,
+        isr_cert,
+        None,
+        spec,
+        unit_key,
+        deadline_secs,
+        verbose,
+    )?;
+    Ok((u, b, i, o))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn certify_declared_spec_unit_with_hit(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    table: &BoundaryContractTable,
+    func_static_refs: &HashMap<u64, HashSet<u64>>,
+    isr_cert: &OwnedFuncCert,
+    spec: &DeclaredFnSpec,
+    unit_key: (u64, usize, u16),
+    deadline_secs: u64,
+    verbose: bool,
+) -> Result<(CompositionalUnitCert, usize, usize, u32, bool), String> {
+    certify_declared_spec_unit_inner_with_hit(
         pe,
         symbols,
         table,
@@ -1586,7 +2449,36 @@ fn certify_declared_secrecy_spec_unit(
     deadline_secs: u64,
     verbose: bool,
 ) -> Result<(CompositionalUnitCert, usize, usize, u32), String> {
-    certify_declared_spec_unit_inner(
+    let (u, b, i, o, _) = certify_declared_spec_unit_inner_with_hit(
+        pe,
+        symbols,
+        table,
+        func_static_refs,
+        isr_cert,
+        Some((isr_m3_cert, rps)),
+        spec,
+        unit_key,
+        deadline_secs,
+        verbose,
+    )?;
+    Ok((u, b, i, o))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn certify_declared_secrecy_spec_unit_with_hit(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    table: &BoundaryContractTable,
+    func_static_refs: &HashMap<u64, HashSet<u64>>,
+    isr_cert: &OwnedFuncCert,
+    isr_m3_cert: &OwnedFuncReleaseCert,
+    rps: &[ReleasePointSpec],
+    spec: &DeclaredFnSpec,
+    unit_key: (u64, usize, u16),
+    deadline_secs: u64,
+    verbose: bool,
+) -> Result<(CompositionalUnitCert, usize, usize, u32, bool), String> {
+    certify_declared_spec_unit_inner_with_hit(
         pe,
         symbols,
         table,
@@ -1601,7 +2493,7 @@ fn certify_declared_secrecy_spec_unit(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn certify_declared_spec_unit_inner(
+fn certify_declared_spec_unit_inner_with_hit(
     pe: &PeSections,
     symbols: &[(u64, String)],
     table: &BoundaryContractTable,
@@ -1612,68 +2504,74 @@ fn certify_declared_spec_unit_inner(
     unit_key: (u64, usize, u16),
     deadline_secs: u64,
     verbose: bool,
-) -> Result<(CompositionalUnitCert, usize, usize, u32), String> {
+) -> Result<(CompositionalUnitCert, usize, usize, u32, bool), String> {
     let use_cache = cache_enabled(false);
-    let cache_key = if use_cache {
-        let spec_bytes = encode_declared_fn_spec(spec);
-        let (tag, rps_opt) = match m3 {
-            Some((_, rps)) => (b"M3_UNIT".as_slice(), Some(rps)),
-            None => (b"M2_UNIT".as_slice(), None),
+    let cache_entry = if use_cache {
+        let tag = match m3 {
+            Some(_) => b"M3_UNIT".as_slice(),
+            None => b"M2_UNIT".as_slice(),
         };
-        Some(build_unit_cache_key(
+        let rps_opt = m3.map(|(_, rps)| rps);
+        Some(build_spec_cache_key_and_manifest(
             tag,
             pe,
             symbols,
             table,
             isr_cert.entry_rip,
-            spec.entry_rip,
-            &spec_bytes,
+            spec,
             rps_opt,
         ))
     } else {
         None
     };
-    if let Some(ref key) = cache_key {
+    if let Some((ref key, ref manifest)) = cache_entry {
         let dir = cache_dir();
-        if let Some(bytes) = read_cached_bytes(&dir, key) {
-            if let Ok(unit) = decode_unit_cert(&bytes) {
-                let cache_ok = unit.key == unit_key
-                    && match m3 {
-                        Some((isr_m3_cert, rps)) => reconstruct_and_check_cached_secrecy_unit(
-                            pe,
-                            table,
-                            isr_cert,
-                            isr_m3_cert,
-                            rps,
-                            &unit,
-                        )
-                        .is_ok(),
-                        None => reconstruct_and_check_cached_safety_unit(
-                            pe,
-                            table,
-                            isr_cert,
-                            &unit,
-                            Some(table.stack_top),
-                        )
-                        .is_ok(),
-                    };
-                if cache_ok {
-                    let total_blocks = unit.root_cert.blocks.len()
-                        + unit
-                            .internal_callees
-                            .values()
-                            .map(|f| f.blocks.len())
-                            .sum::<usize>();
-                    let internal_funcs = unit.internal_callees.len();
-                    let obs = compute_observed_stack_bytes(
-                        &unit.root_cert,
-                        &unit.boundary_calls,
-                        spec.max_stack_bytes,
+        if let Some((unit, was_rebased)) =
+            load_and_rebase_cached_unit(&dir, key, manifest, unit_key, Some(spec))
+        {
+            let cache_res = match m3 {
+                Some((isr_m3_cert, rps)) => reconstruct_and_check_cached_secrecy_unit(
+                    pe,
+                    table,
+                    isr_cert,
+                    isr_m3_cert,
+                    rps,
+                    &unit,
+                ),
+                None => reconstruct_and_check_cached_safety_unit(
+                    pe,
+                    table,
+                    isr_cert,
+                    &unit,
+                    Some(table.stack_top),
+                ),
+            };
+            if let Err(ref e) = cache_res {
+                if verbose || std::env::var_os("UWS_CERT_CACHE_DEBUG").is_some() {
+                    eprintln!(
+                        "[cert-cache] recheck rejected `{}` (rebased={was_rebased}): {e}",
+                        unit.name
                     );
-                    return Ok((unit, total_blocks, internal_funcs, obs));
                 }
             }
+            if cache_res.is_ok() {
+                record_cache_hit(was_rebased);
+                let total_blocks = unit.root_cert.blocks.len()
+                    + unit
+                        .internal_callees
+                        .values()
+                        .map(|f| f.blocks.len())
+                        .sum::<usize>();
+                let internal_funcs = unit.internal_callees.len();
+                let obs = compute_observed_stack_bytes(
+                    &unit.root_cert,
+                    &unit.boundary_calls,
+                    spec.max_stack_bytes,
+                );
+                return Ok((unit, total_blocks, internal_funcs, obs, true));
+            }
         }
+        record_cache_miss();
     }
     let mut builder = BundleBuilder::new(pe.code_base, &pe.code, pe.rdata_base, &pe.rdata, symbols);
     builder.set_deadline_secs(deadline_secs);
@@ -1748,11 +2646,17 @@ fn certify_declared_spec_unit_inner(
     let m3_arg = m3_cert_opt.zip(m3.map(|(_, rps)| rps));
     let (unit, total_blocks, internal_funcs, unit_obs) =
         finalize_compositional_unit_inner(pe, builder, cert, m3_arg, unit_key, Some(spec.clone()))?;
-    if let Some(ref key) = cache_key {
+    if let Some((ref key, ref manifest)) = cache_entry {
         let dir = cache_dir();
-        let _ = write_cached_bytes(&dir, key, &encode_unit_cert(&unit));
+        let _ = write_cached_unit(&dir, key, &unit, manifest);
     }
-    Ok((unit, total_blocks, internal_funcs, unit_obs.max(root_obs)))
+    Ok((
+        unit,
+        total_blocks,
+        internal_funcs,
+        unit_obs.max(root_obs),
+        false,
+    ))
 }
 
 /// Core reusable standalone module certifier against a pre-built `BoundaryContractTable`.
@@ -2062,138 +2966,9 @@ pub fn verify_safety_compositional_on_pe_at_with_bundle(
         placement,
     )?;
 
-    // 1. Certify `run_network` root FIRST against the declared `BoundaryContractTable`, stopping as
-    //    opaque contracts at every declared L0/L1/L2 boundary.
     let inner_verbose = verbose && std::env::var_os("M2_VERBOSE").is_some();
-    let t_root = Instant::now();
-    let use_cache = cache_enabled(false);
-    let root_cache_key = if use_cache {
-        let layout_bytes = encode_steady_state_layout(&layout);
-        Some(build_unit_cache_key(
-            b"M2_ROOT",
-            pe,
-            symbols,
-            &table,
-            isr_entry_rip,
-            layout.run_network_rip,
-            &layout_bytes,
-            None,
-        ))
-    } else {
-        None
-    };
-    let mut cached_root: Option<(CompositionalUnitCert, usize, usize)> = None;
-    if let Some(ref key) = root_cache_key {
-        let dir = cache_dir();
-        if let Some(bytes) = read_cached_bytes(&dir, key) {
-            if let Ok(unit) = decode_unit_cert(&bytes) {
-                if unit.key == (layout.run_network_rip, 0, 0)
-                    && reconstruct_and_check_cached_safety_unit(
-                        pe,
-                        &table,
-                        &isr_cert,
-                        &unit,
-                        Some(layout.stack_top),
-                    )
-                    .is_ok()
-                {
-                    let total_blocks = unit.root_cert.blocks.len()
-                        + unit
-                            .internal_callees
-                            .values()
-                            .map(|f| f.blocks.len())
-                            .sum::<usize>();
-                    let internal_funcs = unit.internal_callees.len();
-                    layout.func_nodes = unit.root_cert.func_nodes.clone();
-                    layout.region_invs = unit.root_cert.region_invs.clone();
-                    cached_root = Some((unit, total_blocks, internal_funcs));
-                }
-            }
-        }
-    }
-    let (root_unit, root_blocks, root_internals) = if let Some(hit) = cached_root {
-        hit
-    } else {
-        let mut builder =
-            BundleBuilder::new(pe.code_base, &pe.code, pe.rdata_base, &pe.rdata, symbols);
-        builder.set_deadline_secs(per_module_deadline_secs * 2);
-        builder.max_total_steps = 10_000_000;
-        let isr_postorder_idx = builder.postorder_callees.len();
-        builder
-            .postorder_callees
-            .push(OwnedCertifiedFunc::base_only(isr_cert.clone()));
-        builder.m2 = Some(SafetyExplorerConfig {
-            stack_top: layout.stack_top,
-            nic_base: placement.nic_base,
-            isr_entry_rip,
-            isr_postorder_idx,
-            isr_scratch_bytes: 8,
-            single_trace_pub_rng: true,
-            verbose: inner_verbose,
-            func_static_refs: func_static_refs.clone(),
-        });
-        builder.m2_contracts = Some(table.clone());
-        builder.active_contract_root_rip = Some(layout.run_network_rip);
-
-        let root_dag = SymDag::from_nodes(layout.num_func_vars, layout.func_nodes.clone());
-        let root_cert = builder.certify_function_with_invs(
-            "run_network".to_string(),
-            layout.run_network_rip,
-            root_dag,
-            ret_addr_node,
-            layout.preconditions.clone(),
-            layout.regions.clone(),
-            layout.region_invs.clone(),
-            layout.entry_core,
-            layout.entry_overrides.clone(),
-        )?;
-        layout.func_nodes = root_cert.func_nodes.clone();
-        layout.region_invs = root_cert.region_invs.clone();
-
-        let (unit, blocks, internals) = finalize_compositional_unit(
-            pe,
-            builder,
-            root_cert,
-            (layout.run_network_rip, 0, 0),
-            None,
-        )?;
-        if let Some(ref key) = root_cache_key {
-            let dir = cache_dir();
-            let _ = write_cached_bytes(&dir, key, &encode_unit_cert(&unit));
-        }
-        (unit, blocks, internals)
-    };
-    if verbose {
-        eprintln!(
-            "[m2-comp] root `run_network` OK in {} ms (blocks={root_blocks}, internals={root_internals}, boundaries={})",
-            t_root.elapsed().as_millis(),
-            root_unit.stub_targets.len(),
-        );
-    }
-
-    // 2. Demand-driven wave-parallel BFS over every reachable unique `(target_rip, variant, nv_mask)`
-    //    boundary stub starting from `run_network`: certifies every reachable contract instance ONCE
-    //    in parallel across CPU cores, then sorts each completed wave by key for deterministic merge.
-    let mut module_units: Vec<CompositionalUnitCert> = Vec::new();
-    let mut full_units: HashMap<(u64, usize), CompositionalUnitCert> = HashMap::new();
-    let projected_count = std::sync::atomic::AtomicUsize::new(0);
-    let fallback_count = std::sync::atomic::AtomicUsize::new(0);
-    let mut certified_keys: HashSet<(u64, usize, u16)> = HashSet::new();
-    let mut pending: VecDeque<(u64, usize, u16)> = VecDeque::new();
-    let enqueue_stubs = |unit: &CompositionalUnitCert,
-                         certified: &mut HashSet<(u64, usize, u16)>,
-                         q: &mut VecDeque<(u64, usize, u16)>| {
-        let mut keys: Vec<(u64, usize, u16)> = unit.stub_targets.values().copied().collect();
-        keys.sort_unstable();
-        keys.dedup();
-        for k in keys {
-            if certified.insert(k) {
-                q.push_back(k);
-            }
-        }
-    };
-    enqueue_stubs(&root_unit, &mut certified_keys, &mut pending);
-
+    let show_top = profile_enabled(verbose);
+    let priorities = compute_module_priorities(pe, &table);
     let max_workers = std::env::var("UWS_M2_WORKERS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -2204,276 +2979,295 @@ pub fn verify_safety_compositional_on_pe_at_with_bundle(
                 .unwrap_or(4)
         });
 
-    while !pending.is_empty() {
-        let mut wave: Vec<(u64, usize, u16)> = pending.drain(..).collect();
-        wave.sort_unstable();
-
-        // Phase A: certify each unseen `(target_rip, variant)` ONCE at its full `preserved_nonvol_mask`.
-        let mut missing_full: Vec<(u64, usize, u16)> = Vec::new();
-        let mut seen_mv: HashSet<(u64, usize)> = HashSet::new();
-        for &(target_rip, variant, _) in &wave {
-            if !full_units.contains_key(&(target_rip, variant))
-                && seen_mv.insert((target_rip, variant))
-            {
-                let contract = table.lookup_by_rip(target_rip).ok_or_else(|| {
-                    format!("compositional merge: unknown boundary RIP {target_rip:#x}")
-                })?;
-                if contract.id == BoundaryModuleId::IsrEoi {
-                    return Err(format!(
-                        "compositional merge: non-IRQ Call targets ISR `{}` @ {target_rip:#x}",
-                        contract.id.name()
-                    ));
-                }
-                let base_spec = contract.spec_variant(variant).ok_or_else(|| {
-                    format!(
-                        "compositional merge: unknown variant {variant} for `{}` @ {target_rip:#x}",
-                        contract.id.name()
-                    )
-                })?;
-                let full_nv = base_spec.preserved_nonvol_mask();
-                missing_full.push((target_rip, variant, full_nv));
-            }
-        }
-
-        if !missing_full.is_empty() {
-            let worker_cnt = max_workers.min(missing_full.len());
-            let queue: Mutex<VecDeque<(u64, usize, u16)>> =
-                Mutex::new(missing_full.into_iter().collect());
-            let results: Mutex<Vec<CompositionalUnitCert>> = Mutex::new(Vec::new());
-            let first_err: Mutex<Option<String>> = Mutex::new(None);
-
-            let run_full = |(target_rip, variant, full_nv): (u64, usize, u16)| -> Result<CompositionalUnitCert, String> {
-                let contract = table.lookup_by_rip(target_rip).unwrap();
-                let base_spec = contract.spec_variant(variant).unwrap();
-                let t_mod = Instant::now();
-                let (unit, mod_blocks, mod_internals, _) = certify_declared_spec_unit(
-                    pe,
-                    symbols,
-                    &table,
-                    &func_static_refs,
-                    &isr_cert,
-                    base_spec,
-                    (target_rip, variant, full_nv),
-                    per_module_deadline_secs,
-                    inner_verbose,
-                )
-                .map_err(|e| {
-                    format!(
-                        "compositional module `{}` (rip={target_rip:#x}, variant={variant}, nv={full_nv:#x}) failed: {e}",
-                        contract.id.name()
-                    )
-                })?;
-                if verbose {
-                    eprintln!(
-                        "[m2-comp] `{}` (variant={variant}, nv={full_nv:#x}) OK in {} ms (blocks={mod_blocks}, internals={mod_internals}, boundaries={})",
-                        contract.id.name(),
-                        t_mod.elapsed().as_millis(),
-                        unit.stub_targets.len(),
-                    );
-                }
-                Ok(unit)
-            };
-
-            if worker_cnt <= 1 {
-                while let Some(item) = { queue.lock().unwrap().pop_front() } {
-                    let unit = run_full(item)?;
-                    results.lock().unwrap().push(unit);
-                }
-            } else {
-                std::thread::scope(|s| -> Result<(), String> {
-                    let mut handles = Vec::with_capacity(worker_cnt);
-                    for wi in 0..worker_cnt {
-                        let q_ref = &queue;
-                        let r_ref = &results;
-                        let e_ref = &first_err;
-                        let run_ref = &run_full;
-                        let h = std::thread::Builder::new()
-                            .name(format!("m2-comp-w{wi}"))
-                            .stack_size(64 * 1024 * 1024)
-                            .spawn_scoped(s, move || {
-                                loop {
-                                    if e_ref.lock().unwrap().is_some() {
-                                        break;
-                                    }
-                                    let next = q_ref.lock().unwrap().pop_front();
-                                    let Some(item) = next else {
-                                        break;
-                                    };
-                                    match run_ref(item) {
-                                        Ok(unit) => r_ref.lock().unwrap().push(unit),
-                                        Err(err) => {
-                                            let mut guard = e_ref.lock().unwrap();
-                                            if guard.is_none() {
-                                                *guard = Some(err);
-                                            }
-                                            break;
-                                        }
-                                    }
-                                }
-                            })
-                            .map_err(|e| format!("spawn m2-comp worker {wi}: {e}"))?;
-                        handles.push(h);
-                    }
-                    for h in handles {
-                        h.join()
-                            .map_err(|_| "m2-comp worker panicked".to_string())?;
-                    }
-                    Ok(())
-                })?;
-                if let Some(err) = first_err.into_inner().unwrap() {
-                    return Err(err);
-                }
-            }
-
-            for u in results.into_inner().unwrap() {
-                full_units.insert((u.key.0, u.key.1), u);
-            }
-        }
-
-        // Phase B: project subset `nv_mask` instances from `full_units`, falling back to
-        // direct certification only if projection fails `check_partial_module_bundle`.
-        let worker_cnt = max_workers.min(wave.len());
-        let queue: Mutex<VecDeque<(u64, usize, u16)>> = Mutex::new(wave.into_iter().collect());
-        let results: Mutex<Vec<CompositionalUnitCert>> = Mutex::new(Vec::new());
-        let first_err: Mutex<Option<String>> = Mutex::new(None);
-        let full_units_ref = &full_units;
-
-        let run_one = |(target_rip, variant, nv_mask): (u64, usize, u16)| -> Result<CompositionalUnitCert, String> {
-            let contract = table.lookup_by_rip(target_rip).unwrap();
-            let base_spec = contract.spec_variant(variant).unwrap();
-            let full_unit = &full_units_ref[&(target_rip, variant)];
-            if nv_mask == full_unit.key.2 {
-                return Ok(full_unit.clone());
-            }
-            let t_mod = Instant::now();
-            match uws_ct_explorer::contracts::project_nv::try_project_unit_nonvol_mask(
+    let layout_template = &layout;
+    let run_root = || -> Result<RootRunOutcome, String> {
+        let t_root = Instant::now();
+        let mut root_layout = layout_template.clone();
+        let use_cache = cache_enabled(false);
+        let root_cache_entry = if use_cache {
+            Some(build_layout_cache_key_and_manifest(
+                b"M2_ROOT",
                 pe,
+                symbols,
                 &table,
-                &isr_cert,
-                full_unit,
-                base_spec,
-                nv_mask,
-                Some(layout.stack_top),
+                isr_entry_rip,
+                &root_layout,
+                None,
+            ))
+        } else {
+            None
+        };
+        if let Some((ref key, ref manifest)) = root_cache_entry {
+            let dir = cache_dir();
+            if let Some((unit, was_rebased)) = load_and_rebase_cached_unit(
+                &dir,
+                key,
+                manifest,
+                (root_layout.run_network_rip, 0, 0),
+                None,
             ) {
-                Ok(unit) => {
-                    projected_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if reconstruct_and_check_cached_safety_unit(
+                    pe,
+                    &table,
+                    &isr_cert,
+                    &unit,
+                    Some(root_layout.stack_top),
+                )
+                .is_ok()
+                    && verify_cached_root_matches_layout(pe, &root_layout, &unit.root_cert, false)
+                        .is_ok()
+                {
+                    record_cache_hit(was_rebased);
+                    let total_blocks = unit.root_cert.blocks.len()
+                        + unit
+                            .internal_callees
+                            .values()
+                            .map(|f| f.blocks.len())
+                            .sum::<usize>();
+                    let internal_funcs = unit.internal_callees.len();
+                    root_layout.func_nodes = unit.root_cert.func_nodes.clone();
+                    root_layout.region_invs = unit.root_cert.region_invs.clone();
+                    let elapsed_ms = t_root.elapsed().as_millis();
                     if verbose {
                         eprintln!(
-                            "[m2-comp] `{}` (variant={variant}, nv={nv_mask:#x}) PROJECTED OK in {} ms (boundaries={})",
-                            contract.id.name(),
-                            t_mod.elapsed().as_millis(),
+                            "[m2-comp] root `run_network` CACHE HIT in {elapsed_ms} ms (rebased={was_rebased}, blocks={total_blocks}, internals={internal_funcs}, boundaries={})",
                             unit.stub_targets.len(),
                         );
                     }
-                    return Ok(unit);
+                    return Ok(RootRunOutcome {
+                        unit,
+                        layout: root_layout,
+                        elapsed_ms,
+                        cache_hit: true,
+                    });
                 }
-                Err(proj_err) if verbose => {
+            }
+            record_cache_miss();
+        }
+        let mut builder =
+            BundleBuilder::new(pe.code_base, &pe.code, pe.rdata_base, &pe.rdata, symbols);
+        builder.set_deadline_secs(per_module_deadline_secs * 2);
+        builder.max_total_steps = 10_000_000;
+        let isr_postorder_idx = builder.postorder_callees.len();
+        builder
+            .postorder_callees
+            .push(OwnedCertifiedFunc::base_only(isr_cert.clone()));
+        builder.m2 = Some(SafetyExplorerConfig {
+            stack_top: root_layout.stack_top,
+            nic_base: placement.nic_base,
+            isr_entry_rip,
+            isr_postorder_idx,
+            isr_scratch_bytes: 8,
+            single_trace_pub_rng: true,
+            verbose: inner_verbose,
+            func_static_refs: func_static_refs.clone(),
+        });
+        builder.m2_contracts = Some(table.clone());
+        builder.active_contract_root_rip = Some(root_layout.run_network_rip);
+
+        let root_dag =
+            SymDag::from_nodes(root_layout.num_func_vars, root_layout.func_nodes.clone());
+        let root_cert = builder.certify_function_with_invs(
+            "run_network".to_string(),
+            root_layout.run_network_rip,
+            root_dag,
+            ret_addr_node,
+            root_layout.preconditions.clone(),
+            root_layout.regions.clone(),
+            root_layout.region_invs.clone(),
+            root_layout.entry_core,
+            root_layout.entry_overrides.clone(),
+        )?;
+        root_layout.func_nodes = root_cert.func_nodes.clone();
+        root_layout.region_invs = root_cert.region_invs.clone();
+
+        let (unit, blocks, internals) = finalize_compositional_unit(
+            pe,
+            builder,
+            root_cert,
+            (root_layout.run_network_rip, 0, 0),
+            None,
+        )?;
+        if let Some((ref key, ref manifest)) = root_cache_entry {
+            let dir = cache_dir();
+            let _ = write_cached_unit(&dir, key, &unit, manifest);
+        }
+        let elapsed_ms = t_root.elapsed().as_millis();
+        if verbose {
+            eprintln!(
+                "[m2-comp] root `run_network` OK in {elapsed_ms} ms (blocks={blocks}, internals={internals}, boundaries={})",
+                unit.stub_targets.len(),
+            );
+        }
+        Ok(RootRunOutcome {
+            unit,
+            layout: root_layout,
+            elapsed_ms,
+            cache_hit: false,
+        })
+    };
+
+    let run_full = |target_rip: u64,
+                    variant: usize,
+                    full_nv: u16|
+     -> Result<FullRunOutcome, String> {
+        let contract = table
+            .lookup_by_rip(target_rip)
+            .ok_or_else(|| format!("compositional merge: unknown boundary RIP {target_rip:#x}"))?;
+        let base_spec = contract.spec_variant(variant).ok_or_else(|| {
+            format!(
+                "compositional merge: unknown variant {variant} for `{}` @ {target_rip:#x}",
+                contract.id.name()
+            )
+        })?;
+        let t_mod = Instant::now();
+        let (unit, mod_blocks, mod_internals, _, cache_hit) = certify_declared_spec_unit_with_hit(
+            pe,
+            symbols,
+            &table,
+            &func_static_refs,
+            &isr_cert,
+            base_spec,
+            (target_rip, variant, full_nv),
+            per_module_deadline_secs,
+            inner_verbose,
+        )
+        .map_err(|e| {
+            format!(
+                "compositional module `{}` (rip={target_rip:#x}, variant={variant}, nv={full_nv:#x}) failed: {e}",
+                contract.id.name()
+            )
+        })?;
+        let elapsed_ms = t_mod.elapsed().as_millis();
+        if verbose {
+            eprintln!(
+                "[m2-comp] `{}` (variant={variant}, nv={full_nv:#x}) {} in {elapsed_ms} ms (blocks={mod_blocks}, internals={mod_internals}, boundaries={})",
+                contract.id.name(),
+                if cache_hit { "CACHE HIT" } else { "OK" },
+                unit.stub_targets.len(),
+            );
+        }
+        Ok(FullRunOutcome {
+            unit,
+            elapsed_ms,
+            cache_hit,
+            label: format!("{}[v={variant},nv={full_nv:#x}]", contract.id.name()),
+        })
+    };
+
+    let run_subset = |target_rip: u64,
+                      variant: usize,
+                      nv_mask: u16,
+                      full_unit: &Arc<CompositionalUnitCert>|
+     -> Result<SubsetRunOutcome, String> {
+        let contract = table.lookup_by_rip(target_rip).unwrap();
+        let base_spec = contract.spec_variant(variant).unwrap();
+        let t_proj = Instant::now();
+        match uws_ct_explorer::contracts::project_nv::try_project_unit_nonvol_mask(
+            pe,
+            &table,
+            &isr_cert,
+            full_unit,
+            base_spec,
+            nv_mask,
+            Some(layout_template.stack_top),
+        ) {
+            Ok(unit) => {
+                let proj_ms = t_proj.elapsed().as_millis();
+                if verbose {
+                    eprintln!(
+                        "[m2-comp] `{}` (variant={variant}, nv={nv_mask:#x}) PROJECTED OK in {proj_ms} ms (boundaries={})",
+                        contract.id.name(),
+                        unit.stub_targets.len(),
+                    );
+                }
+                return Ok(SubsetRunOutcome {
+                    unit,
+                    projected: true,
+                    proj_ms,
+                    fallback_ms: 0,
+                    cache_hit: false,
+                    label: format!("{}[v={variant},nv={nv_mask:#x}]", contract.id.name()),
+                });
+            }
+            Err(proj_err) => {
+                if profile_enabled(verbose) {
                     eprintln!(
                         "[m2-comp] `{}` (variant={variant}, nv={nv_mask:#x}) projection fallback: {proj_err}",
                         contract.id.name(),
                     );
                 }
-                Err(_) => {}
             }
-            fallback_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let proj_spec = base_spec.project_nonvol_mask(nv_mask);
-            let (unit, mod_blocks, mod_internals, _) = certify_declared_spec_unit(
-                pe,
-                symbols,
-                &table,
-                &func_static_refs,
-                &isr_cert,
-                &proj_spec,
-                (target_rip, variant, nv_mask),
-                per_module_deadline_secs,
-                inner_verbose,
+        }
+        let proj_ms = t_proj.elapsed().as_millis();
+        let t_fb = Instant::now();
+        let proj_spec = base_spec.project_nonvol_mask(nv_mask);
+        let (unit, mod_blocks, mod_internals, _, cache_hit) = certify_declared_spec_unit_with_hit(
+            pe,
+            symbols,
+            &table,
+            &func_static_refs,
+            &isr_cert,
+            &proj_spec,
+            (target_rip, variant, nv_mask),
+            per_module_deadline_secs,
+            inner_verbose,
+        )
+        .map_err(|e| {
+            format!(
+                "compositional module `{}` (rip={target_rip:#x}, variant={variant}, nv={nv_mask:#x}) failed: {e}",
+                contract.id.name()
             )
-            .map_err(|e| {
-                format!(
-                    "compositional module `{}` (rip={target_rip:#x}, variant={variant}, nv={nv_mask:#x}) failed: {e}",
-                    contract.id.name()
-                )
-            })?;
-            if verbose {
-                eprintln!(
-                    "[m2-comp] `{}` (variant={variant}, nv={nv_mask:#x}) OK in {} ms (blocks={mod_blocks}, internals={mod_internals}, boundaries={})",
-                    contract.id.name(),
-                    t_mod.elapsed().as_millis(),
-                    unit.stub_targets.len(),
-                );
-            }
-            Ok(unit)
-        };
-
-        if worker_cnt <= 1 {
-            while let Some(item) = { queue.lock().unwrap().pop_front() } {
-                let unit = run_one(item)?;
-                results.lock().unwrap().push(unit);
-            }
-        } else {
-            std::thread::scope(|s| -> Result<(), String> {
-                let mut handles = Vec::with_capacity(worker_cnt);
-                for wi in 0..worker_cnt {
-                    let q_ref = &queue;
-                    let r_ref = &results;
-                    let e_ref = &first_err;
-                    let run_ref = &run_one;
-                    let h = std::thread::Builder::new()
-                        .name(format!("m2-comp-p{wi}"))
-                        .stack_size(64 * 1024 * 1024)
-                        .spawn_scoped(s, move || {
-                            loop {
-                                if e_ref.lock().unwrap().is_some() {
-                                    break;
-                                }
-                                let next = q_ref.lock().unwrap().pop_front();
-                                let Some(item) = next else {
-                                    break;
-                                };
-                                match run_ref(item) {
-                                    Ok(unit) => r_ref.lock().unwrap().push(unit),
-                                    Err(err) => {
-                                        let mut guard = e_ref.lock().unwrap();
-                                        if guard.is_none() {
-                                            *guard = Some(err);
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                        })
-                        .map_err(|e| format!("spawn m2-comp worker {wi}: {e}"))?;
-                    handles.push(h);
-                }
-                for h in handles {
-                    h.join()
-                        .map_err(|_| "m2-comp worker panicked".to_string())?;
-                }
-                Ok(())
-            })?;
-            if let Some(err) = first_err.into_inner().unwrap() {
-                return Err(err);
-            }
+        })?;
+        let fallback_ms = t_fb.elapsed().as_millis();
+        if verbose {
+            eprintln!(
+                "[m2-comp] `{}` (variant={variant}, nv={nv_mask:#x}) FALLBACK {} in {fallback_ms} ms (blocks={mod_blocks}, internals={mod_internals}, boundaries={})",
+                contract.id.name(),
+                if cache_hit { "CACHE HIT" } else { "OK" },
+                unit.stub_targets.len(),
+            );
         }
+        Ok(SubsetRunOutcome {
+            unit,
+            projected: false,
+            proj_ms,
+            fallback_ms,
+            cache_hit,
+            label: format!("{}[v={variant},nv={nv_mask:#x},fb]", contract.id.name()),
+        })
+    };
 
-        let mut wave_units = results.into_inner().unwrap();
-        wave_units.sort_by_key(|u| u.key);
-        for unit in wave_units {
-            enqueue_stubs(&unit, &mut certified_keys, &mut pending);
-            module_units.push(unit);
-        }
-    }
+    reset_cache_stats();
+    let sched = run_compositional_scheduler(
+        "m2",
+        "m2-comp",
+        max_workers,
+        &table,
+        &func_static_refs,
+        &priorities,
+        run_root,
+        run_full,
+        run_subset,
+    )?;
     if verbose {
+        let cs = cache_stats();
         eprintln!(
-            "[m2-comp] nonvol projection: {} projected, {} fallbacks",
-            projected_count.load(std::sync::atomic::Ordering::Relaxed),
-            fallback_count.load(std::sync::atomic::Ordering::Relaxed),
+            "[m2-comp] cert-cache: {} hits ({} rebased), {} misses, {} rebase fallbacks",
+            cs.hits, cs.rebased_hits, cs.misses, cs.rebase_failures,
         );
     }
+    layout = sched.root.layout;
+    let root_unit = sched.root.unit;
+    let module_units = sched.module_units;
+    let mut stats = sched.stats;
 
     // 3. Merge into one global `CertBundle` and verify through frozen `check_m2_bundle`!
-    let (funcs, irq_idx_opt) =
-        merge_compositional_safety_bundle(pe, &layout, root_unit, module_units, isr_cert)?;
+    let (funcs, irq_idx_opt, merge_prep_ms, check_bundle_ms) =
+        merge_compositional_safety_bundle_timed(pe, &layout, root_unit, module_units, isr_cert)?;
+    stats.merge_prep_ms = merge_prep_ms;
+    stats.check_bundle_ms = check_bundle_ms;
+    stats.print(show_top);
     crate::witness::verify_post_synthesis_layout_witness(&layout, pe.rdata_base, &pe.rdata, false)?;
     crate::verify_no_reloc_touches_analysed_bytes(pe, "M2", &funcs)?;
     let irq_idx =
@@ -2702,61 +3496,68 @@ fn certify_secrecy_run_network_root_unit(
     deadline_secs: u64,
     max_total_steps: usize,
     verbose: bool,
-) -> Result<(CompositionalUnitCert, usize, usize, u32, u32), String> {
+) -> Result<(CompositionalUnitCert, usize, usize, u32, u32, bool), String> {
     let declared_stack = ((layout.stack_top - 8)
         - match layout.func_nodes[layout.regions[0].base_node as usize] {
             SymNode::Const(b) => b,
             _ => 0,
         }) as u32;
     let use_cache = cache_enabled(false);
-    let cache_key = if use_cache {
-        let layout_bytes = encode_steady_state_layout(layout);
-        Some(build_unit_cache_key(
+    let cache_entry = if use_cache {
+        Some(build_layout_cache_key_and_manifest(
             b"M3_ROOT",
             pe,
             symbols,
             table,
             isr_cert.entry_rip,
-            layout.run_network_rip,
-            &layout_bytes,
+            layout,
             Some(rps),
         ))
     } else {
         None
     };
-    if let Some(ref key) = cache_key {
+    if let Some((ref key, ref manifest)) = cache_entry {
         let dir = cache_dir();
-        if let Some(bytes) = read_cached_bytes(&dir, key) {
-            if let Ok(unit) = decode_unit_cert(&bytes) {
-                if unit.key == (layout.run_network_rip, 0, 0)
-                    && reconstruct_and_check_cached_secrecy_unit(
-                        pe,
-                        table,
-                        isr_cert,
-                        isr_m3_cert,
-                        rps,
-                        &unit,
-                    )
-                    .is_ok()
-                {
-                    let total_blocks = unit.root_cert.blocks.len()
-                        + unit
-                            .internal_callees
-                            .values()
-                            .map(|f| f.blocks.len())
-                            .sum::<usize>();
-                    let internal_funcs = unit.internal_callees.len();
-                    let obs = compute_observed_stack_bytes(
-                        &unit.root_cert,
-                        &unit.boundary_calls,
-                        declared_stack,
-                    );
-                    layout.func_nodes = unit.root_cert.func_nodes.clone();
-                    layout.region_invs = unit.root_cert.region_invs.clone();
-                    return Ok((unit, total_blocks, internal_funcs, obs, declared_stack));
-                }
+        if let Some((unit, was_rebased)) =
+            load_and_rebase_cached_unit(&dir, key, manifest, (layout.run_network_rip, 0, 0), None)
+        {
+            if reconstruct_and_check_cached_secrecy_unit(
+                pe,
+                table,
+                isr_cert,
+                isr_m3_cert,
+                rps,
+                &unit,
+            )
+            .is_ok()
+                && verify_cached_root_matches_layout(pe, layout, &unit.root_cert, true).is_ok()
+            {
+                record_cache_hit(was_rebased);
+                let total_blocks = unit.root_cert.blocks.len()
+                    + unit
+                        .internal_callees
+                        .values()
+                        .map(|f| f.blocks.len())
+                        .sum::<usize>();
+                let internal_funcs = unit.internal_callees.len();
+                let obs = compute_observed_stack_bytes(
+                    &unit.root_cert,
+                    &unit.boundary_calls,
+                    declared_stack,
+                );
+                layout.func_nodes = unit.root_cert.func_nodes.clone();
+                layout.region_invs = unit.root_cert.region_invs.clone();
+                return Ok((
+                    unit,
+                    total_blocks,
+                    internal_funcs,
+                    obs,
+                    declared_stack,
+                    true,
+                ));
             }
         }
+        record_cache_miss();
     }
     let mut builder = BundleBuilder::new(pe.code_base, &pe.code, pe.rdata_base, &pe.rdata, symbols);
     builder.set_deadline_secs(deadline_secs);
@@ -2805,9 +3606,9 @@ fn certify_secrecy_run_network_root_unit(
         (layout.run_network_rip, 0, 0),
         None,
     )?;
-    if let Some(ref key) = cache_key {
+    if let Some((ref key, ref manifest)) = cache_entry {
         let dir = cache_dir();
-        let _ = write_cached_bytes(&dir, key, &encode_unit_cert(&root_unit));
+        let _ = write_cached_unit(&dir, key, &root_unit, manifest);
     }
     Ok((
         root_unit,
@@ -2815,6 +3616,7 @@ fn certify_secrecy_run_network_root_unit(
         internal_funcs,
         unit_obs.max(root_obs),
         declared_stack,
+        false,
     ))
 }
 
@@ -2836,7 +3638,7 @@ pub fn verify_secrecy_run_network_root_with_table(
     let t0 = Instant::now();
     let (mut layout, ret_addr_node) =
         build_secrecy_steady_state_layout_with_ret(pe, symbols, sentinel_rip, table.placement)?;
-    let (root_unit, total_blocks, internal_funcs, observed_stack, declared_stack) =
+    let (root_unit, total_blocks, internal_funcs, observed_stack, declared_stack, _) =
         certify_secrecy_run_network_root_unit(
             pe,
             symbols,
@@ -2936,38 +3738,8 @@ pub fn verify_secrecy_compositional_on_pe_at(
     )?;
 
     let inner_verbose = verbose && std::env::var_os("M3_VERBOSE").is_some();
-    let t_root = Instant::now();
-    let (root_unit, root_blocks, root_internals, _, _) = certify_secrecy_run_network_root_unit(
-        pe,
-        symbols,
-        &mut layout,
-        ret_addr_node,
-        &table,
-        &func_static_refs,
-        &isr_cert,
-        &isr_m3_cert,
-        &rps,
-        per_module_deadline_secs * 2,
-        10_000_000,
-        inner_verbose,
-    )?;
-    if verbose {
-        eprintln!(
-            "[m3-comp] root `serve_loop` OK in {} ms (blocks={root_blocks}, internals={root_internals}, boundaries={})",
-            t_root.elapsed().as_millis(),
-            root_unit.stub_targets.len(),
-        );
-    }
-
-    let mut certified_keys: HashSet<(u64, usize, u16)> = HashSet::new();
-    let mut initial_items: Vec<(u64, usize, u16)> =
-        root_unit.stub_targets.values().copied().collect();
-    initial_items.sort_unstable();
-    initial_items.dedup();
-    for &k in &initial_items {
-        certified_keys.insert(k);
-    }
-
+    let show_top = profile_enabled(verbose);
+    let priorities = compute_module_priorities(pe, &table);
     let max_workers = std::env::var("UWS_M3_WORKERS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -2984,153 +3756,215 @@ pub fn verify_secrecy_compositional_on_pe_at(
                 .unwrap_or(4)
         });
 
-    struct WorkState {
-        pending: VecDeque<(u64, usize, u16)>,
-        certified: HashSet<(u64, usize, u16)>,
-        active: usize,
-        results: Vec<CompositionalUnitCert>,
-        first_err: Option<String>,
-    }
+    let layout_template = &layout;
+    let run_root = || -> Result<RootRunOutcome, String> {
+        let t_root = Instant::now();
+        let mut root_layout = layout_template.clone();
+        let (unit, blocks, internals, _, _, cache_hit) = certify_secrecy_run_network_root_unit(
+            pe,
+            symbols,
+            &mut root_layout,
+            ret_addr_node,
+            &table,
+            &func_static_refs,
+            &isr_cert,
+            &isr_m3_cert,
+            &rps,
+            per_module_deadline_secs * 2,
+            10_000_000,
+            inner_verbose,
+        )?;
+        let elapsed_ms = t_root.elapsed().as_millis();
+        if verbose {
+            eprintln!(
+                "[m3-comp] root `serve_loop` {} in {elapsed_ms} ms (blocks={blocks}, internals={internals}, boundaries={})",
+                if cache_hit { "CACHE HIT" } else { "OK" },
+                unit.stub_targets.len(),
+            );
+        }
+        Ok(RootRunOutcome {
+            unit,
+            layout: root_layout,
+            elapsed_ms,
+            cache_hit,
+        })
+    };
 
-    let state = Mutex::new(WorkState {
-        pending: initial_items.into_iter().collect(),
-        certified: certified_keys,
-        active: 0,
-        results: Vec::new(),
-        first_err: None,
-    });
-    let cv = std::sync::Condvar::new();
-
-    let run_one = |(target_rip, variant, nv_mask): (u64, usize, u16)| -> Result<CompositionalUnitCert, String> {
+    let run_full = |target_rip: u64,
+                    variant: usize,
+                    full_nv: u16|
+     -> Result<FullRunOutcome, String> {
         let contract = table.lookup_by_rip(target_rip).ok_or_else(|| {
             format!("compositional M3 merge: unknown boundary RIP {target_rip:#x}")
         })?;
-        if contract.id == BoundaryModuleId::IsrEoi {
-            return Err(format!(
-                "compositional M3 merge: non-IRQ Call targets ISR `{}` @ {target_rip:#x}",
-                contract.id.name()
-            ));
-        }
         let base_spec = contract.spec_variant(variant).ok_or_else(|| {
             format!(
                 "compositional M3 merge: unknown variant {variant} for `{}` @ {target_rip:#x}",
                 contract.id.name()
             )
         })?;
-        let proj_spec = base_spec.project_nonvol_mask(nv_mask);
         let t_mod = Instant::now();
-        let (unit, mod_blocks, mod_internals, _) = certify_declared_secrecy_spec_unit(
-            pe,
-            symbols,
-            &table,
-            &func_static_refs,
-            &isr_cert,
-            &isr_m3_cert,
-            &rps,
-            &proj_spec,
-            (target_rip, variant, nv_mask),
-            per_module_deadline_secs,
-            inner_verbose,
-        )
-        .map_err(|e| {
-            format!(
-                "compositional M3 module `{}` (rip={target_rip:#x}, variant={variant}, nv={nv_mask:#x}) failed: {e}",
-                contract.id.name()
+        let (unit, mod_blocks, mod_internals, _, cache_hit) =
+            certify_declared_secrecy_spec_unit_with_hit(
+                pe,
+                symbols,
+                &table,
+                &func_static_refs,
+                &isr_cert,
+                &isr_m3_cert,
+                &rps,
+                base_spec,
+                (target_rip, variant, full_nv),
+                per_module_deadline_secs,
+                inner_verbose,
             )
-        })?;
+            .map_err(|e| {
+                format!(
+                    "compositional M3 module `{}` (rip={target_rip:#x}, variant={variant}, nv={full_nv:#x}) failed: {e}",
+                    contract.id.name()
+                )
+            })?;
+        let elapsed_ms = t_mod.elapsed().as_millis();
         if verbose {
             eprintln!(
-                "[m3-comp] `{}` (variant={variant}, nv={nv_mask:#x}) OK in {} ms (blocks={mod_blocks}, internals={mod_internals}, boundaries={})",
+                "[m3-comp] `{}` (variant={variant}, nv={full_nv:#x}) {} in {elapsed_ms} ms (blocks={mod_blocks}, internals={mod_internals}, boundaries={})",
                 contract.id.name(),
-                t_mod.elapsed().as_millis(),
+                if cache_hit { "CACHE HIT" } else { "OK" },
                 unit.stub_targets.len(),
             );
         }
-        Ok(unit)
+        Ok(FullRunOutcome {
+            unit,
+            elapsed_ms,
+            cache_hit,
+            label: format!("{}[v={variant},nv={full_nv:#x}]", contract.id.name()),
+        })
     };
 
-    std::thread::scope(|s| -> Result<(), String> {
-        let mut handles = Vec::with_capacity(max_workers);
-        for wi in 0..max_workers {
-            let st_ref = &state;
-            let cv_ref = &cv;
-            let run_ref = &run_one;
-            let h = std::thread::Builder::new()
-                .name(format!("m3-comp-w{wi}"))
-                .stack_size(64 * 1024 * 1024)
-                .spawn_scoped(s, move || {
-                    loop {
-                        let item = {
-                            let mut guard = st_ref.lock().unwrap();
-                            loop {
-                                if guard.first_err.is_some() {
-                                    return;
-                                }
-                                if let Some(next) = guard.pending.pop_front() {
-                                    guard.active += 1;
-                                    break next;
-                                }
-                                if guard.active == 0 {
-                                    cv_ref.notify_all();
-                                    return;
-                                }
-                                guard = cv_ref.wait(guard).unwrap();
-                            }
-                        };
-                        match run_ref(item) {
-                            Ok(unit) => {
-                                let mut keys: Vec<(u64, usize, u16)> =
-                                    unit.stub_targets.values().copied().collect();
-                                keys.sort_unstable();
-                                keys.dedup();
-                                let mut guard = st_ref.lock().unwrap();
-                                guard.active -= 1;
-                                for k in keys {
-                                    if guard.certified.insert(k) {
-                                        guard.pending.push_back(k);
-                                    }
-                                }
-                                guard.results.push(unit);
-                                cv_ref.notify_all();
-                            }
-                            Err(err) => {
-                                let mut guard = st_ref.lock().unwrap();
-                                guard.active -= 1;
-                                if guard.first_err.is_none() {
-                                    guard.first_err = Some(err);
-                                }
-                                cv_ref.notify_all();
-                                return;
-                            }
-                        }
-                    }
-                })
-                .map_err(|e| format!("spawn m3-comp worker {wi}: {e}"))?;
-            handles.push(h);
+    let run_subset = |target_rip: u64,
+                      variant: usize,
+                      nv_mask: u16,
+                      full_unit: &Arc<CompositionalUnitCert>|
+     -> Result<SubsetRunOutcome, String> {
+        let contract = table.lookup_by_rip(target_rip).unwrap();
+        let base_spec = contract.spec_variant(variant).unwrap();
+        let t_proj = Instant::now();
+        match uws_ct_explorer::contracts::project_nv::try_project_secrecy_unit_nonvol_mask(
+            pe,
+            &table,
+            &isr_cert,
+            &isr_m3_cert,
+            &rps,
+            full_unit,
+            base_spec,
+            nv_mask,
+        ) {
+            Ok(unit) => {
+                let proj_ms = t_proj.elapsed().as_millis();
+                if verbose {
+                    eprintln!(
+                        "[m3-comp] `{}` (variant={variant}, nv={nv_mask:#x}) PROJECTED OK in {proj_ms} ms (boundaries={})",
+                        contract.id.name(),
+                        unit.stub_targets.len(),
+                    );
+                }
+                return Ok(SubsetRunOutcome {
+                    unit,
+                    projected: true,
+                    proj_ms,
+                    fallback_ms: 0,
+                    cache_hit: false,
+                    label: format!("{}[v={variant},nv={nv_mask:#x}]", contract.id.name()),
+                });
+            }
+            Err(proj_err) => {
+                if profile_enabled(verbose) {
+                    eprintln!(
+                        "[m3-comp] `{}` (variant={variant}, nv={nv_mask:#x}) projection fallback: {proj_err}",
+                        contract.id.name(),
+                    );
+                }
+            }
         }
-        for h in handles {
-            h.join()
-                .map_err(|_| "m3-comp worker panicked".to_string())?;
+        let proj_ms = t_proj.elapsed().as_millis();
+        let t_fb = Instant::now();
+        let proj_spec = base_spec.project_nonvol_mask(nv_mask);
+        let (unit, mod_blocks, mod_internals, _, cache_hit) =
+            certify_declared_secrecy_spec_unit_with_hit(
+                pe,
+                symbols,
+                &table,
+                &func_static_refs,
+                &isr_cert,
+                &isr_m3_cert,
+                &rps,
+                &proj_spec,
+                (target_rip, variant, nv_mask),
+                per_module_deadline_secs,
+                inner_verbose,
+            )
+            .map_err(|e| {
+                format!(
+                    "compositional M3 module `{}` (rip={target_rip:#x}, variant={variant}, nv={nv_mask:#x}) failed: {e}",
+                    contract.id.name()
+                )
+            })?;
+        let fallback_ms = t_fb.elapsed().as_millis();
+        if verbose {
+            eprintln!(
+                "[m3-comp] `{}` (variant={variant}, nv={nv_mask:#x}) FALLBACK {} in {fallback_ms} ms (blocks={mod_blocks}, internals={mod_internals}, boundaries={})",
+                contract.id.name(),
+                if cache_hit { "CACHE HIT" } else { "OK" },
+                unit.stub_targets.len(),
+            );
         }
-        Ok(())
-    })?;
+        Ok(SubsetRunOutcome {
+            unit,
+            projected: false,
+            proj_ms,
+            fallback_ms,
+            cache_hit,
+            label: format!("{}[v={variant},nv={nv_mask:#x},fb]", contract.id.name()),
+        })
+    };
 
-    let final_state = state.into_inner().unwrap();
-    if let Some(err) = final_state.first_err {
-        return Err(err);
-    }
-    let mut module_units = final_state.results;
-    module_units.sort_by_key(|u| u.key);
-
-    let (funcs, _m3_funcs, _irq_idx_opt) = merge_compositional_secrecy_bundle(
-        pe,
-        &layout,
-        &rps,
-        root_unit,
-        module_units,
-        isr_cert,
-        isr_m3_cert,
+    reset_cache_stats();
+    let sched = run_compositional_scheduler(
+        "m3",
+        "m3-comp",
+        max_workers,
+        &table,
+        &func_static_refs,
+        &priorities,
+        run_root,
+        run_full,
+        run_subset,
     )?;
+    if verbose {
+        let cs = cache_stats();
+        eprintln!(
+            "[m3-comp] cert-cache: {} hits ({} rebased), {} misses, {} rebase fallbacks",
+            cs.hits, cs.rebased_hits, cs.misses, cs.rebase_failures,
+        );
+    }
+    layout = sched.root.layout;
+    let root_unit = sched.root.unit;
+    let module_units = sched.module_units;
+    let mut stats = sched.stats;
+
+    let (funcs, _m3_funcs, _irq_idx_opt, merge_prep_ms, check_bundle_ms) =
+        merge_compositional_secrecy_bundle_timed(
+            pe,
+            &layout,
+            &rps,
+            root_unit,
+            module_units,
+            isr_cert,
+            isr_m3_cert,
+        )?;
+    stats.merge_prep_ms = merge_prep_ms;
+    stats.check_bundle_ms = check_bundle_ms;
+    stats.print(show_top);
     crate::witness::verify_post_synthesis_layout_witness(&layout, pe.rdata_base, &pe.rdata, true)?;
     crate::verify_no_reloc_touches_analysed_bytes(pe, "M3", &funcs)?;
     let unique_funcs = funcs

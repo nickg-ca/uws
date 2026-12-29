@@ -79,10 +79,8 @@ impl ProofCtx {
         }
         let key = (2u8, a, b);
         let d = depth;
-        if let Some(&(ep, fd)) = self.fail_cache.get(&key) {
-            if ep == self.fail_epoch() && d <= fd {
-                return None;
-            }
+        if self.fail_cache_hit(key, d) {
+            return None;
         }
         if self.active_goals.contains(&key) {
             return None;
@@ -100,7 +98,7 @@ impl ProofCtx {
             {
                 self.rollback_to(dag, s0, n0);
             }
-            self.fail_cache.insert(key, (self.fail_epoch(), d));
+            self.fail_cache_insert(key, d);
         }
         res
     }
@@ -2362,9 +2360,7 @@ impl ProofCtx {
             // `http_extract_body`), prove `NoOverflowAdd(a, d) && Ult(a + d, b_p) ==> Ult(a, b_p - d == b)`.
             let has_add_eq = |node: u16| -> bool {
                 self.ult_by_rhs.contains_key(&node)
-                    || self.steps.iter().any(|st| {
-                        matches!(st.out, Constraint::Ne { a: nx, b: ny } if nx == node || ny == node)
-                    })
+                    || self.has_ne_on(node)
                     || self.eq_adj.get(&node).is_some_and(|nbrs| {
                         nbrs.iter().any(|&(m, _, _)| {
                             matches!(

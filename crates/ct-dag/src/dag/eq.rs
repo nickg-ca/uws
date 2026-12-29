@@ -167,14 +167,12 @@ impl ProofCtx {
         }
         let key = (0u8, a, b);
         let d = 0u8;
-        if let Some(&(ep, fd)) = self.fail_cache.get(&key) {
-            if ep == self.fail_epoch() && d <= fd {
-                return None;
-            }
+        if self.fail_cache_hit(key, d) {
+            return None;
         }
         let res = self.prove_eq_inner(dag, a, b);
         if res.is_none() {
-            self.fail_cache.insert(key, (self.fail_epoch(), d));
+            self.fail_cache_insert(key, d);
         }
         res
     }
@@ -1725,48 +1723,48 @@ impl ProofCtx {
                 {
                     if d >= 1 {
                         let mut shift_cands: Vec<(u16, u16, u16, bool)> = Vec::new();
-                        for (si, st) in self.steps.iter().enumerate() {
-                            let Constraint::Eq { a: ea, b: eb } = st.out else {
-                                continue;
-                            };
-                            for &(u_inc, rhs, fwd) in &[(ea, eb, true), (eb, ea, false)] {
-                                let is_v_p1 = match dag.nodes.get(u_inc as usize).copied() {
-                                    Some(SymNode::UnaryVal {
-                                        un_op: uws_x86_ct::isa::model::UnaryOp::Inc,
-                                        w: Width::W64,
-                                        a,
-                                    }) if a == v => true,
-                                    Some(SymNode::AddrVal {
-                                        base: Some(a),
-                                        index: None,
-                                        disp: 1,
-                                        mask: u64::MAX,
-                                        ..
-                                    }) if a == v => true,
-                                    Some(SymNode::AluVal {
-                                        bin_op: AluOp::Add,
-                                        w: Width::W64,
-                                        a,
-                                        b: c1,
-                                        cf_in: AbsFlagPub::Const(false),
-                                    }) if a == v && dag.const_of(c1) == Some(1) => true,
-                                    _ => false,
-                                };
-                                if !is_v_p1 {
-                                    continue;
-                                }
-                                if matches!(
-                                    dag.nodes.get(rhs as usize).copied(),
-                                    Some(SymNode::AluVal {
-                                        bin_op: AluOp::Sub,
-                                        w: Width::W64,
-                                        a: sc1,
-                                        ..
-                                    }) if dag.const_of(sc1).is_some()
-                                ) {
-                                    shift_cands.push((u_inc, rhs, si as u16, fwd));
+                        let inc_nodes = [
+                            dag.find(SymNode::UnaryVal {
+                                un_op: uws_x86_ct::isa::model::UnaryOp::Inc,
+                                w: Width::W64,
+                                a: v,
+                            }),
+                            dag.find(SymNode::AddrVal {
+                                base: Some(v),
+                                index: None,
+                                scale: 1,
+                                disp: 1,
+                                mask: u64::MAX,
+                            }),
+                            dag.find(SymNode::Const(1)).and_then(|c1| {
+                                dag.find(SymNode::AluVal {
+                                    bin_op: AluOp::Add,
+                                    w: Width::W64,
+                                    a: v,
+                                    b: c1,
+                                    cf_in: AbsFlagPub::Const(false),
+                                })
+                            }),
+                        ];
+                        for u_inc in inc_nodes.into_iter().flatten() {
+                            if let Some(nbrs) = self.eq_adj.get(&u_inc) {
+                                for &(rhs, si, fwd) in nbrs {
+                                    if matches!(
+                                        dag.nodes.get(rhs as usize).copied(),
+                                        Some(SymNode::AluVal {
+                                            bin_op: AluOp::Sub,
+                                            w: Width::W64,
+                                            a: sc1,
+                                            ..
+                                        }) if dag.const_of(sc1).is_some()
+                                    ) {
+                                        shift_cands.push((u_inc, rhs, si, fwd));
+                                    }
                                 }
                             }
+                        }
+                        if shift_cands.len() > 1 {
+                            shift_cands.sort_unstable_by_key(|t| t.2);
                         }
                         for (u_inc, rhs, eq_si, fwd) in shift_cands {
                             let Some(eq_u_rhs) = (if fwd {
@@ -2853,32 +2851,31 @@ impl ProofCtx {
         // Case 3: Both Phase 2 (`mid == 0`) and Phase 3 (`tail == 0`) took zero-iteration arms,
         // so `expr` is `c1` (with `rem = Sub(target, expr)`) or `0` (with `rem` provably `== target`).
         let mut zero_shr_cands: Vec<(u16, u64)> = self
-            .steps
-            .iter()
-            .filter_map(|st| {
-                let cand = match st.out {
-                    Constraint::Eq { a, b } if b == c0 => a,
-                    Constraint::Eq { a, b } if a == c0 => b,
-                    _ => return None,
-                };
-                match dag.nodes.get(cand as usize).copied()? {
-                    SymNode::ShiftVal {
-                        sh_op: ShiftOp::Shr,
-                        w: Width::W64,
-                        a: rem,
-                        cnt,
-                    } => {
-                        let k = dag.const_of(cnt)?;
-                        (1..=6).contains(&k).then_some((rem, k))
-                    }
-                    _ => {
-                        let (rem, mask_lo, _) = parse_tail(dag, cand)?;
-                        let k = (mask_lo + 1).trailing_zeros() as u64;
-                        (1..=6).contains(&k).then_some((rem, k))
-                    }
-                }
+            .eq_adj
+            .get(&c0)
+            .map(|nbrs| {
+                nbrs.iter()
+                    .filter_map(
+                        |&(cand, _, _)| match dag.nodes.get(cand as usize).copied()? {
+                            SymNode::ShiftVal {
+                                sh_op: ShiftOp::Shr,
+                                w: Width::W64,
+                                a: rem,
+                                cnt,
+                            } => {
+                                let k = dag.const_of(cnt)?;
+                                (1..=6).contains(&k).then_some((rem, k))
+                            }
+                            _ => {
+                                let (rem, mask_lo, _) = parse_tail(dag, cand)?;
+                                let k = (mask_lo + 1).trailing_zeros() as u64;
+                                (1..=6).contains(&k).then_some((rem, k))
+                            }
+                        },
+                    )
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         zero_shr_cands.sort_unstable();
         zero_shr_cands.dedup();
         for (rem, k) in zero_shr_cands {

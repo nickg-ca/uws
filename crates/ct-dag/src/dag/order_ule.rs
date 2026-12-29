@@ -19,29 +19,31 @@ impl ProofCtx {
         }
         let key = (1u8, a, b);
         let d = depth;
-        if let Some(&(ep, fd)) = self.fail_cache.get(&key) {
-            if ep == self.fail_epoch() && d <= fd {
-                return None;
-            }
+        if self.fail_cache_hit(key, d) {
+            return None;
         }
         if self.active_goals.contains(&key) {
             return None;
         }
         self.active_goals.push(key);
-        let t0 = std::time::Instant::now();
+        static LOG_SLOW_ULE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let log_slow = *LOG_SLOW_ULE.get_or_init(|| std::env::var_os("M1_FILTER").is_some());
+        let t0 = log_slow.then(std::time::Instant::now);
         let n0 = dag.nodes.len();
         let s0 = self.steps.len();
         let res = self.prove_ule_depth_inner(dag, a, b, depth);
-        if t0.elapsed().as_millis() >= 200 && std::env::var("M1_FILTER").is_ok() {
-            eprintln!(
-                "[SLOW ULE] a={a}({:?}) b={b}({:?}) d={depth} res={} ms={} dn={} ds={}",
-                dag.nodes.get(a as usize),
-                dag.nodes.get(b as usize),
-                res.is_some(),
-                t0.elapsed().as_millis(),
-                dag.nodes.len().saturating_sub(n0),
-                self.steps.len().saturating_sub(s0)
-            );
+        if let Some(t0) = t0 {
+            if t0.elapsed().as_millis() >= 200 {
+                eprintln!(
+                    "[SLOW ULE] a={a}({:?}) b={b}({:?}) d={depth} res={} ms={} dn={} ds={}",
+                    dag.nodes.get(a as usize),
+                    dag.nodes.get(b as usize),
+                    res.is_some(),
+                    t0.elapsed().as_millis(),
+                    dag.nodes.len().saturating_sub(n0),
+                    self.steps.len().saturating_sub(s0)
+                );
+            }
         }
         self.active_goals.pop();
         if res.is_none() {
@@ -52,7 +54,7 @@ impl ProofCtx {
             {
                 self.rollback_to(dag, s0, n0);
             }
-            self.fail_cache.insert(key, (self.fail_epoch(), d));
+            self.fail_cache_insert(key, d);
         }
         res
     }

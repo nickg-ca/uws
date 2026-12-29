@@ -510,7 +510,7 @@ impl<'a> BundleBuilder<'a> {
                 outer_vars: v_pre,
                 header_vars: Vec::new(),
                 entry_node_len: j_entry_len,
-                entry_nodes: j_nodes,
+                entry_nodes: std::rc::Rc::new(j_nodes),
                 assumptions: j_assumps_c,
                 entry_core: j_core_c,
                 entry_overrides: j_ovs_c,
@@ -1090,7 +1090,7 @@ impl<'a> BundleBuilder<'a> {
                 outer_vars: synth.outer_vars,
                 header_vars: synth.header_vars,
                 entry_node_len: h_entry_len,
-                entry_nodes: h_nodes,
+                entry_nodes: std::rc::Rc::new(h_nodes),
                 assumptions: h_assumps_comp,
                 entry_core: h_core,
                 entry_overrides: h_ovs_comp,
@@ -1802,6 +1802,19 @@ impl<'a> BundleBuilder<'a> {
             } else {
                 0
             };
+            let dest_stack_ov_map = (self.m2.is_some() && dest_ovs.len() >= 12).then(|| {
+                let mut m: uws_ct_dag::dag::FxHashMap<u32, AbsByte> =
+                    uws_ct_dag::dag::FxHashMap::with_capacity_and_hasher(
+                        dest_ovs.len(),
+                        Default::default(),
+                    );
+                for ov in dest_ovs {
+                    if ov.region_idx == 0 {
+                        m.insert(ov.off, ov.val);
+                    }
+                }
+                m
+            });
 
             let mut pass2_cands: Vec<(usize, (usize, usize, usize, usize), [u8; 16])> = Vec::new();
             for c_idx in 1..slots.len() {
@@ -2004,8 +2017,11 @@ impl<'a> BundleBuilder<'a> {
                                 && matches!(ov.val, AbsByte::Const(_) | AbsByte::PubExpr { .. })
                         })
                         .filter(|ov| {
-                            let dv = lookup_override_local(dest_ovs, 0, ov.off)
-                                .unwrap_or(AbsByte::Secret);
+                            let dv = match dest_stack_ov_map.as_ref() {
+                                Some(m) => m.get(&ov.off).copied().unwrap_or(AbsByte::Secret),
+                                None => lookup_override_local(dest_ovs, 0, ov.off)
+                                    .unwrap_or(AbsByte::Secret),
+                            };
                             match (ov.val, dv) {
                                 (AbsByte::Const(a), AbsByte::Const(b)) => a != b,
                                 (
@@ -3252,7 +3268,7 @@ impl<'a> BundleBuilder<'a> {
             outer_vars: child_num_vars,
             header_vars: Vec::new(),
             entry_node_len: child_entry_len,
-            entry_nodes: child_nodes,
+            entry_nodes: std::rc::Rc::new(child_nodes),
             assumptions: child_assumptions,
             entry_core: child_core,
             entry_overrides: child_ovs,

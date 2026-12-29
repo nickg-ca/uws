@@ -644,7 +644,7 @@ pub struct BlockSlot {
     pub outer_vars: u16,
     pub header_vars: Vec<HeaderVarKind>,
     pub entry_node_len: u16,
-    pub entry_nodes: Vec<SymNode>,
+    pub entry_nodes: std::rc::Rc<Vec<SymNode>>,
     pub assumptions: Vec<Constraint>,
     pub entry_core: SymCoreState,
     pub entry_overrides: Vec<TrackedMemByte>,

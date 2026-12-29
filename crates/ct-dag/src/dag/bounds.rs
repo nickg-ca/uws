@@ -138,10 +138,8 @@ impl ProofCtx {
     fn prove_ne_depth(&mut self, dag: &mut SymDag, a: u16, b: u16, depth: u8) -> Option<u16> {
         let key = (3u8, a, b);
         let d = depth;
-        if let Some(&(ep, fd)) = self.fail_cache.get(&key) {
-            if ep == self.fail_epoch() && d <= fd {
-                return None;
-            }
+        if self.fail_cache_hit(key, d) {
+            return None;
         }
         let n0 = dag.nodes.len();
         let s0 = self.steps.len();
@@ -150,7 +148,7 @@ impl ProofCtx {
             if self.active_goals.is_empty() && (self.steps.len() > s0 || dag.nodes.len() > n0) {
                 self.rollback_to(dag, s0, n0);
             }
-            self.fail_cache.insert(key, (self.fail_epoch(), d));
+            self.fail_cache_insert(key, d);
         }
         res
     }
@@ -1115,8 +1113,11 @@ impl ProofCtx {
             mm.1.resize(need_len, (0, None));
         }
         let res = {
-            let mc = self.max_cache.borrow();
-            self.tight_const_max_of_depth(dag, n, 2, memo_gen, &mut mm.1, cur_epoch, &mc)
+            let mut mc = self.max_cache.borrow_mut();
+            if mc.len() < dag.nodes.len() {
+                mc.resize(dag.nodes.len(), (0, None));
+            }
+            self.tight_const_max_of_depth(dag, n, 2, memo_gen, &mut mm.1, cur_epoch, &mut mc)
         };
         drop(mm);
         let mut mc = self.max_cache.borrow_mut();
@@ -1136,7 +1137,7 @@ impl ProofCtx {
         memo_gen: u32,
         memo: &mut [(u32, Option<u64>)],
         cur_epoch: u32,
-        cached_d2: &[(u32, Option<u64>)],
+        cached_d2: &mut Vec<(u32, Option<u64>)>,
     ) -> Option<u64> {
         if let Some(c) = dag.const_of(n) {
             return Some(c);
@@ -1672,6 +1673,11 @@ impl ProofCtx {
         }
         if let Some(cell) = memo.get_mut(slot) {
             *cell = (memo_gen, best);
+        }
+        if depth == 2 && best.is_some() {
+            if let Some(mc_cell) = cached_d2.get_mut(n as usize) {
+                *mc_cell = (cur_epoch, best);
+            }
         }
         best
     }

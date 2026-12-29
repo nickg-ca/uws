@@ -32,7 +32,7 @@ pub(super) fn ground_gpr_signature(dag: &mut SymDag, regs: &[AbsByte; 128]) -> [
 }
 
 pub(super) fn slot_ground_gpr_signature(slot: &BlockSlot) -> [Option<u64>; 16] {
-    let mut tmp = SymDag::from_nodes(slot.num_vars, slot.entry_nodes.clone());
+    let mut tmp = SymDag::from_nodes(slot.num_vars, (*slot.entry_nodes).clone());
     ground_gpr_signature(&mut tmp, &slot.entry_core.regs)
 }
 

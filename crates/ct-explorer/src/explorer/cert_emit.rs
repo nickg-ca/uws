@@ -1069,7 +1069,7 @@ impl<'a> BundleBuilder<'a> {
             outer_vars: num_func_vars,
             header_vars: Vec::new(),
             entry_node_len: fn_len,
-            entry_nodes: func_nodes.clone(),
+            entry_nodes: std::rc::Rc::new(func_nodes.clone()),
             assumptions: preconditions.clone(),
             entry_core,
             entry_overrides: entry_overrides.clone(),

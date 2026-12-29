@@ -445,7 +445,7 @@ fn test_compute_entry_killed_regs_flags_and_widen_dead_callee_saved() {
         outer_vars: 2,
         header_vars: Vec::new(),
         entry_node_len: s_dag.nodes.len() as u16,
-        entry_nodes: s_dag.nodes.clone(),
+        entry_nodes: s_dag.nodes.clone().into(),
         assumptions: vec![Constraint::FlagEq {
             flag_node: zf_cmp,
             val: true,
@@ -1468,7 +1468,7 @@ fn test_widen_header_slot_transfers_bounds_on_regval_demotion() {
         outer_vars: 2,
         header_vars: vec![HeaderVarKind::IterCount],
         entry_node_len: h_dag.nodes.len() as u16,
-        entry_nodes: h_dag.nodes.clone(),
+        entry_nodes: h_dag.nodes.clone().into(),
         assumptions: vec![
             Constraint::Ule {
                 a: h_pt_len,
@@ -1572,7 +1572,7 @@ fn test_widen_header_slot_transfers_bounds_on_regval_demotion() {
         slot.header_vars.contains(&HeaderVarKind::RegVal { reg: 5 }),
         "expected %rbp to be demoted to HeaderVarKind::RegVal {{ reg: 5 }}"
     );
-    let mut check_dag = SymDag::from_nodes(slot.num_vars, slot.entry_nodes.clone());
+    let mut check_dag = SymDag::from_nodes(slot.num_vars, (*slot.entry_nodes).clone());
     let new_rbp = raw_word_node_w64(&mut check_dag, &slot.entry_core.regs, 5)
         .expect("demoted %rbp must remain 64-bit public");
     let new_pt_len = raw_word_node_w64(&mut check_dag, &slot.entry_core.regs, 7)
@@ -1671,7 +1671,7 @@ fn test_failed_widen_sig_and_sym_nodes_struct_eq() {
         outer_vars: 1,
         header_vars: Vec::new(),
         entry_node_len: s_dag.nodes.len() as u16,
-        entry_nodes: s_dag.nodes.clone(),
+        entry_nodes: s_dag.nodes.clone().into(),
         assumptions: Vec::new(),
         entry_core: SymCoreState {
             regs: slot_regs,
@@ -1808,7 +1808,7 @@ fn test_widen_slot_for_join_protects_must_pub_bytes() {
         outer_vars: 1,
         header_vars: Vec::new(),
         entry_node_len: s_dag.nodes.len() as u16,
-        entry_nodes: s_dag.nodes.clone(),
+        entry_nodes: s_dag.nodes.clone().into(),
         assumptions: Vec::new(),
         entry_core: SymCoreState {
             regs: slot_regs,
@@ -1927,7 +1927,7 @@ fn test_plan_and_apply_widen_slot_preserves_untouched_rc_blocks() {
         outer_vars: 1,
         header_vars: Vec::new(),
         entry_node_len: s_dag.nodes.len() as u16,
-        entry_nodes: s_dag.nodes.clone(),
+        entry_nodes: s_dag.nodes.clone().into(),
         assumptions: Vec::new(),
         entry_core: SymCoreState {
             regs: slot_regs,
@@ -2200,7 +2200,7 @@ fn test_infer_slot_var_subst_prune_dead_assumps_and_bounded_call_args() {
         outer_vars: 1,
         header_vars: Vec::new(),
         entry_node_len: s_dag.nodes.len() as u16,
-        entry_nodes: s_dag.nodes.clone(),
+        entry_nodes: s_dag.nodes.clone().into(),
         assumptions: pruned,
         entry_core: s_core,
         entry_overrides: Vec::new(),
@@ -2289,7 +2289,7 @@ fn test_plan_widen_preserves_ret_val_ub_on_jmp_to_ret() {
         outer_vars: 1,
         header_vars: Vec::new(),
         entry_node_len: s_dag.nodes.len() as u16,
-        entry_nodes: s_dag.nodes.clone(),
+        entry_nodes: s_dag.nodes.clone().into(),
         assumptions: vec![Constraint::Ule { a: v_ret, b: c96 }],
         entry_core: SymCoreState {
             regs: s_regs,
@@ -2513,7 +2513,7 @@ fn test_plan_widen_blocks_option_tag_gpr_with_bounded_stack_payload() {
         outer_vars: 1,
         header_vars: Vec::new(),
         entry_node_len: some_dag.nodes.len() as u16,
-        entry_nodes: some_dag.nodes.clone(),
+        entry_nodes: some_dag.nodes.clone().into(),
         assumptions: vec![Constraint::Ule { a: s_n, b: s_1514 }],
         entry_core: some_core,
         entry_overrides: some_ovs.clone(),
@@ -2559,7 +2559,7 @@ fn test_plan_widen_blocks_option_tag_gpr_with_bounded_stack_payload() {
         outer_vars: 1,
         header_vars: Vec::new(),
         entry_node_len: none_dag.nodes.len() as u16,
-        entry_nodes: none_dag.nodes.clone(),
+        entry_nodes: none_dag.nodes.clone().into(),
         assumptions: Vec::new(),
         entry_core: none_core,
         entry_overrides: Vec::new(),
@@ -2824,7 +2824,7 @@ fn test_cmovcc_body_cmp_guard_and_widen_header_const_gpr_cap() {
         outer_vars: 1,
         header_vars: vec![HeaderVarKind::IterCount],
         entry_node_len: h_dag.nodes.len() as u16,
-        entry_nodes: h_dag.nodes.clone(),
+        entry_nodes: h_dag.nodes.clone().into(),
         assumptions: Vec::new(),
         entry_core: SymCoreState {
             regs: h_regs,
@@ -2958,7 +2958,7 @@ fn test_widen_header_slot_regval8_m3_only() {
         outer_vars: 1,
         header_vars: vec![HeaderVarKind::IterCount],
         entry_node_len: h_dag.nodes.len() as u16,
-        entry_nodes: h_dag.nodes.clone(),
+        entry_nodes: h_dag.nodes.clone().into(),
         assumptions: Vec::new(),
         entry_core: SymCoreState {
             regs: h_regs,
@@ -3276,7 +3276,7 @@ fn m3_widen_header_demotes_reg_val_to_reg_val8_preserving_public_low_byte() {
         outer_vars: 1,
         header_vars: vec![HeaderVarKind::RegVal { reg: 13 }],
         entry_node_len: h_dag.nodes.len() as u16,
-        entry_nodes: h_dag.nodes.clone(),
+        entry_nodes: h_dag.nodes.clone().into(),
         assumptions: Vec::new(),
         entry_core: SymCoreState {
             regs: h_regs,

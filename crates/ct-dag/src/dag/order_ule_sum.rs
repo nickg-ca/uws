@@ -1089,15 +1089,17 @@ impl ProofCtx {
         let mut pairs = vec![(a1, b1), (b1, a1)];
         if let Some(d) = dag.const_of(b1) {
             if (2..=8).contains(&d) {
-                if let Some(c1_idx) = dag.nodes.iter().position(|n| *n == SymNode::Const(1)) {
-                    let c1 = c1_idx as u16;
-                    if dag.nodes.contains(&SymNode::AluVal {
-                        bin_op: AluOp::Sub,
-                        w: Width::W64,
-                        a: b,
-                        b: c1,
-                        cf_in: AbsFlagPub::Const(false),
-                    }) {
+                if let Some(c1) = dag.find(SymNode::Const(1)) {
+                    if dag
+                        .find(SymNode::AluVal {
+                            bin_op: AluOp::Sub,
+                            w: Width::W64,
+                            a: b,
+                            b: c1,
+                            cf_in: AbsFlagPub::Const(false),
+                        })
+                        .is_some()
+                    {
                         let a1_dm1 = dag.addr_offset(a1, d - 1);
                         pairs.push((c1, a1_dm1));
                     }
@@ -1604,31 +1606,20 @@ impl ProofCtx {
         {
             for &(p1, q1) in &pairs {
                 let mut totals = Vec::new();
-                let b_has_sub = dag.nodes.contains(&SymNode::AluVal {
-                    bin_op: AluOp::Sub,
-                    w: Width::W64,
-                    a: b,
-                    b: p1,
-                    cf_in: AbsFlagPub::Const(false),
-                });
+                let b_has_sub = dag
+                    .find(SymNode::AluVal {
+                        bin_op: AluOp::Sub,
+                        w: Width::W64,
+                        a: b,
+                        b: p1,
+                        cf_in: AbsFlagPub::Const(false),
+                    })
+                    .is_some();
                 if dag.const_of(b).is_none() || b_has_sub {
                     totals.push(b);
                 }
                 if depth >= 2 && dag.const_of(p1).is_none() {
-                    for nd in &dag.nodes {
-                        if let SymNode::AluVal {
-                            bin_op: AluOp::Sub,
-                            w: Width::W64,
-                            a: cand,
-                            b: sb,
-                            cf_in: AbsFlagPub::Const(false),
-                        } = *nd
-                        {
-                            if sb == p1 && cand != b && !totals.contains(&cand) {
-                                totals.push(cand);
-                            }
-                        }
-                    }
+                    dag.collect_sub_w64_lhs_by_rhs(p1, b, &mut totals);
                 }
                 for tot in totals {
                     if self.steps.len() >= 15_000 {
