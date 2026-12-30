@@ -37,7 +37,8 @@ use uws_x86_ct::isa::model::{AluOp, Operand, RegOrMem, X86Inst};
 /// Exact byte length of `RAW_ORIGIN_VERIFY_TOKEN` in `.rdata`.
 pub const RAW_ORIGIN_VERIFY_TOKEN_BYTES: u64 = 64;
 /// Exact `size_of::<TlsServerConfig>()` (`LIVE_TLS_CFG`) pinned by kernel `const _: ()` asserts.
-pub const LIVE_TLS_CFG_BYTES: u64 = 0x1950;
+/// 4 KiB-aligned 3-page layout: public pages `[0x0000..0x2000)`, secret page `[0x2000..0x3000)`.
+pub const LIVE_TLS_CFG_BYTES: u64 = 0x3000;
 /// Exact byte length of `LIVE_NET.head` (`NetState` prefix `[0x00..0x68)` holding `isn_secret`).
 pub const LIVE_NET_HEAD_BYTES: u64 = 0x68;
 /// Number of `TlsTcpConn` slots in `LIVE_NET.tls`.
@@ -96,7 +97,7 @@ pub const M3_SECRET_FIELDS: &[SecretFieldPolicy] = &[
         kind: RegionKind::BufferRw,
         stride: LIVE_TLS_CFG_BYTES as u32,
         instances: 1,
-        offset: 0x1868,
+        offset: 0x2040,
         len: 48,
     },
     SecretFieldPolicy {
@@ -106,7 +107,7 @@ pub const M3_SECRET_FIELDS: &[SecretFieldPolicy] = &[
         kind: RegionKind::BufferRw,
         stride: LIVE_TLS_CFG_BYTES as u32,
         instances: 1,
-        offset: 0x1828,
+        offset: 0x2000,
         len: 32,
     },
     SecretFieldPolicy {
@@ -116,7 +117,7 @@ pub const M3_SECRET_FIELDS: &[SecretFieldPolicy] = &[
         kind: RegionKind::BufferRw,
         stride: LIVE_TLS_CFG_BYTES as u32,
         instances: 1,
-        offset: 0x1848,
+        offset: 0x2020,
         len: 32,
     },
     SecretFieldPolicy {
@@ -126,7 +127,7 @@ pub const M3_SECRET_FIELDS: &[SecretFieldPolicy] = &[
         kind: RegionKind::BufferRw,
         stride: LIVE_TLS_CFG_BYTES as u32,
         instances: 1,
-        offset: 0x1899,
+        offset: 0x2071,
         len: 64,
     },
     SecretFieldPolicy {
@@ -136,7 +137,7 @@ pub const M3_SECRET_FIELDS: &[SecretFieldPolicy] = &[
         kind: RegionKind::BufferRw,
         stride: LIVE_TLS_CFG_BYTES as u32,
         instances: 1,
-        offset: 0x18da,
+        offset: 0x20b2,
         len: 32,
     },
     SecretFieldPolicy {
@@ -146,7 +147,7 @@ pub const M3_SECRET_FIELDS: &[SecretFieldPolicy] = &[
         kind: RegionKind::BufferRw,
         stride: LIVE_TLS_CFG_BYTES as u32,
         instances: 1,
-        offset: 0x18fb,
+        offset: 0x20d3,
         len: 32,
     },
     SecretFieldPolicy {
@@ -156,7 +157,7 @@ pub const M3_SECRET_FIELDS: &[SecretFieldPolicy] = &[
         kind: RegionKind::BufferRw,
         stride: LIVE_TLS_CFG_BYTES as u32,
         instances: 1,
-        offset: 0x191c,
+        offset: 0x20f4,
         len: 32,
     },
     SecretFieldPolicy {
@@ -1545,7 +1546,7 @@ pub fn build_secrecy_steady_state_layout_with_ret(
         });
     }
 
-    // 2. Annotate `LIVE_TLS_CFG` (`0x1950` B) and `LIVE_DRBG` (`48` B).
+    // 2. Annotate `LIVE_TLS_CFG` (`0x3000` B) and `LIVE_DRBG` (`48` B).
     let tls_cfg_g = find_global("LIVE_TLS_CFG")?;
     let tls_cfg_specs = secrecy_global_region_specs(tls_cfg_g)?;
     let tls_cfg_idx = find_region_idx_by_base_len(&layout, tls_cfg_g.base, tls_cfg_g.len)?;

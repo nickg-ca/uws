@@ -659,6 +659,7 @@ pub const BODY_ENC_BR: u8 = 2;
 /// Computed once when a complete HTTP request arrives so each outgoing segment
 /// copies directly from `hdr_bytes` + `Content::entry(entry_idx)` without
 /// re-parsing the request, re-verifying `X-Origin-Verify`, or re-searching `Content`.
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CachedResponse {
     pub status_code: u16,
@@ -672,10 +673,10 @@ pub struct CachedResponse {
     pub hdr_len: usize,
     pub entry_idx: usize,
     pub len_header: [u8; 36],
+    pub _pad: [u8; 4],
     pub len_header_len: usize,
     pub body_len: usize,
     pub total_len: usize,
-    pub _pad: [u8; 4],
 }
 
 #[inline(never)]
@@ -760,6 +761,69 @@ impl CachedResponse {
         &&& (!self.has_body ==> self.body_len == 0)
         &&& (!self.has_entry ==> !self.has_body)
         &&& (self.hdr_inlined ==> self.total_len == self.hdr_len + self.body_len)
+    }
+
+    pub open spec fn wf_with_content(&self, content_bytes: Seq<u8>) -> bool {
+        &&& self.wf()
+        &&& (self.has_entry ==> (self.entry_idx as int) < uws_content_format::count(content_bytes))
+        &&& (!self.has_entry ==> self.hdr_inlined)
+        &&& self.body_len <= self.total_len
+    }
+
+    /// Validate an untrusted `CachedResponse` (e.g. read from a shared buddy ring)
+    /// against `content` before streaming bytes via [`CachedResponse::copy_range`].
+    pub fn check_wf_exec<'a>(&self, content: &Content<'a>) -> (ok: bool)
+        requires
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+        ensures
+            ok ==> self.wf(),
+            ok ==> self.wf_with_content(content.bytes()),
+    {
+        if self.hdr_len > CACHED_HDR_CAP
+            || self.len_header_len > 36
+            || self.body_encoding > BODY_ENC_BR
+            || self.body_len > 0x2000_0000
+            || self.total_len > 0x4000_0000
+        {
+            return false;
+        }
+        if !self.has_body && self.body_len != 0 {
+            return false;
+        }
+        if !self.has_entry && self.has_body {
+            return false;
+        }
+        if !self.has_entry && !self.hdr_inlined {
+            return false;
+        }
+        if self.hdr_inlined {
+            if self.total_len != self.hdr_len + self.body_len {
+                return false;
+            }
+        }
+        if self.has_entry {
+            let n_entries = content.len();
+            if self.entry_idx >= n_entries {
+                return false;
+            }
+            let wire_body = select_cached_wire_body(self.body_encoding, content, self.entry_idx);
+            let expected_body_len = if self.has_body { wire_body.len() } else { 0 };
+            if self.body_len != expected_body_len {
+                return false;
+            }
+            if !self.hdr_inlined {
+                let entry_headers =
+                    content.entry_range(self.entry_idx, uws_content_format::R_HEADERS);
+                let status_len = cached_status_line_len(self.status_code, self.keep_alive);
+                let enc_len = cached_encoding_header_len(self.is_304, self.body_encoding);
+                let hdr_total = status_len + entry_headers.len() + enc_len + self.len_header_len;
+                if self.total_len != hdr_total + expected_body_len {
+                    return false;
+                }
+            }
+        }
+        self.body_len <= self.total_len
     }
 
     pub const fn zeroed() -> (r: CachedResponse)
@@ -1740,6 +1804,19 @@ pub fn plan_cached_response_from_ranges_preauth_into<'a>(
 }
 
 } // verus!
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<CachedResponse>() == 408);
+    assert!(align_of::<CachedResponse>() == 8);
+    assert!(offset_of!(CachedResponse, hdr_bytes) == 8);
+    assert!(offset_of!(CachedResponse, hdr_len) == 328);
+    assert!(offset_of!(CachedResponse, entry_idx) == 336);
+    assert!(offset_of!(CachedResponse, len_header) == 344);
+    assert!(offset_of!(CachedResponse, len_header_len) == 384);
+    assert!(offset_of!(CachedResponse, body_len) == 392);
+    assert!(offset_of!(CachedResponse, total_len) == 400);
+};
 
 const _: () = {
     let field_sum = core::mem::size_of::<u16>()

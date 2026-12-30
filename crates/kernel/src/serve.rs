@@ -277,10 +277,12 @@ const _: () = {
     assert!(crate::RAW_ORIGIN_VERIFY_TOKEN.len() == 64);
     assert!(size_of::<HttpFramingDesc>() == 552);
 
-    // 2. `LIVE_TLS_CFG` (`MaybeUninit<TlsServerConfig>`)
-    assert!(size_of::<TlsServerConfig>() == 0x1950);
-    assert!(size_of::<MaybeUninit<TlsServerConfig>>() == 0x1950);
-    assert!(offset_of!(TlsServerConfig, vault) == 0x1828);
+    // 2. `LIVE_TLS_CFG` (`MaybeUninit<TlsServerConfig>`, 4 KiB-aligned 3-page layout)
+    assert!(size_of::<TlsServerConfig>() == 0x3000);
+    assert!(size_of::<MaybeUninit<TlsServerConfig>>() == 0x3000);
+    assert!(align_of::<TlsServerConfig>() == 4096);
+    assert!(offset_of!(TlsServerConfig, cached_x25519_pub) == 0x1828);
+    assert!(offset_of!(TlsServerConfig, vault) == 0x2000);
     assert!(size_of::<uws_tls::LongTermKeyVault>() == 288);
     assert!(size_of::<uws_tls::SessionKeyVault>() == 0x140);
     assert!(size_of::<Option<uws_tls::Secret<[u8; 64]>>>() == 65);
@@ -370,16 +372,22 @@ fn init_network_state(nic: &mut VirtioNet, tx_frame: &mut [u8; MIN_TX_BUF_LEN]) 
     drbg_reseed_from_hw(&nic.mac);
     let mut origin_token = crate::parse_origin_verify_token();
 
-    // SAFETY: single-threaded unikernel; `LIVE_TLS_CFG` and `LIVE_NET` (in `.bss`, reset in-place
-    // with zero stack copy) are initialized once here for the server loop.
+    // SAFETY: single-threaded unikernel; `LIVE_TLS_CFG` (zeroed in `.bss` and initialized
+    // in-place to avoid a 4 KiB-aligned stack temporary / `and $-4096, %rsp`) and `LIVE_NET`
+    // are initialized once here for the server loop.
     let (tls_cfg, net) = unsafe {
         let cfg_slot = &mut *addr_of_mut!(LIVE_TLS_CFG);
-        let tls_cfg = cfg_slot.write(
-            TlsServerConfig::new_self_signed_p384(cert_priv, x25519_priv, server_random)
-                .with_mlkem_encaps_m(mlkem_encaps_m)
-                .with_origin_verify_token(origin_token)
-                .with_ticket_key(Some(ticket_key)),
-        );
+        let tls_cfg = cfg_slot.assume_init_mut();
+        tls_cfg.init_self_signed_p384_in_place(cert_priv, x25519_priv, server_random);
+        tls_cfg.set_mlkem_encaps_m(mlkem_encaps_m);
+        let secret_tok = match origin_token {
+            Some(t) => Some(uws_tls::Secret::new(t)),
+            None => None,
+        };
+        tls_cfg.vault.set_origin_verify_token(secret_tok);
+        tls_cfg
+            .vault
+            .set_ticket_key(Some(uws_tls::Secret::new(ticket_key)));
         let net = &mut *addr_of_mut!(LIVE_NET);
         net.reset_in_place(nic.mac, xid);
         (tls_cfg, net)

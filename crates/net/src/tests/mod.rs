@@ -1,5 +1,6 @@
 pub(super) extern crate std;
 
+mod buddy;
 mod ipv6;
 mod l2_l3_udp;
 mod security_hardening;

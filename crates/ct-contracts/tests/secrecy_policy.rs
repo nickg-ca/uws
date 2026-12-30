@@ -181,7 +181,7 @@ fn m3_policy_negative_secret_fields_marked_public() {
         );
     }
 
-    // 3. Narrow `[0x1848..0x1878)` -> `[0x1848..0x1868)` (drops last 16B of `vault.cert_priv` in `LIVE_TLS_CFG`).
+    // 3. Narrow `[0x2000..0x2070)` -> `[0x2000..0x2060)` (drops last 16B of `vault.cert_priv` in `LIVE_TLS_CFG`).
     {
         let mut l = base_layout.clone();
         let g = find_g("LIVE_TLS_CFG");
@@ -194,7 +194,7 @@ fn m3_policy_negative_secret_fields_marked_public() {
         else {
             panic!();
         };
-        ranges.r0.end = 0x1888;
+        ranges.r0.end = 0x2060;
         l.regions[idx].default_class = RegionDefault::StridedSecretRanges {
             stride,
             num_ranges,
@@ -318,14 +318,14 @@ fn m3_policy_negative_secret_fields_marked_public() {
         assert!(enforce_secrecy_policy_gate(&pe, &symbols, &l, &rps).is_err());
     }
 
-    // 10. Public `TrackedMemByte` override punching a 1-byte hole in `LIVE_TLS_CFG.cert_priv`.
+    // 10. Public `TrackedMemByte` override punching a 1-byte hole in `LIVE_TLS_CFG.mlkem_encaps_m`.
     {
         let mut l = base_layout.clone();
         let g = find_g("LIVE_TLS_CFG");
         let idx = find_region_idx(&l, g.base, g.len) as u8;
         l.entry_overrides.push(TrackedMemByte {
             region_idx: idx,
-            off: 0x1848,
+            off: 0x2020,
             val: AbsByte::Const(0),
         });
         assert!(enforce_secrecy_policy_gate(&pe, &symbols, &l, &rps).is_err());
@@ -910,7 +910,7 @@ fn m3_boot_to_serve_layout_compatibility_positive_and_negative() {
         let idx = find_region_idx(&l, g.base, g.len) as u8;
         l.entry_overrides.push(TrackedMemByte {
             region_idx: idx,
-            off: 0x1848,
+            off: 0x2020,
             val: AbsByte::Const(0),
         });
         assert!(verify_boot_to_serve_layout_compat(&pe, &symbols, &l).is_err());

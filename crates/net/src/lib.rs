@@ -32,6 +32,7 @@ global size_of usize == 8;
 
 } // verus!
 
+mod buddy;
 mod ipv6;
 mod l2_l3;
 mod pool;
@@ -65,10 +66,23 @@ pub use wire::{
     spec_sum_be16_pairs, spec_u16_be, spec_u32_be,
 };
 
+pub use buddy::{
+    BUDDY_ACK_FREE_SEQ_OFF, BUDDY_CH_WIRE_CAP, BUDDY_CT_OFFSET, BUDDY_CT_SLOT_BYTES,
+    BUDDY_CT_ZONE_BYTES, BUDDY_HS_SLOTS, BUDDY_NST_SECRET_BYTES, BUDDY_PUB_HS_CH_WIRE_OFF,
+    BUDDY_PUB_IN_ACKS_OFF, BUDDY_PUB_OFFSET, BUDDY_PUB_OUT_REQS_OFF, BUDDY_PUB_OUT_RESPS_OFF,
+    BUDDY_PUB_TX_IDLE_HINT_OFF, BUDDY_PUB_TX_LOAD_BUSY_OFF, BUDDY_PUB_ZONE_MAX_BYTES,
+    BUDDY_REQ_SEQ_OFF, BUDDY_RESP_DONE_SEQ_OFF, BUDDY_SEC_AEAD_KEYS_OFF, BUDDY_SEC_HS_SECRETS_OFF,
+    BUDDY_SEC_NST_SECRETS_OFF, BUDDY_SEC_OFFSET, BUDDY_SEC_ZONE_MAX_BYTES, BUDDY_SLOTS,
+    BUDDY_STATUS_ERR_BAD_KEY, BUDDY_STATUS_ERR_BAD_REQ, BUDDY_STATUS_ERR_BAD_RESP,
+    BUDDY_STATUS_ERR_HS, BUDDY_STATUS_OK, BuddyAckPub, BuddyAeadKeyIv, BuddyCtZone, BuddyHsSecrets,
+    BuddyPubZone, BuddyReqPub, BuddyRespPub, BuddySecZone, REQ_KIND_NONE, REQ_KIND_SEAL_APP_RECORD,
+    REQ_KIND_SEAL_NST, REQ_KIND_TLS13_HS, buddy_seal_app_record,
+};
 pub use virtio::{
+    MODERN_QUEUE_CAP, SG2_CT_STRIDE, SG2_DESC_BASE, SG2_DESC_END, SG2_HDR_STRIDE, SG2_SLOT_COUNT,
     TX_META_GSO, TX_META_IS_IPV6, TX_META_NEEDS_CSUM, TX_OFFLOAD_CSUM, TX_OFFLOAD_TSO4,
-    TX_OFFLOAD_TSO6, TxMeta, VIRTIO_BUF_CAPACITY, VIRTIO_MAX_AVAIL_OFF, VIRTIO_MAX_HDR_LEN,
-    VIRTIO_MAX_NOTIFY_MULT, VIRTIO_MAX_NOTIFY_MULT_MQ, VIRTIO_MAX_QUEUE_PAIRS,
+    TX_OFFLOAD_TSO6, TxDescPlanSg2, TxMeta, TxUsedKind, VIRTIO_BUF_CAPACITY, VIRTIO_MAX_AVAIL_OFF,
+    VIRTIO_MAX_HDR_LEN, VIRTIO_MAX_NOTIFY_MULT, VIRTIO_MAX_NOTIFY_MULT_MQ, VIRTIO_MAX_QUEUE_PAIRS,
     VIRTIO_MAX_QUEUE_SIZE, VIRTIO_MAX_USED_OFF, VIRTIO_MIN_HDR_LEN, VIRTIO_MSI_NO_VECTOR,
     VIRTIO_MSIX_MAX_TABLE_SIZE, VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET,
     VIRTIO_NET_ERR, VIRTIO_NET_F_CSUM, VIRTIO_NET_F_CTRL_VQ, VIRTIO_NET_F_HOST_TSO4,
@@ -77,19 +91,19 @@ pub use virtio::{
     VIRTIO_NUM_RX_BUFFERS, VIRTIO_NUM_TX_BUFFERS, VIRTIO_QUEUE_MEM_BYTES, VIRTIO_RING_F_EVENT_IDX,
     VIRTIO_RX_POOL_BYTES, VIRTIO_TX_BUF_CAPACITY, VIRTIO_TX_POOL_BYTES, VRING_DESC_F_NEXT,
     VRING_DESC_F_WRITE, VerifiedDescPlan, VerifiedVirtqDesc, build_rx_desc_plan,
-    build_tx_desc_plan, build_tx_desc_plan_slot, compute_virtio_queue_offsets,
-    msix_table_entry_offset, negotiate_tx_offloads, ring_slot, validate_pci_msix_cap,
-    validate_virtio_hdr_len, validate_virtio_modern_notify, validate_virtio_pci_mmio_cap,
-    validate_virtio_pci_notify_cap_mq, validate_virtio_queue_layout, virtio_avail_ring_offsets,
-    virtio_avail_used_event_offset, virtio_desc_byte_offset, virtio_legacy_dev_cfg_offset,
-    virtio_modern_notify_page_and_offset, virtio_need_event, virtio_net_ctrlq_idx,
-    virtio_net_pair_queue_indices, virtio_used_avail_event_offset, virtio_used_ring_offsets,
-    write_virtio_tx_hdr,
+    build_tx_desc_plan, build_tx_desc_plan_sg2, build_tx_desc_plan_slot, classify_tx_used_id,
+    compute_virtio_queue_offsets, msix_table_entry_offset, negotiate_tx_offloads, ring_slot,
+    validate_pci_msix_cap, validate_virtio_hdr_len, validate_virtio_modern_notify,
+    validate_virtio_pci_mmio_cap, validate_virtio_pci_notify_cap_mq, validate_virtio_queue_layout,
+    virtio_avail_ring_offsets, virtio_avail_used_event_offset, virtio_desc_byte_offset,
+    virtio_legacy_dev_cfg_offset, virtio_modern_notify_page_and_offset, virtio_need_event,
+    virtio_net_ctrlq_idx, virtio_net_pair_queue_indices, virtio_used_avail_event_offset,
+    virtio_used_ring_offsets, write_virtio_tx_hdr,
 };
 #[cfg(verus_only)]
 pub use virtio::{
-    spec_clamp_mmio_len, spec_pci_msix_cap_valid, spec_virtio_queue_layout_valid,
-    virtio_notify_limit,
+    lemma_sg2_disjoint_from_inline_and_peers, spec_clamp_mmio_len, spec_pci_msix_cap_valid,
+    spec_virtio_queue_layout_valid, virtio_notify_limit,
 };
 
 pub use ipv6::{
@@ -138,10 +152,10 @@ pub use tcp::{
 pub use tcp::{spec_seq_add, spec_seq_sub};
 
 pub use tls_conn::{
-    MAX_CYCLE_AGE_TICKS, TLS_APP_RECORD_MAX_ENC, TLS_APP_RECORD_MAX_PT, TLS_CH_MAX_RECORD,
-    TLS_HS_CAP, TLS_RX_CAP, TLS_STAGE_APP_DATA, TLS_STAGE_FATAL_ALERT,
-    TLS_STAGE_WAIT_CLIENT_FINISHED, TLS_STAGE_WAIT_CLIENT_HELLO, TcpSegHdr, TlsServerConfig,
-    TlsTcpConn,
+    MAX_CYCLE_AGE_TICKS, TLS_APP_RECORD_MAX_ENC, TLS_APP_RECORD_MAX_PT, TLS_CFG_PUB_PAD_LEN,
+    TLS_CFG_SEC_PAD_LEN, TLS_CH_MAX_RECORD, TLS_HS_CAP, TLS_RX_CAP, TLS_STAGE_APP_DATA,
+    TLS_STAGE_FATAL_ALERT, TLS_STAGE_WAIT_CLIENT_FINISHED, TLS_STAGE_WAIT_CLIENT_HELLO, TcpSegHdr,
+    TlsServerConfig, TlsTcpConn,
 };
 
 pub use sm_install::{

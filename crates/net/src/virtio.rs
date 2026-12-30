@@ -1392,4 +1392,203 @@ pub fn virtio_modern_notify_page_and_offset(
     Some((page_pa, in_page as u16))
 }
 
+pub const SG2_SLOT_COUNT: usize = 16;
+pub const SG2_DESC_BASE: usize = 128;
+pub const SG2_DESC_END: usize = 160;
+pub const SG2_HDR_STRIDE: usize = 128;
+pub const SG2_CT_STRIDE: usize = 16_384;
+pub const MODERN_QUEUE_CAP: usize = 256;
+
+/// Verified 2-descriptor scatter-gather TX plan (`d0`: inline Virtio+L2-L4 header,
+/// `d1`: zero-copy ciphertext slice inside the peer's read-only `BuddyCtZone`).
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TxDescPlanSg2 {
+    pub slot: usize,
+    pub d0_idx: usize,
+    pub d1_idx: usize,
+    pub d0: VerifiedVirtqDesc,
+    pub d1: VerifiedVirtqDesc,
+}
+
+/// Classification of a Virtio TX used-ring descriptor head ID under the bijective
+/// `0..128` inline / `128..160` SG-2 partition of a 256-entry Modern TX virtqueue.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TxUsedKind {
+    Inline(usize),
+    Sg2(usize),
+    Invalid,
+}
+
+/// Build a verified bijective `SG-2` scatter-gather TX descriptor pair for buddy slot `slot`.
+///
+/// Maps `slot in 0..16 <-> (d0 = 128 + 2*slot, d1 = 129 + 2*slot)` strictly inside
+/// `[128, 160) ⊂ [0, 256)`, disjoint from inline TX descriptors `0..128` and from all
+/// other SG-2 slots. Both descriptors are device-read-only (`VRING_DESC_F_WRITE == 0`)
+/// and overflow-free within their respective DMA slices.
+#[inline]
+pub fn build_tx_desc_plan_sg2(
+    slot: usize,
+    sg_hdrs_dma_phys: u64,
+    buddy_rx_ct_dma_phys: u64,
+    hdr_len: u32,
+    ct_len: u32,
+) -> (res: Option<TxDescPlanSg2>)
+    ensures
+        res.is_some() <==> (
+            slot < SG2_SLOT_COUNT
+            && 1 <= hdr_len && (hdr_len as usize) <= SG2_HDR_STRIDE
+            && 1 <= ct_len && (ct_len as usize) <= SG2_CT_STRIDE
+            && sg_hdrs_dma_phys <= u64::MAX - ((SG2_SLOT_COUNT * SG2_HDR_STRIDE) as u64)
+            && buddy_rx_ct_dma_phys <= u64::MAX - ((SG2_SLOT_COUNT * SG2_CT_STRIDE) as u64)
+        ),
+        match res {
+            None => true,
+            Some(plan) => {
+                let hdr_slot_start =
+                    (sg_hdrs_dma_phys as int) + (slot as int) * (SG2_HDR_STRIDE as int);
+                let hdr_slot_end = hdr_slot_start + (SG2_HDR_STRIDE as int);
+                let ct_slot_start =
+                    (buddy_rx_ct_dma_phys as int) + (slot as int) * (SG2_CT_STRIDE as int);
+                let ct_slot_end = ct_slot_start + (SG2_CT_STRIDE as int);
+                &&& plan.slot == slot
+                &&& plan.d0_idx == SG2_DESC_BASE + 2 * slot
+                &&& plan.d1_idx == SG2_DESC_BASE + 2 * slot + 1
+                &&& SG2_DESC_BASE <= plan.d0_idx && plan.d0_idx < SG2_DESC_END
+                &&& SG2_DESC_BASE <= plan.d1_idx && plan.d1_idx < SG2_DESC_END
+                &&& plan.d1_idx < MODERN_QUEUE_CAP
+                &&& plan.d0_idx != plan.d1_idx
+                &&& plan.d0.flags == VRING_DESC_F_NEXT
+                &&& (plan.d0.flags & VRING_DESC_F_WRITE) == 0
+                &&& (plan.d0.flags & VRING_DESC_F_NEXT) != 0
+                &&& plan.d0.next as usize == plan.d1_idx
+                &&& plan.d0.addr as int == hdr_slot_start
+                &&& plan.d0.len == hdr_len
+                &&& (plan.d0.addr as int) + (plan.d0.len as int) <= hdr_slot_end
+                &&& hdr_slot_end
+                    <= (sg_hdrs_dma_phys as int) + ((SG2_SLOT_COUNT * SG2_HDR_STRIDE) as int)
+                &&& hdr_slot_end <= u64::MAX as int
+                &&& plan.d1.flags == 0
+                &&& (plan.d1.flags & VRING_DESC_F_WRITE) == 0
+                &&& (plan.d1.flags & VRING_DESC_F_NEXT) == 0
+                &&& plan.d1.next == 0
+                &&& plan.d1.addr as int == ct_slot_start
+                &&& plan.d1.len == ct_len
+                &&& (plan.d1.addr as int) + (plan.d1.len as int) <= ct_slot_end
+                &&& ct_slot_end
+                    <= (buddy_rx_ct_dma_phys as int) + ((SG2_SLOT_COUNT * SG2_CT_STRIDE) as int)
+                &&& ct_slot_end <= u64::MAX as int
+            },
+        },
+{
+    if slot >= SG2_SLOT_COUNT
+        || hdr_len == 0
+        || (hdr_len as usize) > SG2_HDR_STRIDE
+        || ct_len == 0
+        || (ct_len as usize) > SG2_CT_STRIDE
+        || sg_hdrs_dma_phys > u64::MAX - ((SG2_SLOT_COUNT * SG2_HDR_STRIDE) as u64)
+        || buddy_rx_ct_dma_phys > u64::MAX - ((SG2_SLOT_COUNT * SG2_CT_STRIDE) as u64)
+    {
+        return None;
+    }
+    let d0_idx = SG2_DESC_BASE + 2 * slot;
+    let d1_idx = d0_idx + 1;
+    let hdr_addr = sg_hdrs_dma_phys + (slot * SG2_HDR_STRIDE) as u64;
+    let ct_addr = buddy_rx_ct_dma_phys + (slot * SG2_CT_STRIDE) as u64;
+    proof {
+        assert((VRING_DESC_F_NEXT & VRING_DESC_F_WRITE) == 0) by (bit_vector);
+        assert((VRING_DESC_F_NEXT & VRING_DESC_F_NEXT) != 0) by (bit_vector);
+        assert((0u16 & VRING_DESC_F_WRITE) == 0) by (bit_vector);
+        assert((0u16 & VRING_DESC_F_NEXT) == 0) by (bit_vector);
+    }
+    Some(TxDescPlanSg2 {
+        slot,
+        d0_idx,
+        d1_idx,
+        d0: VerifiedVirtqDesc {
+            addr: hdr_addr,
+            len: hdr_len,
+            flags: VRING_DESC_F_NEXT,
+            next: d1_idx as u16,
+        },
+        d1: VerifiedVirtqDesc {
+            addr: ct_addr,
+            len: ct_len,
+            flags: 0,
+            next: 0,
+        },
+    })
+}
+
+/// Predicate identifying an inline `BUFFERS.tx[0..128]` descriptor index.
+pub open spec fn spec_is_inline_tx_desc(id: usize) -> bool {
+    id < SG2_DESC_BASE
+}
+
+/// Prove that the SG-2 descriptor pair `(128 + 2*s1, 129 + 2*s1)` lies in `[128, 160)`,
+/// is disjoint from inline TX descriptors `[0, 128)`, and is pairwise disjoint from any
+/// distinct peer slot `s2 != s1` in `[0, 16)`.
+pub proof fn lemma_sg2_disjoint_from_inline_and_peers(s1: usize, s2: usize)
+    requires
+        s1 < SG2_SLOT_COUNT,
+        s2 < SG2_SLOT_COUNT,
+    ensures
+        SG2_DESC_BASE <= SG2_DESC_BASE + 2 * s1,
+        SG2_DESC_BASE + 2 * s1 < SG2_DESC_END,
+        SG2_DESC_BASE <= SG2_DESC_BASE + 2 * s1 + 1,
+        SG2_DESC_BASE + 2 * s1 + 1 < SG2_DESC_END,
+        SG2_DESC_BASE + 2 * s1 + 1 < MODERN_QUEUE_CAP,
+        SG2_DESC_BASE + 2 * s1 != SG2_DESC_BASE + 2 * s1 + 1,
+        forall|inline_id: usize|
+            #[trigger] spec_is_inline_tx_desc(inline_id) ==> (
+                inline_id != SG2_DESC_BASE + 2 * s1
+                && inline_id != SG2_DESC_BASE + 2 * s1 + 1
+            ),
+        s1 != s2 ==> (
+            SG2_DESC_BASE + 2 * s1 != SG2_DESC_BASE + 2 * s2
+            && SG2_DESC_BASE + 2 * s1 != SG2_DESC_BASE + 2 * s2 + 1
+            && SG2_DESC_BASE + 2 * s1 + 1 != SG2_DESC_BASE + 2 * s2
+            && SG2_DESC_BASE + 2 * s1 + 1 != SG2_DESC_BASE + 2 * s2 + 1
+        ),
+{
+}
+
+/// Classify a TX used-ring descriptor head ID returned by the device, rejecting
+/// odd IDs in `[128, 160)` and all out-of-bounds IDs `>= 160`.
+#[inline]
+#[allow(clippy::manual_is_multiple_of)]
+pub fn classify_tx_used_id(id: u32) -> (kind: TxUsedKind)
+    ensures
+        match kind {
+            TxUsedKind::Inline(i) => (id as usize) < SG2_DESC_BASE && i == (id as usize),
+            TxUsedKind::Sg2(s) => (
+                SG2_DESC_BASE <= (id as usize)
+                && (id as usize) < SG2_DESC_END
+                && ((id as usize) - SG2_DESC_BASE) % 2 == 0
+                && s == ((id as usize) - SG2_DESC_BASE) / 2
+                && s < SG2_SLOT_COUNT
+                && SG2_DESC_BASE + 2 * s == (id as usize)
+            ),
+            TxUsedKind::Invalid => (
+                (id as usize) >= SG2_DESC_END
+                || (SG2_DESC_BASE <= (id as usize)
+                    && (id as usize) < SG2_DESC_END
+                    && ((id as usize) - SG2_DESC_BASE) % 2 != 0)
+            ),
+        },
+{
+    if id < SG2_DESC_BASE as u32 {
+        TxUsedKind::Inline(id as usize)
+    } else if id < SG2_DESC_END as u32 {
+        let rel = id - (SG2_DESC_BASE as u32);
+        if rel % 2 == 0 {
+            TxUsedKind::Sg2((rel / 2) as usize)
+        } else {
+            TxUsedKind::Invalid
+        }
+    } else {
+        TxUsedKind::Invalid
+    }
+}
+
 } // verus!

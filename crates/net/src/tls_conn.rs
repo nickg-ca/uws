@@ -40,14 +40,26 @@ pub const TLS_APP_RECORD_MAX_ENC: usize = 16_260;
 pub const RECORD_PACE_SLACK: usize = 2 * TCP_MSS_V4;
 pub const MAX_CYCLE_AGE_TICKS: u16 = 60;
 
-#[repr(C)]
+/// Padding length aligning `TlsServerConfig::vault` to page 2 (`0x2000`).
+pub const TLS_CFG_PUB_PAD_LEN: usize = 0x2000 - 0x1849;
+/// Padding length rounding `TlsServerConfig` page 2 (`vault` = 288 B) to `0x3000`.
+pub const TLS_CFG_SEC_PAD_LEN: usize = 0x1000 - 288;
+
+/// 4 KiB-aligned server TLS configuration (`0x3000 B` = 3 pages):
+/// - Pages `0..2` (`[0x0000..0x2000)`): strictly PUBLIC fields (cert, `server_random`,
+///   `cached_x25519_pub` reserved for S2.4, `cert_key_alg`).
+/// - Page `2` (`[0x2000..0x3000)`): all secret-bearing fields (`LongTermKeyVault`).
+#[repr(C, align(4096))]
 #[derive(Clone, Copy)]
 pub struct TlsServerConfig {
     pub cert_der: [u8; 6144],
     pub cert_len: usize,
     pub server_random: [u8; 32],
-    pub vault: uws_tls::LongTermKeyVault,
+    pub cached_x25519_pub: [u8; 32],
     pub cert_key_alg: u8,
+    pub _pub_pad: [u8; TLS_CFG_PUB_PAD_LEN],
+    pub vault: uws_tls::LongTermKeyVault,
+    pub _sec_pad: [u8; TLS_CFG_SEC_PAD_LEN],
 }
 
 impl TlsServerConfig {
@@ -149,6 +161,55 @@ impl TlsServerConfig {
         self.vault.zeroize();
     }
 
+    /// Initialize `self` in-place with a deterministic self-signed P-384 X.509v3
+    /// certificate for `CN=uws.test` without materializing a 12 KiB, 4 KiB-aligned
+    /// `TlsServerConfig` temporary on the caller's stack.
+    pub fn init_self_signed_p384_in_place(
+        &mut self,
+        cert_p384_priv: [u8; 48],
+        x25519_priv: [u8; 32],
+        server_random: [u8; 32],
+    )
+        ensures
+            final(self).wf(),
+    {
+        let mut cert_512 = [0u8; 512];
+        let raw_len = build_self_signed_p384_cert_der(&cert_p384_priv, &mut cert_512);
+        let clen = if raw_len == 0 {
+            1
+        } else if raw_len > 512 {
+            512
+        } else {
+            raw_len
+        };
+        let mut z: usize = 0;
+        while z < 6144
+            invariant
+                0 <= z <= 6144,
+            decreases 6144 - z,
+        {
+            self.cert_der[z] = 0u8;
+            z += 1;
+        }
+        let mut i: usize = 0;
+        while i < clen
+            invariant
+                0 <= i <= clen,
+                1 <= clen <= 512,
+            decreases clen - i,
+        {
+            self.cert_der[i] = cert_512[i];
+            i += 1;
+        }
+        self.cert_len = clen;
+        self.server_random = server_random;
+        self.cached_x25519_pub = [0u8; 32];
+        self.cert_key_alg = TLS_CERT_KEY_P384;
+        self.vault.zeroize();
+        self.vault.replace_cert_priv(&uws_tls::Secret::new(cert_p384_priv));
+        self.vault.set_x25519_priv(uws_tls::Secret::new(x25519_priv));
+    }
+
     /// Construct a `TlsServerConfig` with a deterministic self-signed P-384 X.509v3
     /// certificate for `CN=uws.test` (used when no external ACME cert is loaded yet).
     pub fn new_self_signed_p384(
@@ -183,11 +244,14 @@ impl TlsServerConfig {
             cert_der,
             cert_len: clen,
             server_random,
+            cached_x25519_pub: [0u8; 32],
+            cert_key_alg: TLS_CERT_KEY_P384,
+            _pub_pad: [0u8; TLS_CFG_PUB_PAD_LEN],
             vault: uws_tls::LongTermKeyVault::new(
                 uws_tls::Secret::new(cert_p384_priv),
                 uws_tls::Secret::new(x25519_priv),
             ),
-            cert_key_alg: TLS_CERT_KEY_P384,
+            _sec_pad: [0u8; TLS_CFG_SEC_PAD_LEN],
         }
     }
 
@@ -222,11 +286,14 @@ impl TlsServerConfig {
             cert_der,
             cert_len: clen,
             server_random,
+            cached_x25519_pub: [0u8; 32],
+            cert_key_alg: TLS_CERT_KEY_P384,
+            _pub_pad: [0u8; TLS_CFG_PUB_PAD_LEN],
             vault: uws_tls::LongTermKeyVault::new(
                 uws_tls::Secret::new(cert_p384_priv),
                 uws_tls::Secret::new(x25519_priv),
             ),
-            cert_key_alg: TLS_CERT_KEY_P384,
+            _sec_pad: [0u8; TLS_CFG_SEC_PAD_LEN],
         })
     }
 }

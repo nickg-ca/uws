@@ -1505,3 +1505,119 @@ fn synthetic_error_responses_include_nosniff() {
         }
     }
 }
+
+#[test]
+fn cached_response_check_wf_exec_accepts_valid_and_rejects_corrupted() {
+    assert_eq!(core::mem::size_of::<CachedResponse>(), 408);
+    assert!(core::mem::size_of::<CachedResponse>() <= 416);
+
+    let blob = sample_content_blob();
+    let content = Content::parse(&blob).unwrap();
+
+    // Valid inlined 200 (br), 200 (gzip), 200 (identity), HEAD, 304, 404, 400.
+    for raw in [
+        &b"GET / HTTP/1.1\r\nHost: e\r\nAccept-Encoding: br\r\n\r\n"[..],
+        &b"GET / HTTP/1.1\r\nHost: e\r\nAccept-Encoding: gzip\r\n\r\n"[..],
+        &b"GET / HTTP/1.1\r\nHost: e\r\n\r\n"[..],
+        &b"HEAD / HTTP/1.1\r\nHost: e\r\n\r\n"[..],
+        &b"GET /index.html HTTP/1.1\r\nHost: e\r\nIf-None-Match: \"abc123etag\"\r\n\r\n"[..],
+        &b"GET /missing HTTP/1.1\r\nHost: e\r\n\r\n"[..],
+        &b"GET /../secret HTTP/1.1\r\nHost: e\r\n\r\n"[..],
+    ] {
+        let req = parse_request(raw);
+        let cr = plan_cached_response(&content, &req);
+        assert!(
+            cr.check_wf_exec(&content),
+            "expected valid cached response for {:?}",
+            core::str::from_utf8(raw)
+        );
+    }
+
+    // Valid non-inlined long-header fallback.
+    let long_hdrs = [b'H'; 300];
+    let mut hdr_vec = Vec::from(&b"X-Long: "[..]);
+    hdr_vec.extend_from_slice(&long_hdrs);
+    hdr_vec.extend_from_slice(b"\r\n");
+    let long_blob = encode(&[EncodeEntry {
+        path: b"/long",
+        headers: &hdr_vec,
+        identity: b"LONG_BODY",
+        gzip: None,
+        br: None,
+    }])
+    .unwrap();
+    let long_content = Content::parse(&long_blob).unwrap();
+    let long_req = parse_request(b"GET /long HTTP/1.1\r\nHost: e\r\n\r\n");
+    let long_cr = plan_cached_response(&long_content, &long_req);
+    assert!(!long_cr.hdr_inlined);
+    assert!(long_cr.check_wf_exec(&long_content));
+
+    // Untrusted buddy buffer corruption rejections on inlined response.
+    let base_req = parse_request(b"GET / HTTP/1.1\r\nHost: e\r\nAccept-Encoding: br\r\n\r\n");
+    let base = plan_cached_response(&content, &base_req);
+    assert!(base.check_wf_exec(&content));
+
+    let mut bad = base;
+    bad.hdr_len = CACHED_HDR_CAP + 1;
+    assert!(!bad.check_wf_exec(&content));
+
+    let mut bad = base;
+    bad.len_header_len = 37;
+    assert!(!bad.check_wf_exec(&content));
+
+    let mut bad = base;
+    bad.body_encoding = BODY_ENC_BR + 1;
+    assert!(!bad.check_wf_exec(&content));
+
+    let mut bad = base;
+    bad.body_len = 0x2000_0001;
+    assert!(!bad.check_wf_exec(&content));
+
+    let mut bad = base;
+    bad.total_len = 0x4000_0001;
+    assert!(!bad.check_wf_exec(&content));
+
+    let mut bad = base;
+    bad.has_body = false;
+    assert!(!bad.check_wf_exec(&content));
+
+    let mut bad = base;
+    bad.has_entry = false;
+    assert!(!bad.check_wf_exec(&content));
+
+    let mut bad = base;
+    bad.has_entry = false;
+    bad.has_body = false;
+    bad.body_len = 0;
+    bad.hdr_inlined = false;
+    assert!(!bad.check_wf_exec(&content));
+
+    let mut bad = base;
+    bad.total_len = bad.total_len.wrapping_add(1);
+    assert!(!bad.check_wf_exec(&content));
+
+    let mut bad = base;
+    bad.entry_idx = content.len();
+    assert!(!bad.check_wf_exec(&content));
+
+    let mut bad = base;
+    bad.entry_idx = usize::MAX;
+    assert!(!bad.check_wf_exec(&content));
+
+    let mut bad = base;
+    bad.body_len -= 1;
+    bad.total_len -= 1;
+    assert!(!bad.check_wf_exec(&content));
+
+    // Corruption on non-inlined long-header response.
+    let mut bad_long = long_cr;
+    bad_long.total_len += 1;
+    assert!(!bad_long.check_wf_exec(&long_content));
+
+    let mut bad_long = long_cr;
+    bad_long.entry_idx = long_content.len();
+    assert!(!bad_long.check_wf_exec(&long_content));
+
+    // Zeroed CachedResponse is valid (has_entry = false, hdr_inlined = false -> rejected!).
+    assert!(!CachedResponse::zeroed().check_wf_exec(&content));
+}

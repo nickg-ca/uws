@@ -817,3 +817,94 @@ fn virtio_mq_ctrlq_legacy_cfg_and_notify_page_split() {
         Some((notify_bar, 4094))
     );
 }
+
+#[test]
+fn sg2_bijective_desc_plans_and_used_id_classification() {
+    assert_eq!(MODERN_QUEUE_CAP, 256);
+    assert_eq!(SG2_SLOT_COUNT, 16);
+    assert_eq!(SG2_DESC_BASE, 128);
+    assert_eq!(SG2_DESC_END, 160);
+    assert_eq!(SG2_HDR_STRIDE, 128);
+    assert_eq!(SG2_CT_STRIDE, 16_384);
+
+    let hdrs_pa = 0x1_0000_0000u64;
+    let ct_pa = 0x1_0010_0000u64;
+    let mut seen = [false; MODERN_QUEUE_CAP];
+
+    for slot in 0..SG2_SLOT_COUNT {
+        let plan = build_tx_desc_plan_sg2(slot, hdrs_pa, ct_pa, 66, 16_260).unwrap();
+        assert_eq!(plan.slot, slot);
+        assert_eq!(plan.d0_idx, 128 + 2 * slot);
+        assert_eq!(plan.d1_idx, 129 + 2 * slot);
+        assert!(plan.d0_idx >= SG2_DESC_BASE && plan.d0_idx < SG2_DESC_END);
+        assert!(plan.d1_idx >= SG2_DESC_BASE && plan.d1_idx < SG2_DESC_END);
+        assert!(!seen[plan.d0_idx]);
+        assert!(!seen[plan.d1_idx]);
+        seen[plan.d0_idx] = true;
+        seen[plan.d1_idx] = true;
+
+        assert_eq!(plan.d0.flags, VRING_DESC_F_NEXT);
+        assert_eq!(plan.d0.flags & VRING_DESC_F_WRITE, 0);
+        assert_eq!(plan.d0.next as usize, plan.d1_idx);
+        assert_eq!(plan.d0.addr, hdrs_pa + (slot * SG2_HDR_STRIDE) as u64);
+        assert_eq!(plan.d0.len, 66);
+
+        assert_eq!(plan.d1.flags, 0);
+        assert_eq!(plan.d1.next, 0);
+        assert_eq!(plan.d1.addr, ct_pa + (slot * SG2_CT_STRIDE) as u64);
+        assert_eq!(plan.d1.len, 16_260);
+
+        assert_eq!(
+            classify_tx_used_id(plan.d0_idx as u32),
+            TxUsedKind::Sg2(slot)
+        );
+        assert_eq!(classify_tx_used_id(plan.d1_idx as u32), TxUsedKind::Invalid);
+    }
+
+    // Inline descriptors 0..128 are completely disjoint from SG-2 descriptors 128..160.
+    for (id, &used) in seen.iter().enumerate().take(SG2_DESC_BASE) {
+        assert!(!used);
+        assert_eq!(classify_tx_used_id(id as u32), TxUsedKind::Inline(id));
+    }
+    // Unused tail and OOB IDs are rejected.
+    for id in [160u32, 161, 255, 256, u32::MAX] {
+        assert_eq!(classify_tx_used_id(id), TxUsedKind::Invalid);
+    }
+
+    // Boundary rejections.
+    assert_eq!(build_tx_desc_plan_sg2(16, hdrs_pa, ct_pa, 66, 100), None);
+    assert_eq!(build_tx_desc_plan_sg2(0, hdrs_pa, ct_pa, 0, 100), None);
+    assert_eq!(build_tx_desc_plan_sg2(0, hdrs_pa, ct_pa, 129, 100), None);
+    assert_eq!(build_tx_desc_plan_sg2(0, hdrs_pa, ct_pa, 66, 0), None);
+    assert_eq!(build_tx_desc_plan_sg2(0, hdrs_pa, ct_pa, 66, 16_385), None);
+    assert_eq!(
+        build_tx_desc_plan_sg2(
+            0,
+            u64::MAX - (SG2_SLOT_COUNT * SG2_HDR_STRIDE) as u64 + 1,
+            ct_pa,
+            66,
+            100
+        ),
+        None
+    );
+    assert_eq!(
+        build_tx_desc_plan_sg2(
+            0,
+            hdrs_pa,
+            u64::MAX - (SG2_SLOT_COUNT * SG2_CT_STRIDE) as u64 + 1,
+            66,
+            100
+        ),
+        None
+    );
+    assert!(
+        build_tx_desc_plan_sg2(
+            15,
+            u64::MAX - (SG2_SLOT_COUNT * SG2_HDR_STRIDE) as u64,
+            u64::MAX - (SG2_SLOT_COUNT * SG2_CT_STRIDE) as u64,
+            SG2_HDR_STRIDE as u32,
+            SG2_CT_STRIDE as u32
+        )
+        .is_some()
+    );
+}
