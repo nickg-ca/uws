@@ -52,7 +52,12 @@ pub struct BootServices {
     pub hdr: TableHeader,
     raise_tpl: Unused,
     restore_tpl: Unused,
-    allocate_pages: Unused,
+    pub allocate_pages: unsafe extern "efiapi" fn(
+        allocate_type: u32,
+        memory_type: u32,
+        pages: usize,
+        memory: *mut u64,
+    ) -> Status,
     free_pages: Unused,
     pub get_memory_map: unsafe extern "efiapi" fn(
         memory_map_size: *mut usize,
@@ -97,6 +102,17 @@ pub struct MemoryDescriptor {
     pub attribute: u64,
 }
 
+pub const ALLOCATE_ANY_PAGES: u32 = 0;
+pub const LOADER_DATA: u32 = 2;
 pub const BOOT_SERVICES_CODE: u32 = 3;
 pub const BOOT_SERVICES_DATA: u32 = 4;
 pub const CONVENTIONAL_MEMORY: u32 = 7;
+
+/// EFI_ACPI_20_TABLE_GUID (`8868e871-e4f1-11d3-bc22-0080c73c8881`).
+pub const ACPI_20_TABLE_GUID: [u8; 16] = [
+    0x71, 0xe8, 0x68, 0x88, 0xf1, 0xe4, 0xd3, 0x11, 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81,
+];
+/// EFI_ACPI_TABLE_GUID (`eb9d2d30-2d88-11d3-9a16-0090273fc14d`).
+pub const ACPI_TABLE_GUID: [u8; 16] = [
+    0x30, 0x2d, 0x9d, 0xeb, 0x88, 0x2d, 0xd3, 0x11, 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d,
+];

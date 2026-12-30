@@ -890,8 +890,10 @@ fn collect_fault_globals(symbols: &[(u64, String)]) -> Result<Vec<StaticGlobalRe
         find_static_exact_or_contains(symbols, "LIVE_TLS_CFG", "LIVE_TLS_CFG", LIVE_TLS_CFG_BYTES)?;
     let (live_drbg_base, _) =
         find_static_exact_or_contains(symbols, "LIVE_DRBG", "LIVE_DRBG", LIVE_DRBG_BYTES)?;
+    let lapic_active_opt =
+        find_static_exact_or_contains(symbols, "LAPIC_ACTIVE", "LAPIC_ACTIVE", 1).ok();
 
-    Ok(vec![
+    let mut globals = vec![
         StaticGlobalRegion {
             name: "EXC_ACTIVE",
             base: exc_active_base,
@@ -927,7 +929,24 @@ fn collect_fault_globals(symbols: &[(u64, String)]) -> Result<Vec<StaticGlobalRe
             is_dma: false,
             is_sink: false,
         },
-    ])
+        StaticGlobalRegion {
+            name: "MMIO_LAPIC",
+            base: uws_ct_dag::pe::MMIO_LAPIC_BASE,
+            len: uws_ct_dag::pe::MMIO_LAPIC_LEN,
+            is_dma: true,
+            is_sink: false,
+        },
+    ];
+    if let Some((lapic_active_base, _)) = lapic_active_opt {
+        globals.push(StaticGlobalRegion {
+            name: "LAPIC_ACTIVE",
+            base: lapic_active_base,
+            len: 1,
+            is_dma: false,
+            is_sink: false,
+        });
+    }
+    Ok(globals)
 }
 
 fn build_fault_regions_dag(

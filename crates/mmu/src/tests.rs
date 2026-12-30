@@ -169,9 +169,14 @@ fn build_kernel_tables_and_verify_permissions_and_guards() {
         )
         .unwrap();
     assert_eq!(isr_mapped, MMIO_ISR_BASE);
-    assert_eq!(MMIO_ISR_BASE, MMIO_NOTIFY_BASE + PAGE_SIZE);
+    assert_eq!(MMIO_ISR_BASE, MMIO_NOTIFY_BASE + 2 * PAGE_SIZE);
     assert_eq!(arena.pool_used, pool_used_before_isr);
     assert!(arena.check_isr_page_mapped(isr_mapped));
+    let ntr_p1 = arena
+        .lookup_effective((MMIO_NOTIFY_BASE + PAGE_SIZE + 0x12) as u64)
+        .unwrap();
+    assert_eq!(ntr_p1.phys, (notify_phys + 0x12) as u64);
+    assert!(ntr_p1.writable && !ntr_p1.executable && ntr_p1.pwt && ntr_p1.pcd && !ntr_p1.user);
     let itr = arena
         .lookup_effective((MMIO_ISR_BASE + 0x14) as u64)
         .unwrap();

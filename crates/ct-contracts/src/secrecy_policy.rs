@@ -304,7 +304,25 @@ pub const M3_SINK_REGIONS: &[SinkRegionPolicy] = &[
         offset: 0,
         len: crate::steady_state::MMIO_NOTIFY_LEN,
         is_dma: false,
-        notes: "Virtio 1.0 MMIO queue notify register window",
+        notes: "Virtio 1.0 MMIO queue notify register window (8 KiB: RX + TX)",
+    },
+    SinkRegionPolicy {
+        contract_ref: "§4.1",
+        name: "MMIO_LAPIC",
+        base_symbol: "MMIO_LAPIC",
+        offset: 0,
+        len: crate::steady_state::MMIO_LAPIC_LEN,
+        is_dma: true,
+        notes: "Local APIC MMIO register page (EOI drain + All-Excluding-Self NMI IPI)",
+    },
+    SinkRegionPolicy {
+        contract_ref: "§4.1",
+        name: "CORE0_CTRL_WRITE",
+        base_symbol: "CORE0_CTRL_WRITE",
+        offset: 0,
+        len: crate::steady_state::CORE0_CTRL_WRITE_LEN,
+        is_dma: false,
+        notes: "Core 0 writable wait-free seqlock broadcast control page (public metadata only)",
     },
 ];
 
@@ -804,6 +822,15 @@ fn resolve_sink_base_len(
 ) -> Result<(u64, u64), String> {
     if sink.base_symbol == "MMIO_NOTIFY" {
         return Ok((uws_ct_dag::pe::MMIO_NOTIFY_BASE + sink.offset, sink.len));
+    }
+    if sink.base_symbol == "MMIO_LAPIC" {
+        return Ok((uws_ct_dag::pe::MMIO_LAPIC_BASE + sink.offset, sink.len));
+    }
+    if sink.base_symbol == "CORE0_CTRL_WRITE" {
+        return Ok((
+            uws_ct_dag::pe::CORE0_CTRL_WRITE_BASE + sink.offset,
+            sink.len,
+        ));
     }
     let sym_vma = if let Some((module, sym_name)) = sink.base_symbol.split_once("::") {
         find_module_static_vma(symbols, module, sym_name)?
@@ -1569,6 +1596,30 @@ pub fn build_secrecy_steady_state_layout_with_ret(
     )?;
     layout.regions[mmio_idx].is_sink = true;
     layout.regions[mmio_idx].is_dma = false;
+
+    let lapic_idx = find_region_idx_by_base_len(
+        &layout,
+        uws_ct_dag::pe::MMIO_LAPIC_BASE,
+        crate::steady_state::MMIO_LAPIC_LEN,
+    )?;
+    layout.regions[lapic_idx].is_sink = true;
+    layout.regions[lapic_idx].is_dma = true;
+
+    let ctrl_r_idx = find_region_idx_by_base_len(
+        &layout,
+        uws_ct_dag::pe::CORE0_CTRL_READ_BASE,
+        crate::steady_state::CORE0_CTRL_READ_LEN,
+    )?;
+    layout.regions[ctrl_r_idx].is_sink = false;
+    layout.regions[ctrl_r_idx].is_dma = true;
+
+    let ctrl_w_idx = find_region_idx_by_base_len(
+        &layout,
+        uws_ct_dag::pe::CORE0_CTRL_WRITE_BASE,
+        crate::steady_state::CORE0_CTRL_WRITE_LEN,
+    )?;
+    layout.regions[ctrl_w_idx].is_sink = true;
+    layout.regions[ctrl_w_idx].is_dma = false;
 
     // Switch M3 root to `serve_loop(nic, content, not_after_unix)` (`R8` = public `u64`),
     // matching `run_network`'s exact hardware `RSP` delta and pushed return RIP at `call serve_loop`.
@@ -3044,6 +3095,16 @@ pub const BOOT_HANDOFF_GLOBALS: &[BootHandoffGlobalPolicy] = &[
         symbol_name: "TLS_SIMD_CAPS",
         class: BootGlobalHandoffClass::PublicByDesign,
         justification: "Optional cached TLS SIMD dispatch capability mask mirrored from CPU_SIMD_CAPS once at boot.",
+    },
+    BootHandoffGlobalPolicy {
+        symbol_name: "LAPIC_ACTIVE",
+        class: BootGlobalHandoffClass::PublicByDesign,
+        justification: "Public boolean indicating Priority-Class-3 LAPIC timer/EOI mode is active.",
+    },
+    BootHandoffGlobalPolicy {
+        symbol_name: "CORE0_CTRL_ACTIVE",
+        class: BootGlobalHandoffClass::PublicByDesign,
+        justification: "Public boolean indicating Core0CtrlPage fixed VMAs are mapped.",
     },
     BootHandoffGlobalPolicy {
         symbol_name: "OUTBOUND_RNG_SEQ",

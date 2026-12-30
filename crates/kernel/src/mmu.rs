@@ -336,9 +336,10 @@ pub fn map_mmio(phys_addr: usize, len: usize) {
     }
 }
 
-/// Map the active 4 KiB Virtio-net notify page (`phys_addr`, `len == 4096`) at fixed virtual
-/// address [`MMIO_NOTIFY_BASE`] (`0x1_6000_0000`) so `LIVE_NIC.transport.notify_base` satisfies
-/// M2/M3's `PtrInRegion` invariant on both Modern MMIO and Legacy I/O boots (`[H-1]`).
+/// Map the active Virtio-net notify window (`phys_addr`, `len == 4096` or `8192`) at fixed
+/// virtual address [`MMIO_NOTIFY_BASE`] (`0x1_6000_0000..0x1_6000_2000`, `8 KiB`) so
+/// `LIVE_NIC.transport.notify_base` satisfies M2/M3's `PtrInRegion` invariant on both Modern
+/// MMIO and Legacy I/O boots (`[H-1]`).
 pub fn map_notify_page_fixed(phys_addr: usize, len: usize, uncacheable: bool) -> usize {
     let k_guard = addr_of!(KERNEL_STACK) as usize;
     let k_top_guard = kernel_stack_top() + PAGE_SIZE;
@@ -363,7 +364,7 @@ pub fn map_notify_page_fixed(phys_addr: usize, len: usize, uncacheable: bool) ->
                 df_guard,
             )
             .expect("map_notify_page_fixed rejected by verified MMU builder");
-        invlpg_range(vaddr, vaddr + PAGE_SIZE);
+        invlpg_range(vaddr, vaddr + uws_mmu::MMIO_NOTIFY_LEN);
         assert!(
             arena.check_notify_page_mapped(vaddr),
             "fixed MMIO_NOTIFY_BASE verification failed after map"
@@ -373,7 +374,7 @@ pub fn map_notify_page_fixed(phys_addr: usize, len: usize, uncacheable: bool) ->
 }
 
 /// Runtime pre-`serve_loop` assertion that `notify_base` equals [`MMIO_NOTIFY_BASE`]
-/// (`0x1_6000_0000`) and is mapped `RW- | NX` across all 4 levels in the active page tables (`[H-1]`).
+/// (`0x1_6000_0000`) and both 4 KiB pages are mapped `RW- | NX` across all 4 levels (`[H-1]`).
 pub fn assert_notify_page_mapped(notify_base: usize) {
     // SAFETY: read-only walk of active kernel page tables in `.bss`.
     unsafe {
@@ -384,13 +385,13 @@ pub fn assert_notify_page_mapped(notify_base: usize) {
         let arena = &*addr_of!(ARENA);
         assert!(
             arena.check_notify_page_mapped(notify_base),
-            "fixed MMIO_NOTIFY_BASE page must be mapped RW- | NX across all 4 levels"
+            "fixed MMIO_NOTIFY_BASE window must be mapped RW- | NX across all 4 levels"
         );
     }
 }
 
 /// Map the active 4 KiB Virtio-net ISR status page (`phys_addr`, `len == 4096`) at fixed virtual
-/// address [`MMIO_ISR_BASE`] (`0x1_6000_1000`) as read-only, non-executable, supervisor-only
+/// address [`MMIO_ISR_BASE`] (`0x1_6000_2000`) as read-only, non-executable, supervisor-only
 /// (uncacheable `PWT | PCD` on Modern MMIO; normal `RW`-free `.rdata` dummy on Legacy I/O).
 pub fn map_isr_page_fixed(phys_addr: usize, len: usize, uncacheable: bool) -> usize {
     let k_guard = addr_of!(KERNEL_STACK) as usize;
@@ -426,7 +427,7 @@ pub fn map_isr_page_fixed(phys_addr: usize, len: usize, uncacheable: bool) -> us
 }
 
 /// Runtime pre-`serve_loop` assertion that `isr_base` equals [`MMIO_ISR_BASE`]
-/// (`0x1_6000_1000`) and is mapped `R-- | NX` across all 4 levels in the active page tables.
+/// (`0x1_6000_2000`) and is mapped `R-- | NX` across all 4 levels in the active page tables.
 pub fn assert_isr_page_mapped(isr_base: usize) {
     // SAFETY: read-only walk of active kernel page tables in `.bss`.
     unsafe {
@@ -439,5 +440,55 @@ pub fn assert_isr_page_mapped(isr_base: usize) {
             arena.check_isr_page_mapped(isr_base),
             "fixed MMIO_ISR_BASE page must be mapped R-- | NX across all 4 levels"
         );
+    }
+}
+
+/// Map a single fixed-VMA 4 KiB page (`MMIO_LAPIC_BASE`, `BOOT_SEED_BASE`,
+/// `CORE0_CTRL_READ_BASE`, or `CORE0_CTRL_WRITE_BASE`) via the verified MMU builder.
+pub fn map_fixed_vma_page(vaddr: usize, phys_addr: u64, writable: bool, uncacheable: bool) -> bool {
+    let k_guard = addr_of!(KERNEL_STACK) as usize;
+    let k_top_guard = kernel_stack_top() + PAGE_SIZE;
+    let df_guard = addr_of!(DF_STACK) as usize;
+
+    // SAFETY: single-threaded boot initialization with interrupts disabled.
+    unsafe {
+        if !MMU_ACTIVE {
+            return false;
+        }
+        let arena = &mut *addr_of_mut!(ARENA);
+        if arena
+            .map_fixed_vma_page_checked(
+                vaddr,
+                phys_addr as usize,
+                writable,
+                uncacheable,
+                KERNEL_IMAGE_START,
+                KERNEL_IMAGE_END,
+                k_guard,
+                k_top_guard,
+                df_guard,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        invlpg_range(vaddr, vaddr + PAGE_SIZE);
+        true
+    }
+}
+
+/// Lock an already-mapped 4 KiB page at `vaddr` to strictly read-only, non-executable (`R-- | NX`).
+pub fn lock_fixed_vma_page_ro(vaddr: usize) -> bool {
+    // SAFETY: single-threaded boot initialization with interrupts disabled.
+    unsafe {
+        if !MMU_ACTIVE {
+            return false;
+        }
+        let arena = &mut *addr_of_mut!(ARENA);
+        if uws_mmu::lock_vma_range_ro(arena, vaddr as u64, 1).is_err() {
+            return false;
+        }
+        invlpg_range(vaddr, vaddr + PAGE_SIZE);
+        true
     }
 }

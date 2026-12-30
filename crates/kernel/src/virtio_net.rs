@@ -1405,7 +1405,13 @@ fn find_modern_caps(pci: PciAddr) -> ModernCapsProbe {
                     ) else {
                         return ModernCapsProbe::Invalid;
                     };
-                    let mapped_notify = crate::mmu::map_notify_page_fixed(addr, map_len, true);
+                    let map_len_for_fixed = if (cap_len as usize) >= uws_mmu::MMIO_NOTIFY_LEN {
+                        uws_mmu::MMIO_NOTIFY_LEN
+                    } else {
+                        map_len
+                    };
+                    let mapped_notify =
+                        crate::mmu::map_notify_page_fixed(addr, map_len_for_fixed, true);
                     notify_base = mapped_notify;
                     notify_cap_len = cap_len as usize;
                     notify_mult = mult;

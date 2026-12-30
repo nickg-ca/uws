@@ -965,6 +965,52 @@ static mut GDT: Gdt = Gdt([0; 5]);
 static mut IDT: Idt = Idt([IdtEntry::ZERO; 256]);
 static EXC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static EXC_SCRUB_DONE: AtomicBool = AtomicBool::new(false);
+static LAPIC_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+const LAPIC_TPR: usize = 0x080;
+const LAPIC_EOI: usize = 0x0b0;
+const LAPIC_SVR: usize = 0x0f0;
+const LAPIC_ISR_30_3F: usize = 0x110;
+const LAPIC_ICR_LOW: usize = 0x300;
+const LAPIC_LVT_TIMER: usize = 0x320;
+const LAPIC_TIMER_INIT_CNT: usize = 0x380;
+const LAPIC_TIMER_CUR_CNT: usize = 0x390;
+const LAPIC_TIMER_DIV: usize = 0x3e0;
+
+#[inline(always)]
+fn lapic_read(off: usize) -> u32 {
+    // SAFETY: caller ensures `MMIO_LAPIC_BASE` is mapped `RW- | UC | NX` (`LAPIC_ACTIVE` true
+    // or during LAPIC probe/init).
+    unsafe { core::ptr::read_volatile((uws_mmu::MMIO_LAPIC_BASE + off) as *const u32) }
+}
+
+#[inline(always)]
+fn lapic_write(off: usize, val: u32) {
+    // SAFETY: caller ensures `MMIO_LAPIC_BASE` is mapped `RW- | UC | NX`.
+    unsafe { core::ptr::write_volatile((uws_mmu::MMIO_LAPIC_BASE + off) as *mut u32, val) }
+}
+
+#[inline(always)]
+fn lapic_isr_30_3f() -> u32 {
+    lapic_read(LAPIC_ISR_30_3F) & 0xffff_0000
+}
+
+#[inline(always)]
+fn lapic_write_eoi() {
+    lapic_write(LAPIC_EOI, 0);
+}
+
+#[inline(never)]
+pub fn lapic_send_nmi_all_excl_self_and_wait() {
+    if !LAPIC_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    // All-Excluding-Self, Assert, NMI delivery mode (`0x000C_4400`).
+    lapic_write(LAPIC_ICR_LOW, 0x000c_4400);
+    for _ in 0..200_000 {
+        pause();
+    }
+}
 
 global_asm!(
     ".macro UWS_EXC_NOERR vec",
@@ -1037,6 +1083,9 @@ global_asm!(
     ".global uws_noop_isr",
     "uws_noop_isr:",
     "iretq",
+    ".global uws_lapic_noop_isr",
+    "uws_lapic_noop_isr:",
+    "iretq",
 );
 
 unsafe extern "C" {
@@ -1074,6 +1123,7 @@ unsafe extern "C" {
     fn uws_exc_31();
     fn uws_irq_eoi_isr();
     fn uws_noop_isr();
+    fn uws_lapic_noop_isr();
 }
 
 /// Atomically mark a fatal exception/panic active and claim the one-shot secret scrub.
@@ -1087,9 +1137,18 @@ pub fn claim_fatal_scrub() -> (bool, bool) {
 
 #[unsafe(no_mangle)]
 extern "sysv64" fn uws_cpu_exception_handler(vec: u64, err: u64, rip: u64, cr2: u64) -> ! {
+    // Peer core `#NMI` recipient fast-path: strictly scrub local secrets and halt forever
+    // (no NMI re-broadcast, no `0xcf9` reset, no COM1 race).
+    if vec == 2 {
+        crate::scrub_live_secrets();
+        halt_forever();
+    }
     let (should_scrub, reentrant) = claim_fatal_scrub();
     if should_scrub {
         crate::scrub_live_secrets();
+        if !reentrant {
+            lapic_send_nmi_all_excl_self_and_wait();
+        }
     }
     if reentrant {
         fatal_reboot_or_halt();
@@ -1201,7 +1260,12 @@ pub fn init_gdt_tss_and_exceptions() {
 
         let idt = &mut *addr_of_mut!(IDT);
         for (vec, &stub) in exc_stubs.iter().enumerate() {
-            let ist = if vec == 8 || vec == 14 { 1 } else { 0 };
+            // Route `#NMI` (2), `#DF` (8), and `#PF` (14) onto `IST1` (`DF_STACK`).
+            let ist = if vec == 2 || vec == 8 || vec == 14 {
+                1
+            } else {
+                0
+            };
             idt.0[vec] = IdtEntry::gate(stub, KERNEL_CS, ist);
         }
         for i in 32..256 {
@@ -1215,10 +1279,49 @@ pub fn init_gdt_tss_and_exceptions() {
     }
 }
 
-/// Program IRQ vectors `0x20..0x2F`, remap the 8259 PIC, and start the 8254 PIT
-/// (1000 Hz on IRQ 0) while preserving CPU exception gates `0..31`.
-pub fn init_timer_interrupt() {
+/// Calibrate the LAPIC timer over ~10 ms using PIT channel 2 (mode 0 one-shot)
+/// and return ticks per millisecond (or `0` if calibration failed).
+fn calibrate_lapic_timer_against_pit() -> u32 {
+    // Enable PIT channel 2 gate (port 0x61 bit 0), disable speaker output (bit 1).
+    let gate = (inb(0x61) & !0x02) | 0x01;
+    outb(0x61, gate);
+    // 1193182 Hz / 100 Hz = 11932 ticks (~10 ms).
+    let pit_count: u16 = 11_932;
+    outb(0x43, 0xb0); // ch2, lobyte/hibyte, mode 0 (interrupt on terminal count)
+    outb(0x42, (pit_count & 0xff) as u8);
+    outb(0x42, (pit_count >> 8) as u8);
+
+    // Start LAPIC timer one-shot, masked, divide-by-16.
+    lapic_write(LAPIC_TIMER_DIV, 0x03);
+    lapic_write(LAPIC_LVT_TIMER, 0x1_0030);
+    lapic_write(LAPIC_TIMER_INIT_CNT, u32::MAX);
+
+    let mut spins: u32 = 0;
+    while (inb(0x61) & 0x20) == 0 {
+        spins += 1;
+        if spins >= 50_000_000 {
+            lapic_write(LAPIC_TIMER_INIT_CNT, 0);
+            return 0;
+        }
+        pause();
+    }
+    let cur = lapic_read(LAPIC_TIMER_CUR_CNT);
+    lapic_write(LAPIC_TIMER_INIT_CNT, 0);
+    let elapsed = u32::MAX.wrapping_sub(cur);
+    if elapsed == 0 || elapsed == u32::MAX {
+        return 0;
+    }
+    (elapsed / 10).max(1)
+}
+
+/// Program Priority-Class-3 LAPIC vectors `0x30..=0x32` -> `uws_lapic_noop_isr: iretq`,
+/// remap/mask the legacy 8259 PIC, and start a ~1000 Hz periodic timer (preferring LAPIC
+/// timer when `lapic_mapped == true`, falling back cleanly to 8259 PIC + 8254 PIT).
+///
+/// Returns `(lapic_enabled, lapic_ticks_per_ms)`.
+pub fn init_timer_interrupt(lapic_mapped: bool) -> (bool, u32) {
     let eoi = uws_irq_eoi_isr as *const () as usize;
+    let lapic_noop = uws_lapic_noop_isr as *const () as usize;
     // SAFETY: single-threaded kernel with interrupts disabled (`cli`); `IDT[0..32]` untouched.
     unsafe {
         asm!("cli", options(nomem, nostack));
@@ -1226,6 +1329,10 @@ pub fn init_timer_interrupt() {
         for i in 0x20..0x30 {
             idt.0[i] = IdtEntry::gate(eoi, KERNEL_CS, 0);
         }
+        // Priority Class 3 (`0x30..=0x32`): timer, Virtio MSI-X, Virtio config.
+        idt.0[0x30] = IdtEntry::gate(lapic_noop, KERNEL_CS, 0);
+        idt.0[0x31] = IdtEntry::gate(lapic_noop, KERNEL_CS, 0);
+        idt.0[0x32] = IdtEntry::gate(lapic_noop, KERNEL_CS, 0);
         let desc = DescriptorTablePtr {
             limit: (size_of::<Idt>() - 1) as u16,
             base: addr_of!(IDT) as u64,
@@ -1233,7 +1340,7 @@ pub fn init_timer_interrupt() {
         asm!("lidt [{0}]", in(reg) &desc, options(readonly, nostack, preserves_flags));
     }
 
-    // Remap 8259 PIC to vectors 0x20..0x2F and unmask only IRQ 0 (PIT timer).
+    // Remap 8259 PIC to vectors 0x20..0x2F so spurious legacy IRQs never collide with exceptions.
     outb(0x20, 0x11);
     outb(0xa0, 0x11);
     outb(0x21, 0x20);
@@ -1242,6 +1349,25 @@ pub fn init_timer_interrupt() {
     outb(0xa1, 0x02);
     outb(0x21, 0x01);
     outb(0xa1, 0x01);
+    outb(0x21, 0xff);
+    outb(0xa1, 0xff);
+
+    if lapic_mapped {
+        lapic_write(LAPIC_SVR, 0x1ff); // Software enable + spurious vector 0xFF (uws_noop_isr)
+        lapic_write(LAPIC_TPR, 0);
+        let ticks_per_ms = calibrate_lapic_timer_against_pit();
+        if ticks_per_ms > 0 {
+            lapic_write(LAPIC_TIMER_DIV, 0x03); // divide by 16
+            lapic_write(LAPIC_LVT_TIMER, 0x2_0030); // periodic, unmasked, vector 0x30
+            lapic_write(LAPIC_TIMER_INIT_CNT, ticks_per_ms);
+            LAPIC_ACTIVE.store(true, Ordering::Relaxed);
+            return (true, ticks_per_ms);
+        }
+        // Calibration failed: disable LAPIC timer and fall back to legacy 8259 PIC.
+        lapic_write(LAPIC_LVT_TIMER, 0x1_0030);
+    }
+
+    LAPIC_ACTIVE.store(false, Ordering::Relaxed);
     outb(0x21, 0xfe); // Unmask IRQ 0 only
     outb(0xa1, 0xff); // Mask all slave IRQs
 
@@ -1250,15 +1376,25 @@ pub fn init_timer_interrupt() {
     outb(0x43, 0x34);
     outb(0x40, (divisor & 0xff) as u8);
     outb(0x40, (divisor >> 8) as u8);
+    (false, 0)
 }
 
-/// Sleep until the next interrupt (~1 ms PIT tick), then re-disable interrupts.
-/// Unmasks IRQ 0 (PIT) and masks all other PIC IRQs first so callers running
-/// after `idle_wait_irq()` (whose `uws_irq_eoi_isr` leaves both PICs masked at
-/// `0xff`) never deadlock in `hlt`.
+/// Sleep until the next interrupt (~1 ms timer tick), then re-disable interrupts and drain EOI.
 /// @ct_contract(id = ArchIdleWait, public_only)
 #[inline(never)]
 pub fn idle_wait() {
+    if LAPIC_ACTIVE.load(Ordering::Relaxed) {
+        // SAFETY: `sti; hlt` atomically enables interrupts at `hlt`; Priority-Class-3
+        // `uws_lapic_noop_isr` blocks nested class-3 IRQs until `cli` re-disables IF.
+        unsafe { asm!("sub rsp, 8", "sti", "hlt", "cli", "add rsp, 8",) }
+        for _ in 0..4 {
+            if lapic_isr_30_3f() == 0 {
+                break;
+            }
+            lapic_write_eoi();
+        }
+        return;
+    }
     outb(0x21, 0xfe); // Unmask IRQ 0 (PIT) only
     outb(0xa1, 0xff); // Mask all slave IRQs
     // SAFETY: `sti; hlt` atomically enables interrupts at the boundary of `hlt`,
@@ -1269,12 +1405,22 @@ pub fn idle_wait() {
     unsafe { asm!("sub rsp, 8", "sti", "hlt", "cli", "add rsp, 8",) }
 }
 
-/// Sleep until either the next 1000 Hz PIT tick (IRQ 0) or the given PCI INTx line
-/// (`irq_line` in `1..=15`) fires. `uws_irq_eoi_isr` masks both 8259 PICs (`0xff`)
-/// before `iretq`, preventing level-triggered INTx re-fire before `cli`.
-/// Falls back to PIT-only (IRQ 0) when `irq_line` is `0` or `> 15`.
+/// Sleep until either the next 1000 Hz timer tick or (on legacy 8259 PIC fallback) the given
+/// PCI INTx line (`irq_line` in `1..=15`) fires.
 #[inline(never)]
 pub fn idle_wait_irq(irq_line: u8) {
+    if LAPIC_ACTIVE.load(Ordering::Relaxed) {
+        // SAFETY: Priority-Class-3 vectors `0x30..=0x32` block nested IRQs until `cli`;
+        // EOI is drained strictly post-`cli` via a bounded loop.
+        unsafe { asm!("sub rsp, 8", "sti", "hlt", "cli", "add rsp, 8",) }
+        for _ in 0..4 {
+            if lapic_isr_30_3f() == 0 {
+                break;
+            }
+            lapic_write_eoi();
+        }
+        return;
+    }
     let mut master_mask: u8 = 0xfe; // IRQ 0 (PIT) unmasked
     let mut slave_mask: u8 = 0xff;
     if (1..=7).contains(&irq_line) {

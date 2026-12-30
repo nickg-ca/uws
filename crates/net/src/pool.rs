@@ -419,7 +419,8 @@ pub struct NetState {
     pub tx_pending_hi: u64,
     pub tx_rr_quantum: u8,
     pub tx_offload_flags: u8,
-    pub _meta_pad: [u8; 6],
+    pub core_id: u8,
+    pub _meta_pad: [u8; 5],
     pub last_tx_meta: TxMeta,
 }
 
@@ -489,7 +490,8 @@ impl NetState {
             tx_pending_hi: 0,
             tx_rr_quantum: 0,
             tx_offload_flags: 0,
-            _meta_pad: [0u8; 6],
+            core_id: 0,
+            _meta_pad: [0u8; 5],
             last_tx_meta: TxMeta::plain(),
         };
         proof {
@@ -721,7 +723,8 @@ impl NetState {
             tx_pending_hi: 0,
             tx_rr_quantum: 0,
             tx_offload_flags: 0,
-            _meta_pad: [0u8; 6],
+            core_id: 0,
+            _meta_pad: [0u8; 5],
             last_tx_meta: TxMeta::plain(),
         };
         proof {
@@ -1106,6 +1109,56 @@ impl NetState {
             final(self).wf(),
     {
         self.syn_cookie_epoch = epoch;
+    }
+
+    /// Apply a public control-plane snapshot published by Core 0 via `CORE0_CTRL_READ_BASE`.
+    /// Preserves `self.wf()` and never modifies secrets, connection pools, or `core_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_ctrl_snapshot(
+        &mut self,
+        syn_cookie_epoch: u32,
+        ip: [u8; 4],
+        subnet_mask: [u8; 4],
+        router: [u8; 4],
+        router_mac: [u8; 6],
+        router_mac_known: bool,
+        phase: u8,
+        ipv6_addr: [u8; 16],
+        ipv6_router_ll: [u8; 16],
+        ipv6_router_mac: [u8; 6],
+        ipv6_prefix_len: u8,
+        ipv6_flags: u8,
+        ipv6_phase: u8,
+    )
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).core_id == old(self).core_id,
+            final(self).syn_cookie_epoch == syn_cookie_epoch,
+            final(self).ip@ =~= ip@,
+            final(self).subnet_mask@ =~= subnet_mask@,
+            final(self).router@ =~= router@,
+            final(self).router_mac@ =~= router_mac@,
+            final(self).router_mac_known == router_mac_known,
+            final(self).phase == phase,
+    {
+        self.syn_cookie_epoch = syn_cookie_epoch;
+        self.ip = ip;
+        self.subnet_mask = subnet_mask;
+        self.router = router;
+        self.router_mac = router_mac;
+        self.router_mac_known = router_mac_known;
+        self.phase = phase;
+        self.ipv6.addr = ipv6_addr;
+        self.ipv6.router_ll = ipv6_router_ll;
+        self.ipv6.router_mac = ipv6_router_mac;
+        self.ipv6.addr_valid = (ipv6_flags & 1u8) != 0;
+        self.ipv6.router_known = (ipv6_flags & 2u8) != 0;
+        self.ipv6.phase = ipv6_phase;
+        if ipv6_prefix_len == 0 || (ipv6_prefix_len >= 64 && ipv6_prefix_len <= 128) {
+            self.ipv6.prefix_len = ipv6_prefix_len;
+        }
     }
 
     /// Enable or disable inbound plaintext HTTP (`:80`) serving.

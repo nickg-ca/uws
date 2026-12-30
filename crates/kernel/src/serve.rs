@@ -2,7 +2,7 @@
 
 use core::mem::MaybeUninit;
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicU64, Ordering, compiler_fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
 
 use uws_content_format::Content;
 use uws_net::{
@@ -52,6 +52,108 @@ pub(crate) static mut LIVE_DRBG: uws_tls::drbg::FastKeyErasureDrbg =
     uws_tls::drbg::FastKeyErasureDrbg::zeroed();
 static LAST_TLS_HANDSHAKES_STARTED: AtomicU64 = AtomicU64::new(0);
 static EPHEMERAL_RNG_COUNTER: AtomicU64 = AtomicU64::new(5);
+static CORE0_CTRL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_core0_ctrl_active(active: bool) {
+    CORE0_CTRL_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+#[inline(never)]
+fn publish_core0_ctrl(net: &NetState, tls_cfg: &TlsServerConfig, now_unix: u64, ticks: u64) {
+    if !CORE0_CTRL_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: `CORE0_CTRL_ACTIVE` is true only after Core 0 mapped `CORE0_CTRL_WRITE_BASE`
+    // (`0x1_6000_6000`) `RW- | NX`. Plain x86-TSO `Release` stores use `mov` (no `LOCK`).
+    unsafe {
+        let page = &*(uws_mmu::CORE0_CTRL_WRITE_BASE as *const crate::acpi::Core0CtrlPage);
+        let base = uws_mmu::CORE0_CTRL_WRITE_BASE as *mut crate::acpi::Core0CtrlPage;
+        let seq = page.seq.load(Ordering::Relaxed);
+        page.seq.store(seq.wrapping_add(1), Ordering::Release);
+        compiler_fence(Ordering::Release);
+        core::ptr::write_volatile(&raw mut (*base).unix_secs, now_unix);
+        core::ptr::write_volatile(&raw mut (*base).uptime_ms, ticks);
+        core::ptr::write_volatile(&raw mut (*base).stek_epoch, tls_cfg.vault.stek_epoch());
+        core::ptr::write_volatile(&raw mut (*base).syn_cookie_epoch, net.syn_cookie_epoch);
+        core::ptr::write_volatile(&raw mut (*base).ip, net.ip);
+        core::ptr::write_volatile(&raw mut (*base).subnet_mask, net.subnet_mask);
+        core::ptr::write_volatile(&raw mut (*base).router, net.router);
+        core::ptr::write_volatile(&raw mut (*base).router_mac, net.router_mac);
+        core::ptr::write_volatile(
+            &raw mut (*base).router_mac_known,
+            net.router_mac_known as u8,
+        );
+        core::ptr::write_volatile(&raw mut (*base).phase, net.phase);
+        core::ptr::write_volatile(&raw mut (*base).ipv6_addr, net.ipv6.addr);
+        core::ptr::write_volatile(&raw mut (*base).ipv6_router_ll, net.ipv6.router_ll);
+        core::ptr::write_volatile(&raw mut (*base).ipv6_router_mac, net.ipv6.router_mac);
+        core::ptr::write_volatile(&raw mut (*base).ipv6_prefix_len, net.ipv6.prefix_len);
+        let v6_flags = (net.ipv6.addr_valid as u8) | ((net.ipv6.router_known as u8) << 1);
+        core::ptr::write_volatile(&raw mut (*base).ipv6_flags, v6_flags);
+        core::ptr::write_volatile(&raw mut (*base).ipv6_phase, net.ipv6.phase);
+        compiler_fence(Ordering::Release);
+        page.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+}
+
+#[inline(never)]
+fn poll_core0_ctrl_ap(net: &mut NetState, tls_cfg: &mut TlsServerConfig) {
+    if !CORE0_CTRL_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: `CORE0_CTRL_ACTIVE` is true only after `CORE0_CTRL_READ_BASE` (`0x1_6000_5000`)
+    // is mapped `R-- | NX`. Bounded 4-attempt wait-free seqlock reader (no `LOCK`, no `SeqCst`).
+    unsafe {
+        let page = &*(uws_mmu::CORE0_CTRL_READ_BASE as *const crate::acpi::Core0CtrlPage);
+        let base = uws_mmu::CORE0_CTRL_READ_BASE as *const crate::acpi::Core0CtrlPage;
+        for _ in 0..4 {
+            let s1 = page.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                arch::pause();
+                continue;
+            }
+            compiler_fence(Ordering::Acquire);
+            let stek_epoch = core::ptr::read_volatile(&raw const (*base).stek_epoch);
+            let syn_cookie_epoch = core::ptr::read_volatile(&raw const (*base).syn_cookie_epoch);
+            let ip = core::ptr::read_volatile(&raw const (*base).ip);
+            let subnet_mask = core::ptr::read_volatile(&raw const (*base).subnet_mask);
+            let router = core::ptr::read_volatile(&raw const (*base).router);
+            let router_mac = core::ptr::read_volatile(&raw const (*base).router_mac);
+            let router_mac_known =
+                core::ptr::read_volatile(&raw const (*base).router_mac_known) != 0;
+            let phase = core::ptr::read_volatile(&raw const (*base).phase);
+            let ipv6_addr = core::ptr::read_volatile(&raw const (*base).ipv6_addr);
+            let ipv6_router_ll = core::ptr::read_volatile(&raw const (*base).ipv6_router_ll);
+            let ipv6_router_mac = core::ptr::read_volatile(&raw const (*base).ipv6_router_mac);
+            let ipv6_prefix_len = core::ptr::read_volatile(&raw const (*base).ipv6_prefix_len);
+            let ipv6_flags = core::ptr::read_volatile(&raw const (*base).ipv6_flags);
+            let ipv6_phase = core::ptr::read_volatile(&raw const (*base).ipv6_phase);
+            compiler_fence(Ordering::Acquire);
+            let s2 = page.seq.load(Ordering::Acquire);
+            if s1 == s2 && s1 != 0 {
+                net.apply_ctrl_snapshot(
+                    syn_cookie_epoch,
+                    ip,
+                    subnet_mask,
+                    router,
+                    router_mac,
+                    router_mac_known,
+                    phase,
+                    ipv6_addr,
+                    ipv6_router_ll,
+                    ipv6_router_mac,
+                    ipv6_prefix_len,
+                    ipv6_flags,
+                    ipv6_phase,
+                );
+                if stek_epoch != tls_cfg.vault.stek_epoch() {
+                    tls_cfg.sync_epoch_stek(stek_epoch);
+                }
+                break;
+            }
+        }
+    }
+}
 
 #[inline(never)]
 fn drbg_reseed_from_hw(mac: &[u8; 6]) {
@@ -1039,7 +1141,9 @@ extern "C" fn serve_loop(
         outer_iters = outer_iters.wrapping_add(1);
         let got_any = drain_rx_and_tx(nic, net, content, tls_cfg) != 0;
 
-        flags = serve_loop_step_ping(nic, net, &mut tx_frame, flags);
+        if net.core_id == 0 {
+            flags = serve_loop_step_ping(nic, net, &mut tx_frame, flags);
+        }
 
         #[cfg(any(feature = "qemu-exit", feature = "verbose-serial"))]
         serve_loop_log_verbose(net, &mut verbose_last_counts);
@@ -1047,7 +1151,18 @@ extern "C" fn serve_loop(
         if !got_any {
             nic.idle_wait();
             ticks = ticks.wrapping_add(1);
-            handle_idle_tick(nic, net, content, &mut tx_frame, ticks);
+            if net.core_id == 0 {
+                handle_idle_tick(nic, net, content, &mut tx_frame, ticks);
+            } else if ticks.is_multiple_of(500) {
+                poll_retransmit_and_tx(nic, net, content);
+            }
+        }
+
+        if net.core_id > 0 {
+            if (!got_any && ticks.is_multiple_of(100)) || outer_iters.is_multiple_of(1024) {
+                poll_core0_ctrl_ap(net, tls_cfg);
+            }
+            continue;
         }
 
         if (!got_any && ticks.is_multiple_of(1000)) || outer_iters.is_multiple_of(4096) {
@@ -1078,6 +1193,7 @@ extern "C" fn serve_loop(
                     &mut last_dhcpv6_renew_tx_unix,
                     &mut last_dhcpv6_lease_gen,
                 );
+                publish_core0_ctrl(net, tls_cfg, now_unix, ticks);
                 last_hb_unix = serve_loop_step_heartbeat(
                     nic,
                     net,

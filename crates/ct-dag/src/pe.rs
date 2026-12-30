@@ -76,9 +76,17 @@ pub const NIC_STRUCT_LEN: u64 = 264; // `size_of::<VirtioNet>()` = 0x108
 pub const CONTENT_REF_BASE: u64 = 0x0000_0000_7000_1000;
 pub const CONTENT_REF_LEN: u64 = 24; // `size_of::<Content<'static>>()` = 0x18 (`blob: &[u8]` + `count: usize`)
 pub const MMIO_NOTIFY_BASE: u64 = 0x1_6000_0000;
-pub const MMIO_NOTIFY_LEN: u64 = 4096; // 4 KiB Modern Virtio 1.0 MMIO notify window
-pub const MMIO_ISR_BASE: u64 = 0x1_6000_1000;
+pub const MMIO_NOTIFY_LEN: u64 = 8192; // 8 KiB Modern Virtio 1.0 MMIO notify window (RX + TX)
+pub const MMIO_ISR_BASE: u64 = 0x1_6000_2000;
 pub const MMIO_ISR_LEN: u64 = 4096; // 4 KiB Modern Virtio 1.0 MMIO read-to-clear ISR status window
+pub const MMIO_LAPIC_BASE: u64 = 0x1_6000_3000;
+pub const MMIO_LAPIC_LEN: u64 = 4096; // 4 KiB Local APIC MMIO register window (RW- | UC | NX)
+pub const BOOT_SEED_BASE: u64 = 0x1_6000_4000;
+pub const BOOT_SEED_LEN: u64 = 4096; // 4 KiB read-only public BootSeedPage (R-- | NX)
+pub const CORE0_CTRL_READ_BASE: u64 = 0x1_6000_5000;
+pub const CORE0_CTRL_READ_LEN: u64 = 4096; // 4 KiB read-only Core0CtrlPage alias (R-- | NX)
+pub const CORE0_CTRL_WRITE_BASE: u64 = 0x1_6000_6000;
+pub const CORE0_CTRL_WRITE_LEN: u64 = 4096; // 4 KiB writable Core0CtrlPage alias (RW- | NX)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SteadyStatePlacement {

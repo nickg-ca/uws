@@ -7,8 +7,10 @@ use uws_x86_ct::symbolic::domain::{RegionDefault, RegionKind, RegionValInv, Regi
 
 use super::super::secrecy_policy::{secrecy_global_region_specs, secrecy_rdata_region_specs};
 use super::super::steady_state::{
-    CONTENT_REF_LEN, MMIO_ISR_LEN, MMIO_NOTIFY_LEN, NIC_STRUCT_LEN, QUEUE_MEM_BYTES,
-    StaticGlobalRegion, SteadyStatePlacement, find_content_blob_slice,
+    BOOT_SEED_BASE, BOOT_SEED_LEN, CONTENT_REF_LEN, CORE0_CTRL_READ_BASE, CORE0_CTRL_READ_LEN,
+    CORE0_CTRL_WRITE_BASE, CORE0_CTRL_WRITE_LEN, MMIO_ISR_LEN, MMIO_LAPIC_BASE, MMIO_LAPIC_LEN,
+    MMIO_NOTIFY_LEN, NIC_STRUCT_LEN, QUEUE_MEM_BYTES, StaticGlobalRegion, SteadyStatePlacement,
+    find_content_blob_slice,
 };
 use uws_ct_dag::pe::PeSections;
 use uws_ct_explorer::contracts::layout::ContractSpecBuilder;
@@ -277,6 +279,47 @@ impl<'a> KernelContractEnv<'a> {
                     live_net_tcp_ridx = Some(ridx);
                 }
             }
+        }
+
+        if trans.is_some_and(|s| s.contains(&MMIO_LAPIC_BASE)) {
+            b.add_static_region(
+                RegionKind::BufferRw,
+                MMIO_LAPIC_BASE,
+                MMIO_LAPIC_LEN,
+                RegionDefault::PubUnknown,
+                self.m3_mode,
+                true,
+            );
+        }
+        if trans.is_some_and(|s| s.contains(&BOOT_SEED_BASE)) {
+            b.add_static_region(
+                RegionKind::StackArgRo,
+                BOOT_SEED_BASE,
+                BOOT_SEED_LEN,
+                RegionDefault::PubUnknown,
+                false,
+                false,
+            );
+        }
+        if trans.is_some_and(|s| s.contains(&CORE0_CTRL_READ_BASE)) {
+            b.add_static_region(
+                RegionKind::StackArgRo,
+                CORE0_CTRL_READ_BASE,
+                CORE0_CTRL_READ_LEN,
+                RegionDefault::PubUnknown,
+                false,
+                true,
+            );
+        }
+        if trans.is_some_and(|s| s.contains(&CORE0_CTRL_WRITE_BASE)) {
+            b.add_static_region(
+                RegionKind::BufferRw,
+                CORE0_CTRL_WRITE_BASE,
+                CORE0_CTRL_WRITE_LEN,
+                RegionDefault::PubUnknown,
+                self.m3_mode,
+                false,
+            );
         }
 
         if needs_nic {

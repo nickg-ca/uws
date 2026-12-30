@@ -1184,6 +1184,7 @@ pub fn unmap_vma_range(
 fn is_fixed_smp_vma(va: u64) -> (hit: bool)
     ensures
         hit == (va == MMIO_NOTIFY_BASE as u64
+            || va == (MMIO_NOTIFY_BASE + PAGE_SIZE) as u64
             || va == MMIO_ISR_BASE as u64
             || va == MMIO_LAPIC_BASE as u64
             || va == BOOT_SEED_BASE as u64
@@ -1191,6 +1192,7 @@ fn is_fixed_smp_vma(va: u64) -> (hit: bool)
             || va == CORE0_CTRL_WRITE_BASE as u64),
 {
     va == MMIO_NOTIFY_BASE as u64
+        || va == (MMIO_NOTIFY_BASE + PAGE_SIZE) as u64
         || va == MMIO_ISR_BASE as u64
         || va == MMIO_LAPIC_BASE as u64
         || va == BOOT_SEED_BASE as u64
@@ -1576,6 +1578,9 @@ fn ap_map_fixed_vmas(ap_arena: &mut PageTableArena, fixed: &ApFixedMappings) -> 
         if let Err(e) = ap_arena.map_page_4k(MMIO_NOTIFY_BASE as u64, fixed.notify_pa, notify_flags) {
             return Err(e);
         }
+        if let Err(e) = ap_arena.map_page_4k((MMIO_NOTIFY_BASE + PAGE_SIZE) as u64, fixed.notify_pa, notify_flags) {
+            return Err(e);
+        }
     }
     if fixed.isr_pa != 0 {
         if let Err(e) = ap_arena.map_page_4k(MMIO_ISR_BASE as u64, fixed.isr_pa, isr_flags) {
@@ -1786,6 +1791,7 @@ pub fn build_ap_page_tables(
 
     // Ensure the PE image does not overlap any fixed SMP VMA.
     if (MMIO_NOTIFY_BASE >= layout.image_base && MMIO_NOTIFY_BASE < img_end)
+        || (MMIO_NOTIFY_BASE + PAGE_SIZE >= layout.image_base && MMIO_NOTIFY_BASE + PAGE_SIZE < img_end)
         || (MMIO_ISR_BASE >= layout.image_base && MMIO_ISR_BASE < img_end)
         || (MMIO_LAPIC_BASE >= layout.image_base && MMIO_LAPIC_BASE < img_end)
         || (BOOT_SEED_BASE >= layout.image_base && BOOT_SEED_BASE < img_end)

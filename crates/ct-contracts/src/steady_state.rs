@@ -27,9 +27,11 @@ use uws_ct_explorer::explorer::{
 
 /// Concrete fallback layout constants re-exported from `uws_ct_dag::pe` (single source of truth).
 pub use uws_ct_dag::pe::{
-    CONTENT_REF_BASE, CONTENT_REF_LEN, MMIO_ISR_BASE, MMIO_ISR_LEN, MMIO_NOTIFY_BASE,
-    MMIO_NOTIFY_LEN, NIC_STRUCT_BASE, NIC_STRUCT_LEN, STEADY_STATE_STACK_BYTES,
-    STEADY_STATE_STACK_TOP, SteadyStatePlacement, is_dead_panic_symbol,
+    BOOT_SEED_BASE, BOOT_SEED_LEN, CONTENT_REF_BASE, CONTENT_REF_LEN, CORE0_CTRL_READ_BASE,
+    CORE0_CTRL_READ_LEN, CORE0_CTRL_WRITE_BASE, CORE0_CTRL_WRITE_LEN, MMIO_ISR_BASE, MMIO_ISR_LEN,
+    MMIO_LAPIC_BASE, MMIO_LAPIC_LEN, MMIO_NOTIFY_BASE, MMIO_NOTIFY_LEN, NIC_STRUCT_BASE,
+    NIC_STRUCT_LEN, STEADY_STATE_STACK_BYTES, STEADY_STATE_STACK_TOP, SteadyStatePlacement,
+    is_dead_panic_symbol,
 };
 pub const STEADY_STATE_MIN_STACK_HEADROOM_BYTES: u64 = 16 * 1024;
 #[allow(dead_code)]
@@ -576,6 +578,8 @@ pub fn collect_steady_state_globals(
     let (cpu_rng_caps_base, _) = find_static_symbol_span(symbols, "CPU_RNG_CAPS", 8)?;
     let cpu_simd_caps_opt = find_static_symbol_span(symbols, "CPU_SIMD_CAPS", 8).ok();
     let tls_simd_caps_opt = find_static_symbol_span(symbols, "TLS_SIMD_CAPS", 8).ok();
+    let lapic_active_opt = find_static_symbol_span(symbols, "LAPIC_ACTIVE", 1).ok();
+    let core0_ctrl_active_opt = find_static_symbol_span(symbols, "CORE0_CTRL_ACTIVE", 1).ok();
 
     let mut globals = vec![
         StaticGlobalRegion {
@@ -695,6 +699,24 @@ pub fn collect_steady_state_globals(
             is_sink: false,
         });
     }
+    if let Some((lapic_active_base, _)) = lapic_active_opt {
+        globals.push(StaticGlobalRegion {
+            name: "LAPIC_ACTIVE",
+            base: lapic_active_base,
+            len: 1,
+            is_dma: false,
+            is_sink: false,
+        });
+    }
+    if let Some((core0_ctrl_active_base, _)) = core0_ctrl_active_opt {
+        globals.push(StaticGlobalRegion {
+            name: "CORE0_CTRL_ACTIVE",
+            base: core0_ctrl_active_base,
+            len: 1,
+            is_dma: false,
+            is_sink: false,
+        });
+    }
     Ok(globals)
 }
 
@@ -788,6 +810,19 @@ pub fn compute_transitive_static_refs(
         }
     };
 
+    let record_imm = |imm: u64, refs: &mut HashSet<u64>| {
+        for (base, len) in [
+            (MMIO_LAPIC_BASE, MMIO_LAPIC_LEN),
+            (BOOT_SEED_BASE, BOOT_SEED_LEN),
+            (CORE0_CTRL_READ_BASE, CORE0_CTRL_READ_LEN),
+            (CORE0_CTRL_WRITE_BASE, CORE0_CTRL_WRITE_LEN),
+        ] {
+            if imm >= base && imm < base + len {
+                refs.insert(base);
+            }
+        }
+    };
+
     while let Some(f_rip) = func_queue.pop_front() {
         let mut visited_insts: HashSet<u64> = HashSet::new();
         let mut work: Vec<u64> = vec![f_rip];
@@ -813,8 +848,14 @@ pub fn compute_transitive_static_refs(
                         if let uws_x86_ct::isa::model::RegOrMem::Mem(a) = dst {
                             record_mem(a, next, &mut f_refs);
                         }
-                        if let uws_x86_ct::isa::model::Operand::Mem(a) = src_op {
-                            record_mem(a, next, &mut f_refs);
+                        match src_op {
+                            uws_x86_ct::isa::model::Operand::Mem(a) => {
+                                record_mem(a, next, &mut f_refs);
+                            }
+                            uws_x86_ct::isa::model::Operand::Imm(imm) => {
+                                record_imm(imm, &mut f_refs);
+                            }
+                            _ => {}
                         }
                     }
                     X86Inst::Lea { addr, .. } => record_mem(addr, next, &mut f_refs),
@@ -1053,6 +1094,52 @@ pub fn build_steady_state_layout(
         kind: RegionKind::StackArgRo,
         base_node: mmio_isr_b,
         len_node: mmio_isr_l,
+        default_class: RegionDefault::PubUnknown,
+        is_sink: false,
+        is_dma: false,
+    });
+
+    // Fixed-VMA S1.4 regions:
+    // - `MMIO_LAPIC_BASE` (4 KiB, RW- | UC | NX) -> M3 sets `is_sink = true, is_dma = true`
+    // - `BOOT_SEED_BASE` (4 KiB, R-- | NX, strictly public metadata)
+    // - `CORE0_CTRL_READ_BASE` (4 KiB, R-- | NX) -> M3 sets `is_dma = true`
+    // - `CORE0_CTRL_WRITE_BASE` (4 KiB, RW- | NX) -> M3 sets `is_sink = true`
+    let lapic_b = dag.const_u64(MMIO_LAPIC_BASE);
+    let lapic_l = dag.const_u64(MMIO_LAPIC_LEN);
+    regions.push(MemRegionSpec {
+        kind: RegionKind::BufferRw,
+        base_node: lapic_b,
+        len_node: lapic_l,
+        default_class: RegionDefault::PubUnknown,
+        is_sink: false,
+        is_dma: true,
+    });
+    let seed_b = dag.const_u64(BOOT_SEED_BASE);
+    let seed_l = dag.const_u64(BOOT_SEED_LEN);
+    regions.push(MemRegionSpec {
+        kind: RegionKind::StackArgRo,
+        base_node: seed_b,
+        len_node: seed_l,
+        default_class: RegionDefault::PubUnknown,
+        is_sink: false,
+        is_dma: false,
+    });
+    let ctrl_r_b = dag.const_u64(CORE0_CTRL_READ_BASE);
+    let ctrl_r_l = dag.const_u64(CORE0_CTRL_READ_LEN);
+    regions.push(MemRegionSpec {
+        kind: RegionKind::StackArgRo,
+        base_node: ctrl_r_b,
+        len_node: ctrl_r_l,
+        default_class: RegionDefault::PubUnknown,
+        is_sink: false,
+        is_dma: true,
+    });
+    let ctrl_w_b = dag.const_u64(CORE0_CTRL_WRITE_BASE);
+    let ctrl_w_l = dag.const_u64(CORE0_CTRL_WRITE_LEN);
+    regions.push(MemRegionSpec {
+        kind: RegionKind::BufferRw,
+        base_node: ctrl_w_b,
+        len_node: ctrl_w_l,
         default_class: RegionDefault::PubUnknown,
         is_sink: false,
         is_dma: false,

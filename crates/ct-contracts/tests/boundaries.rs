@@ -1552,7 +1552,7 @@ fn m2_compositional_full_check() {
 #[test]
 fn m2_relocated_stack_and_nic_placement_partial_check() {
     run_on_large_stack("m2-relocated-placement-partial", || {
-        assert_eq!(MMIO_NOTIFY_LEN, 4096);
+        assert_eq!(MMIO_NOTIFY_LEN, 8192);
         let (pe, symbols) = load_built_kernel();
         let globals = collect_steady_state_globals(&symbols).expect("collect steady-state globals");
         let real_placement = SteadyStatePlacement::from_kernel_map(&symbols)
@@ -1566,7 +1566,7 @@ fn m2_relocated_stack_and_nic_placement_partial_check() {
             nic_base: 0x6000_0000,
             content_base: 0x6000_1000,
             mmio_notify_base: 0xfc00_0000,
-            mmio_isr_base: 0xfc00_1000,
+            mmio_isr_base: 0xfc00_2000,
         };
         let isr_cert = build_uws_irq_eoi_isr_cert(&pe, &symbols).expect("build ISR cert");
         let run_network_rip =
@@ -1815,7 +1815,7 @@ fn m2_compositional_full_check_relocated_placement() {
             nic_base: 0x6000_0000,
             content_base: 0x6000_1000,
             mmio_notify_base: 0xfc00_0000,
-            mmio_isr_base: 0xfc00_1000,
+            mmio_isr_base: 0xfc00_2000,
         };
         let timeout_env = std::env::var("M2_MODULE_TIMEOUT")
             .ok()

@@ -17,27 +17,29 @@ pub const PT_ENTRIES: usize = 512;
 ///
 /// Sizing analysis:
 /// - The kernel maps only its contiguous PE image, up to two 64 KiB Virtio MMIO
-///   windows (`common_cfg`, `device_cfg`), and the two adjacent 4 KiB pages
-///   `MMIO_NOTIFY_BASE` and `MMIO_ISR_BASE` (sharing the same PML4/PDPT/PD/PT page).
+///   windows (`common_cfg`, `device_cfg`), and the fixed 4 KiB pages starting at
+///   `MMIO_NOTIFY_BASE` (`8 KiB` = 2 pages), `MMIO_ISR_BASE`, `MMIO_LAPIC_BASE`,
+///   `BOOT_SEED_BASE`, `CORE0_CTRL_READ_BASE`, and `CORE0_CTRL_WRITE_BASE` (all
+///   sharing the same PML4/PDPT/PD/PT page).
 /// - Worst-case post-boot MMIO allocation consumes at most 15 tables (two 64 KiB
-///   BARs each straddling a 512 GiB boundary = 2 * 6, plus `MMIO_NOTIFY_BASE` +
-///   `MMIO_ISR_BASE` = 3, zero extra PT pool pages for `MMIO_ISR_BASE`).
+///   BARs each straddling a 512 GiB boundary = 2 * 6, plus the fixed-VMA PT path
+///   = 3, zero extra PT pool pages for adjacent fixed-VMA pages).
 /// - Reserving 128 tables (512 KiB `.bss`, 0 bytes on disk) leaves >= 113 tables
 ///   for the PE image (> 200 MiB contiguous image even across 512 GiB boundaries).
 pub const PT_POOL_PAGES: usize = 128;
 
-/// Fixed virtual address for the 4 KiB Virtio-net notify page (`[H-1]`), matching
-/// `uws_ct_dag::pe::MMIO_NOTIFY_BASE` (`0x1_6000_0000`).
+/// Fixed virtual address for the 8 KiB Virtio-net notify window (`[H-1]`,
+/// `0x1_6000_0000..0x1_6000_2000`: page 0 = RX notify, page 1 = TX notify),
+/// matching `uws_ct_dag::pe::MMIO_NOTIFY_BASE`.
 pub const MMIO_NOTIFY_BASE: usize = 0x1_6000_0000;
 
+/// Length in bytes of the fixed Virtio-net notify window (`8 KiB`, 2 x 4 KiB pages).
+pub const MMIO_NOTIFY_LEN: usize = 2 * PAGE_SIZE;
+
 /// Fixed virtual address for the 4 KiB Virtio-net read-to-clear ISR status page,
-/// immediately after [`MMIO_NOTIFY_BASE`] so both share the exact same
-/// PML4/PDPT/PD/PT page (0 extra `PT_POOL_PAGES`).
-///
-/// Note: `0x1_6000_2000` is reserved for Stage 1.4 (`S1.4`), which will expand
-/// [`MMIO_NOTIFY_BASE`] to `8 KiB` (RX + TX queue doorbells) and shift
-/// [`MMIO_ISR_BASE`] to `0x1_6000_2000`.
-pub const MMIO_ISR_BASE: usize = 0x1_6000_1000;
+/// immediately after the 8 KiB [`MMIO_NOTIFY_BASE`] window so all fixed-VMA pages
+/// share the exact same PML4/PDPT/PD/PT page (0 extra `PT_POOL_PAGES`).
+pub const MMIO_ISR_BASE: usize = 0x1_6000_2000;
 
 /// Fixed virtual address for the 4 KiB Local APIC MMIO page (`RW- | UC | NX`),
 /// sharing the same `PML4[0] -> PDPT[5] -> PD[0] -> PT` page as the Virtio MMIO pages.

@@ -14,6 +14,7 @@
 #![no_std]
 #![no_main]
 
+mod acpi;
 mod arch;
 mod client;
 mod mmu;
@@ -178,6 +179,14 @@ pub(crate) fn parse_origin_verify_token() -> Option<[u8; 64]> {
     }
 }
 
+static mut PRE_EBS_ACPI: acpi::PreEbsAcpiInfo = acpi::PreEbsAcpiInfo {
+    topology: acpi::MadtTopology::single_core_fallback(acpi::DEFAULT_LAPIC_PHYS_BASE, 0),
+    boot_seed_pa: 0,
+    core0_ctrl_pa: 0,
+    acpi_ok: false,
+    pages_ok: false,
+};
+
 #[unsafe(no_mangle)]
 pub extern "efiapi" fn efi_main(image: uefi::Handle, st: *const uefi::SystemTable) -> uefi::Status {
     Serial::init();
@@ -189,6 +198,13 @@ pub extern "efiapi" fn efi_main(image: uefi::Handle, st: *const uefi::SystemTabl
         GIT_REV,
         ") booting"
     );
+
+    // Parse ACPI MADT & allocate strictly public `BootSeedPage` + `Core0CtrlPage`
+    // synchronously BEFORE `ExitBootServices`.
+    // SAFETY: firmware provides a valid SystemTable pre-ExitBootServices.
+    let acpi_info = acpi::parse_acpi_and_alloc_pages_pre_ebs(unsafe { &*st });
+    // SAFETY: single-threaded pre-ExitBootServices initialization.
+    unsafe { PRE_EBS_ACPI = acpi_info };
 
     let mem = exit_boot_services(image, st);
     let stack_top = mmu::kernel_stack_top();
@@ -223,6 +239,44 @@ extern "sysv64" fn kernel_post_ebs(usable_bytes: u64, regions: usize) -> ! {
     println!("uws: GDT/TSS (IST1=#DF) + IDT[0..31] exception gates active");
 
     mmu::init_kernel_page_tables(efi_main as *const () as usize, &CONTENT.0);
+
+    // SAFETY: single-threaded post-EBS boot; `PRE_EBS_ACPI` was written once in `efi_main`.
+    let acpi_info = unsafe { PRE_EBS_ACPI };
+    let lapic_mapped = mmu::map_fixed_vma_page(
+        uws_mmu::MMIO_LAPIC_BASE,
+        acpi_info.topology.lapic_phys_base,
+        true,
+        true,
+    );
+    let ctrl_mapped = acpi_info.pages_ok
+        && mmu::map_fixed_vma_page(
+            uws_mmu::CORE0_CTRL_READ_BASE,
+            acpi_info.core0_ctrl_pa,
+            false,
+            false,
+        )
+        && mmu::map_fixed_vma_page(
+            uws_mmu::CORE0_CTRL_WRITE_BASE,
+            acpi_info.core0_ctrl_pa,
+            true,
+            false,
+        );
+    serve::set_core0_ctrl_active(ctrl_mapped);
+    let seed_rw_mapped = acpi_info.pages_ok
+        && mmu::map_fixed_vma_page(uws_mmu::BOOT_SEED_BASE, acpi_info.boot_seed_pa, true, false);
+    println!(
+        "uws: ACPI MADT ok=",
+        acpi_info.acpi_ok as u8,
+        " cores=",
+        acpi_info.topology.num_cores,
+        " bsp_apic_id=",
+        acpi_info.topology.bsp_apic_id,
+        " lapic=",
+        serial::Hex(acpi_info.topology.lapic_phys_base),
+        " ctrl_mapped=",
+        ctrl_mapped as u8
+    );
+
     let _ = arch::init_cpu_rng_caps();
     let simd_caps = arch::init_cpu_simd_caps();
     println!(
@@ -278,7 +332,23 @@ extern "sysv64" fn kernel_post_ebs(usable_bytes: u64, regions: usize) -> ! {
     self_test::self_test_aead_simd(simd_caps);
     self_test::self_test_hs_simd(simd_caps);
 
-    arch::init_timer_interrupt();
+    let (lapic_enabled, lapic_ticks_per_ms) = arch::init_timer_interrupt(lapic_mapped);
+    if seed_rw_mapped {
+        // SAFETY: `BOOT_SEED_BASE` is temporarily mapped `RW- | NX` during single-threaded boot.
+        unsafe {
+            let seed = &mut *(uws_mmu::BOOT_SEED_BASE as *mut acpi::BootSeedPage);
+            seed.lapic_ticks_per_ms = lapic_ticks_per_ms;
+            seed.lapic_enabled = lapic_enabled as u32;
+        }
+        assert!(
+            mmu::lock_fixed_vma_page_ro(uws_mmu::BOOT_SEED_BASE),
+            "failed to lock BOOT_SEED_BASE read-only"
+        );
+    }
+    println!(
+        "uws: timer active: lapic=",
+        lapic_enabled as u8, " ticks_per_ms=", lapic_ticks_per_ms
+    );
     let nic = VirtioNet::init().expect("no virtio-net PCI device found");
     println!(
         "uws: MAC ",
@@ -395,6 +465,9 @@ pub(crate) extern "C" fn panic_claim_and_scrub() {
     let (should_scrub, reentrant) = arch::claim_fatal_scrub();
     if should_scrub {
         scrub_live_secrets();
+        if !reentrant {
+            arch::lapic_send_nmi_all_excl_self_and_wait();
+        }
     }
     if reentrant {
         arch::fatal_reboot_or_halt();
