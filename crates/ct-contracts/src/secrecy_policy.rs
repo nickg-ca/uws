@@ -37,7 +37,7 @@ use uws_x86_ct::isa::model::{AluOp, Operand, RegOrMem, X86Inst};
 /// Exact byte length of `RAW_ORIGIN_VERIFY_TOKEN` in `.rdata`.
 pub const RAW_ORIGIN_VERIFY_TOKEN_BYTES: u64 = 64;
 /// Exact `size_of::<TlsServerConfig>()` (`LIVE_TLS_CFG`) pinned by kernel `const _: ()` asserts.
-pub const LIVE_TLS_CFG_BYTES: u64 = 0x1920;
+pub const LIVE_TLS_CFG_BYTES: u64 = 0x1950;
 /// Exact byte length of `LIVE_NET.head` (`NetState` prefix `[0x00..0x68)` holding `isn_secret`).
 pub const LIVE_NET_HEAD_BYTES: u64 = 0x68;
 /// Number of `TlsTcpConn` slots in `LIVE_NET.tls`.
@@ -51,8 +51,8 @@ pub const LIVE_NET_TLS_BYTES: u64 =
 pub const LIVE_DRBG_BYTES: u64 = 48;
 /// Exact `size_of::<NetState>()` (`LIVE_NET`) pinned by kernel `const _: ()` asserts.
 pub const LIVE_NET_BYTES: u64 = 0x520978;
-/// Expected total initial static Secret byte count (`64 + 240 + 32 + 32 + 2_142_720`).
-pub const EXPECTED_TOTAL_SECRET_BYTES: u64 = 2_143_088;
+/// Expected total initial static Secret byte count (`64 + 272 + 32 + 32 + 2_142_720`).
+pub const EXPECTED_TOTAL_SECRET_BYTES: u64 = 2_143_120;
 
 // ============================================================================
 // Table 1: Static Initial Secret Field Inventory (`docs/hardware-contract.md` §5)
@@ -147,6 +147,16 @@ pub const M3_SECRET_FIELDS: &[SecretFieldPolicy] = &[
         stride: LIVE_TLS_CFG_BYTES as u32,
         instances: 1,
         offset: 0x18fb,
+        len: 32,
+    },
+    SecretFieldPolicy {
+        contract_ref: "§5.2 #5b",
+        parent_region: "LIVE_TLS_CFG",
+        field_name: "vault.stek_master_seed (Some payload)",
+        kind: RegionKind::BufferRw,
+        stride: LIVE_TLS_CFG_BYTES as u32,
+        instances: 1,
+        offset: 0x191c,
         len: 32,
     },
     SecretFieldPolicy {
@@ -1508,7 +1518,7 @@ pub fn build_secrecy_steady_state_layout_with_ret(
         });
     }
 
-    // 2. Annotate `LIVE_TLS_CFG` (`0x1920` B) and `LIVE_DRBG` (`48` B).
+    // 2. Annotate `LIVE_TLS_CFG` (`0x1950` B) and `LIVE_DRBG` (`48` B).
     let tls_cfg_g = find_global("LIVE_TLS_CFG")?;
     let tls_cfg_specs = secrecy_global_region_specs(tls_cfg_g)?;
     let tls_cfg_idx = find_region_idx_by_base_len(&layout, tls_cfg_g.base, tls_cfg_g.len)?;

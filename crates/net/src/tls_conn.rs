@@ -108,6 +108,36 @@ impl TlsServerConfig {
         self.vault.rotate_ticket_key(uws_tls::Secret::new(new_key));
     }
 
+    /// Install the 32-byte master seed used to deterministically derive 6-hour epoch STEKs.
+    #[inline(always)]
+    pub fn set_stek_master_seed(&mut self, seed: uws_tls::Secret<[u8; 32]>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).vault.spec_stek_master_seed() == Some(seed.view()@),
+            final(self).vault.spec_stek_epoch() == 0,
+    {
+        self.vault.set_stek_master_seed(seed);
+    }
+
+    /// Synchronize `ticket_key` and `prev_ticket_key` to 6-hour epoch `epoch` from
+    /// `vault.stek_master_seed` (no-op when unset).
+    #[inline(always)]
+    pub fn sync_epoch_stek(&mut self, epoch: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            old(self).vault.spec_stek_master_seed().is_some() ==> (
+                final(self).vault.spec_stek_epoch() == epoch
+                && final(self).vault.spec_stek_master_seed()
+                    == old(self).vault.spec_stek_master_seed()
+            ),
+    {
+        self.vault.sync_epoch_stek(epoch);
+    }
+
     /// Scrub private keys, stateless ticket keys, and origin secret inside this `TlsServerConfig`.
     pub fn zeroize_secrets(&mut self)
         requires

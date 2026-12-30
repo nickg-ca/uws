@@ -4195,6 +4195,89 @@ fn rfc8446_key_share_strictness_and_psk_missing_modes_alert() {
     assert!(!vault.has_origin_verify_token());
 }
 
+#[test]
+fn test_long_term_key_vault_epoch_stek() {
+    use crate::sha256::hkdf_expand_label;
+
+    let seed = [0xa5u8; 32];
+    let mut v1 = crate::LongTermKeyVault::new(
+        crate::Secret::new([0x11u8; 48]),
+        crate::Secret::new([0x22u8; 32]),
+    );
+    let mut v2 = crate::LongTermKeyVault::new(
+        crate::Secret::new([0x33u8; 48]),
+        crate::Secret::new([0x44u8; 32]),
+    );
+
+    // No-op when `stek_master_seed` is unset.
+    v1.sync_epoch_stek(100);
+    assert!(!v1.has_stek_master_seed());
+    assert_eq!(v1.stek_epoch(), 0);
+    assert!(v1.test_ticket_key().is_none());
+    assert!(v1.test_prev_ticket_key().is_none());
+
+    // Determinism across two independent vaults with the same master seed.
+    v1.set_stek_master_seed(crate::Secret::new(seed));
+    v2.set_stek_master_seed(crate::Secret::new(seed));
+    assert!(v1.has_stek_master_seed());
+    assert_eq!(v1.stek_epoch(), 0);
+
+    let e0 = 80_000u64;
+    v1.sync_epoch_stek(e0);
+    v2.sync_epoch_stek(e0);
+    assert_eq!(v1.stek_epoch(), e0);
+    assert_eq!(v1.test_ticket_key(), v2.test_ticket_key());
+    assert_eq!(v1.test_prev_ticket_key(), v2.test_prev_ticket_key());
+
+    let mut expected_e0 = [0u8; 32];
+    hkdf_expand_label(&seed, b"uws stek v1", &e0.to_be_bytes(), &mut expected_e0);
+    assert_eq!(v1.test_ticket_key(), Some(expected_e0));
+
+    // Normal 6h transition: `epoch` -> `epoch + 1` preserves `prev_ticket_key == old ticket_key`.
+    v1.sync_epoch_stek(e0 + 1);
+    assert_eq!(v1.stek_epoch(), e0 + 1);
+    assert_eq!(v1.test_prev_ticket_key(), Some(expected_e0));
+    assert_ne!(v1.test_ticket_key(), v1.test_prev_ticket_key());
+
+    // Suspend/resume jump (> 6h): `epoch + 5` recomputes both `epoch + 5` and `epoch + 4`.
+    let e_jump = e0 + 5;
+    v1.sync_epoch_stek(e_jump);
+    v2.sync_epoch_stek(e_jump);
+    assert_eq!(v1.stek_epoch(), e_jump);
+    assert_eq!(v1.test_ticket_key(), v2.test_ticket_key());
+    assert_eq!(v1.test_prev_ticket_key(), v2.test_prev_ticket_key());
+    let mut expected_e4 = [0u8; 32];
+    let mut expected_e5 = [0u8; 32];
+    hkdf_expand_label(
+        &seed,
+        b"uws stek v1",
+        &(e_jump - 1).to_be_bytes(),
+        &mut expected_e4,
+    );
+    hkdf_expand_label(
+        &seed,
+        b"uws stek v1",
+        &e_jump.to_be_bytes(),
+        &mut expected_e5,
+    );
+    assert_eq!(v1.test_prev_ticket_key(), Some(expected_e4));
+    assert_eq!(v1.test_ticket_key(), Some(expected_e5));
+
+    // `epoch == 0` sets `ticket_key` and clears `prev_ticket_key`.
+    v1.sync_epoch_stek(0);
+    assert_eq!(v1.stek_epoch(), 0);
+    assert!(v1.test_ticket_key().is_some());
+    assert!(v1.test_prev_ticket_key().is_none());
+
+    // `zeroize()` clears `stek_master_seed`, `stek_epoch`, and derived ticket keys.
+    v1.zeroize();
+    assert!(!v1.has_stek_master_seed());
+    assert_eq!(v1.stek_epoch(), 0);
+    assert!(v1.test_stek_master_seed().is_none());
+    assert!(v1.test_ticket_key().is_none());
+    assert!(v1.test_prev_ticket_key().is_none());
+}
+
 fn push_hs_msg(out: &mut [u8], pos: &mut usize, hs_type: u8, body: &[u8]) {
     let n = body.len();
     out[*pos] = hs_type;

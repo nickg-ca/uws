@@ -51,8 +51,8 @@ pub const LIVE_NET_TLS_OFFSET: u64 = 0x68;
 pub const SCRUB_DEFAULT_MAX_STEPS: usize = 12_000_000;
 pub const SCRUB_EXPECTED_ZEROED_BYTES: usize =
     (LIVE_NET_ISN_SECRET_LEN + LIVE_NET_TLS_BYTES + LIVE_TLS_CFG_BYTES + LIVE_DRBG_BYTES) as usize;
-pub const SCRUB_EXPECTED_RW_SECRET_FIELDS: usize = 16;
-pub const SCRUB_EXPECTED_RW_SECRET_BYTES: u64 = 2_143_024;
+pub const SCRUB_EXPECTED_RW_SECRET_FIELDS: usize = 17;
+pub const SCRUB_EXPECTED_RW_SECRET_BYTES: u64 = 2_143_056;
 
 pub const DF_GUARD_BYTES: u64 = 4096;
 pub const DF_STACK_USABLE_BYTES: u64 = 16_384;
@@ -775,7 +775,7 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
         return Err("scrub_live_secrets modified unmapped arena tail bytes".to_string());
     }
 
-    // Cross-check ALL 16 entries of `M3_SECRET_FIELDS`.
+    // Cross-check ALL 17 entries of `M3_SECRET_FIELDS`.
     let mut rw_fields = 0usize;
     let mut rw_bytes = 0u64;
     let mut ro_fields = 0usize;

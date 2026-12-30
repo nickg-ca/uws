@@ -7,7 +7,7 @@ use crate::aead::zeroize_32;
 use crate::secret::{
     Secret, zeroize_opt_secret_32, zeroize_opt_secret_64, zeroize_secret_32, zeroize_secret_48,
 };
-use crate::sha256::Sha256;
+use crate::sha256::{Sha256, hkdf_expand_label};
 use crate::{
     ClientHelloParsed, ServerHsFlightResult, Tls13ResumableSessionKeys,
     build_server_handshake_flight_resumable_into, decrypt_tls13_record, encrypt_tls13_record,
@@ -16,14 +16,66 @@ use crate::{
 
 verus! {
 
-/// Long-lived server key vault (`#[repr(C)]`, 211 bytes).
+#[cfg(verus_only)]
+use crate::sha256::spec_hkdf_expand_label;
+
+/// Big-endian 8-byte encoding of `v` used as HKDF context for epoch STEK derivation.
+pub open spec fn spec_u64_be_bytes(v: u64) -> Seq<u8> {
+    seq![
+        ((v >> 56) & 0xff) as u8,
+        ((v >> 48) & 0xff) as u8,
+        ((v >> 40) & 0xff) as u8,
+        ((v >> 32) & 0xff) as u8,
+        ((v >> 24) & 0xff) as u8,
+        ((v >> 16) & 0xff) as u8,
+        ((v >> 8) & 0xff) as u8,
+        (v & 0xff) as u8,
+    ]
+}
+
+/// Deterministic 32-byte epoch STEK derived via `HKDF-Expand-Label(master_seed, "uws stek v1", be64(epoch), 32)`.
+pub open spec fn spec_epoch_stek(master_seed: Seq<u8>, epoch: u64) -> Seq<u8> {
+    spec_hkdf_expand_label(
+        master_seed,
+        b"uws stek v1"@,
+        spec_u64_be_bytes(epoch),
+        32,
+    )
+}
+
+#[inline(always)]
+fn u64_to_be_bytes(v: u64) -> (out: [u8; 8])
+    ensures
+        out@ == spec_u64_be_bytes(v),
+{
+    let out = [
+        ((v >> 56) & 0xff) as u8,
+        ((v >> 48) & 0xff) as u8,
+        ((v >> 40) & 0xff) as u8,
+        ((v >> 32) & 0xff) as u8,
+        ((v >> 24) & 0xff) as u8,
+        ((v >> 16) & 0xff) as u8,
+        ((v >> 8) & 0xff) as u8,
+        (v & 0xff) as u8,
+    ];
+    proof {
+        assert(out@ =~= spec_u64_be_bytes(v));
+    }
+    out
+}
+
+/// Long-lived server key vault (`#[repr(C)]`, 288 bytes).
 ///
 /// All secret fields are private and wrapped in `Secret<...>`:
 /// - `x25519_priv` (`+0x00`, 32 B)
-/// - `cert_priv` (`+0x20`, 48 B)
-/// - `origin_verify_token` (`+0x50`, 65 B: tag `+0x50`, payload `+0x51..+0x91`)
-/// - `ticket_key` (`+0x91`, 33 B: tag `+0x91`, payload `+0x92..+0xb2`)
-/// - `prev_ticket_key` (`+0xb2`, 33 B: tag `+0xb2`, payload `+0xb3..+0xd3`)
+/// - `mlkem_encaps_m` (`+0x20`, 32 B)
+/// - `cert_priv` (`+0x40`, 48 B)
+/// - `origin_verify_token` (`+0x70`, 65 B: tag `+0x70`, payload `+0x71..+0xb1`)
+/// - `ticket_key` (`+0xb1`, 33 B: tag `+0xb1`, payload `+0xb2..+0xd2`)
+/// - `prev_ticket_key` (`+0xd2`, 33 B: tag `+0xd2`, payload `+0xd3..+0xf3`)
+/// - `stek_master_seed` (`+0xf3`, 33 B: tag `+0xf3`, payload `+0xf4..+0x114`)
+/// - (4 B alignment pad `+0x114..+0x118`)
+/// - `stek_epoch` (`+0x118`, 8 B public current 6h epoch `floor(unix_secs / 21_600)`)
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct LongTermKeyVault {
@@ -33,9 +85,55 @@ pub struct LongTermKeyVault {
     origin_verify_token: Option<Secret<[u8; 64]>>,
     ticket_key: Option<Secret<[u8; 32]>>,
     prev_ticket_key: Option<Secret<[u8; 32]>>,
+    stek_master_seed: Option<Secret<[u8; 32]>>,
+    stek_epoch: u64,
 }
 
 impl LongTermKeyVault {
+    pub open spec fn wf(&self) -> bool {
+        true
+    }
+
+    pub closed spec fn spec_stek_master_seed(&self) -> Option<Seq<u8>> {
+        match self.stek_master_seed {
+            Some(s) => Some(s.view()@),
+            None => None,
+        }
+    }
+
+    pub closed spec fn spec_stek_epoch(&self) -> u64 {
+        self.stek_epoch
+    }
+
+    pub closed spec fn spec_ticket_key(&self) -> Option<Seq<u8>> {
+        match self.ticket_key {
+            Some(k) => Some(k.view()@),
+            None => None,
+        }
+    }
+
+    pub closed spec fn spec_prev_ticket_key(&self) -> Option<Seq<u8>> {
+        match self.prev_ticket_key {
+            Some(k) => Some(k.view()@),
+            None => None,
+        }
+    }
+
+    pub closed spec fn spec_x25519_priv(&self) -> [u8; 32] {
+        self.x25519_priv.0
+    }
+
+    pub closed spec fn spec_mlkem_encaps_m(&self) -> [u8; 32] {
+        self.mlkem_encaps_m.0
+    }
+
+    pub closed spec fn spec_origin_verify_token(&self) -> Option<[u8; 64]> {
+        match self.origin_verify_token {
+            Some(t) => Some(t.0),
+            None => None,
+        }
+    }
+
     #[inline(always)]
     pub const fn new(cert_priv: Secret<[u8; 48]>, x25519_priv: Secret<[u8; 32]>) -> Self {
         LongTermKeyVault {
@@ -45,6 +143,8 @@ impl LongTermKeyVault {
             origin_verify_token: None,
             ticket_key: None,
             prev_ticket_key: None,
+            stek_master_seed: None,
+            stek_epoch: 0,
         }
     }
 
@@ -57,6 +157,8 @@ impl LongTermKeyVault {
             origin_verify_token: None,
             ticket_key: None,
             prev_ticket_key: None,
+            stek_master_seed: None,
+            stek_epoch: 0,
         }
     }
 
@@ -136,13 +238,115 @@ impl LongTermKeyVault {
     }
 
     #[inline(always)]
-    pub fn zeroize(&mut self) {
+    pub fn stek_epoch(&self) -> (e: u64)
+        ensures
+            e == self.spec_stek_epoch(),
+    {
+        self.stek_epoch
+    }
+
+    #[inline(always)]
+    pub fn has_stek_master_seed(&self) -> (b: bool)
+        ensures
+            b == self.spec_stek_master_seed().is_some(),
+    {
+        self.stek_master_seed.is_some()
+    }
+
+    #[inline(always)]
+    pub fn set_stek_master_seed(&mut self, seed: Secret<[u8; 32]>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_stek_master_seed() == Some(seed.view()@),
+            final(self).spec_stek_epoch() == 0,
+            final(self).spec_ticket_key().is_none(),
+            final(self).spec_prev_ticket_key().is_none(),
+            final(self).spec_cert_priv() == old(self).spec_cert_priv(),
+            final(self).spec_x25519_priv() == old(self).spec_x25519_priv(),
+            final(self).spec_mlkem_encaps_m() == old(self).spec_mlkem_encaps_m(),
+            final(self).spec_origin_verify_token() == old(self).spec_origin_verify_token(),
+    {
+        zeroize_opt_secret_32(&mut self.stek_master_seed);
+        zeroize_opt_secret_32(&mut self.ticket_key);
+        zeroize_opt_secret_32(&mut self.prev_ticket_key);
+        self.stek_master_seed = Some(seed);
+        self.stek_epoch = 0;
+    }
+
+    /// Deterministically derive the current (and previous when `epoch > 0`) 6-hour epoch STEK
+    /// from `stek_master_seed` using `HKDF-Expand-Label(seed, "uws stek v1", be64(epoch), 32)`.
+    ///
+    /// No-op when `stek_master_seed` is `None`. Zeroizes all stack temporaries before returning.
+    #[inline(never)]
+    pub fn sync_epoch_stek(&mut self, epoch: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            old(self).spec_stek_master_seed().is_some() ==> (
+                final(self).spec_ticket_key()
+                    == Some(spec_epoch_stek(old(self).spec_stek_master_seed().unwrap(), epoch))
+                && (epoch > 0 ==> final(self).spec_prev_ticket_key()
+                    == Some(spec_epoch_stek(
+                        old(self).spec_stek_master_seed().unwrap(),
+                        (epoch - 1) as u64,
+                    )))
+                && (epoch == 0 ==> final(self).spec_prev_ticket_key().is_none())
+                && final(self).spec_stek_epoch() == epoch
+                && final(self).spec_stek_master_seed() == old(self).spec_stek_master_seed()
+                && final(self).spec_cert_priv() == old(self).spec_cert_priv()
+                && final(self).spec_x25519_priv() == old(self).spec_x25519_priv()
+                && final(self).spec_mlkem_encaps_m() == old(self).spec_mlkem_encaps_m()
+                && final(self).spec_origin_verify_token() == old(self).spec_origin_verify_token()
+            ),
+            old(self).spec_stek_master_seed().is_none() ==> *final(self) == *old(self),
+    {
+        let mut seed_copy = match self.stek_master_seed {
+            Some(s) => s.into_inner(),
+            None => return,
+        };
+        let label = b"uws stek v1";
+        let cur_ctx = u64_to_be_bytes(epoch);
+        let mut cur_tk = [0u8; 32];
+        hkdf_expand_label(&seed_copy, label, &cur_ctx, &mut cur_tk);
+
+        let mut prev_tk = [0u8; 32];
+        if epoch > 0 {
+            let prev_ctx = u64_to_be_bytes(epoch - 1);
+            hkdf_expand_label(&seed_copy, label, &prev_ctx, &mut prev_tk);
+        }
+
+        zeroize_opt_secret_32(&mut self.ticket_key);
+        zeroize_opt_secret_32(&mut self.prev_ticket_key);
+        self.ticket_key = Some(Secret::new(cur_tk));
+        if epoch > 0 {
+            self.prev_ticket_key = Some(Secret::new(prev_tk));
+        } else {
+            self.prev_ticket_key = None;
+        }
+        self.stek_epoch = epoch;
+
+        zeroize_32(&mut cur_tk);
+        zeroize_32(&mut prev_tk);
+        zeroize_32(&mut seed_copy);
+    }
+
+    #[inline(always)]
+    pub fn zeroize(&mut self)
+        ensures
+            final(self).spec_stek_master_seed().is_none(),
+            final(self).spec_stek_epoch() == 0,
+    {
         zeroize_secret_48(&mut self.cert_priv);
         zeroize_secret_32(&mut self.x25519_priv);
         zeroize_secret_32(&mut self.mlkem_encaps_m);
         zeroize_opt_secret_64(&mut self.origin_verify_token);
         zeroize_opt_secret_32(&mut self.ticket_key);
         zeroize_opt_secret_32(&mut self.prev_ticket_key);
+        zeroize_opt_secret_32(&mut self.stek_master_seed);
+        self.stek_epoch = 0;
     }
 
     #[inline(always)]
@@ -499,6 +703,15 @@ impl LongTermKeyVault {
             None => None,
         }
     }
+
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn test_stek_master_seed(&self) -> Option<[u8; 32]> {
+        match self.stek_master_seed {
+            Some(s) => Some(s.into_inner()),
+            None => None,
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -512,12 +725,14 @@ impl SessionKeyVault {
 
 const _: () = {
     use core::mem::{offset_of, size_of};
-    assert!(size_of::<LongTermKeyVault>() == 243);
+    assert!(size_of::<LongTermKeyVault>() == 288);
     assert!(offset_of!(LongTermKeyVault, x25519_priv) == 0x00);
     assert!(offset_of!(LongTermKeyVault, mlkem_encaps_m) == 0x20);
     assert!(offset_of!(LongTermKeyVault, cert_priv) == 0x40);
     assert!(offset_of!(LongTermKeyVault, origin_verify_token) == 0x70);
     assert!(offset_of!(LongTermKeyVault, ticket_key) == 0xb1);
     assert!(offset_of!(LongTermKeyVault, prev_ticket_key) == 0xd2);
+    assert!(offset_of!(LongTermKeyVault, stek_master_seed) == 0xf3);
+    assert!(offset_of!(LongTermKeyVault, stek_epoch) == 0x118);
     assert!(size_of::<SessionKeyVault>() == 0x140);
 };

@@ -61,7 +61,7 @@ fn m3_policy_positive_real_kernel() {
     enforce_secrecy_policy_gate(&pe, &symbols, &layout, &rps).expect("M3-B gate should pass");
     print_secrecy_policy_tables(&pe, &symbols, &layout, &rps).expect("print_secrecy_policy_tables");
 
-    assert_eq!(M3_SECRET_FIELDS.len(), 17);
+    assert_eq!(M3_SECRET_FIELDS.len(), 18);
     assert_eq!(M3_SINK_REGIONS.len(), 3);
     assert_eq!(rps.len(), 27);
     assert!(

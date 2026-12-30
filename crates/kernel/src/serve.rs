@@ -176,10 +176,10 @@ const _: () = {
     assert!(size_of::<HttpFramingDesc>() == 552);
 
     // 2. `LIVE_TLS_CFG` (`MaybeUninit<TlsServerConfig>`)
-    assert!(size_of::<TlsServerConfig>() == 0x1920);
-    assert!(size_of::<MaybeUninit<TlsServerConfig>>() == 0x1920);
+    assert!(size_of::<TlsServerConfig>() == 0x1950);
+    assert!(size_of::<MaybeUninit<TlsServerConfig>>() == 0x1950);
     assert!(offset_of!(TlsServerConfig, vault) == 0x1828);
-    assert!(size_of::<uws_tls::LongTermKeyVault>() == 243);
+    assert!(size_of::<uws_tls::LongTermKeyVault>() == 288);
     assert!(size_of::<uws_tls::SessionKeyVault>() == 0x140);
     assert!(size_of::<Option<uws_tls::Secret<[u8; 64]>>>() == 65);
     assert!(align_of::<Option<uws_tls::Secret<[u8; 64]>>>() == 1);
@@ -351,16 +351,15 @@ fn scrub_live_tls_slots_before_serve(nic: &VirtioNet, tls_cfg: &mut TlsServerCon
         net.last_https_status = 0;
         LAST_TLS_HANDSHAKES_STARTED.store(net.tls_handshakes_started, Ordering::Relaxed);
     }
-    let seq = EPHEMERAL_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut fresh_stek = arch::hardware_entropy_32(b"uws-tckt", &nic.mac, seq);
-    tls_cfg
-        .vault
-        .set_ticket_key(Some(uws_tls::Secret::new(fresh_stek)));
-    arch::zeroize_bytes(&mut fresh_stek);
     // Bulk-scrub the entire 256-slot DMA RX pool once at the `boot_phase -> serve_loop` handoff.
     VirtioNet::scrub_rx_buffers();
     // Reseed the steady-state DRBG from fresh hardware entropy entering `serve_loop`.
     drbg_reseed_from_hw(&nic.mac);
+    let mut stek_seed = drbg_secret_32(b"uws-stek", &nic.mac);
+    tls_cfg.set_stek_master_seed(uws_tls::Secret::new(stek_seed));
+    arch::zeroize_bytes(&mut stek_seed);
+    let now_unix = arch::unix_time_secs();
+    tls_cfg.sync_epoch_stek(now_unix / 21_600);
     compiler_fence(Ordering::SeqCst);
 }
 
@@ -776,14 +775,6 @@ fn read_utc_and_update_syn_epoch(net: &mut NetState) -> u64 {
     now_unix
 }
 
-#[inline(never)]
-fn rotate_session_ticket_key(nic: &VirtioNet, tls_cfg: &mut TlsServerConfig) {
-    let mut next_tk = drbg_secret_32(b"uws-tckt", &nic.mac);
-    tls_cfg.rotate_ticket_key(next_tk);
-    arch::zeroize_bytes(&mut next_tk);
-    println!("uws: rotated stateless TLS 1.3 session-ticket key (6h schedule)");
-}
-
 const FLAG_SENT_GATEWAY_PING: u64 = 1 << 2;
 const FLAG_LOGGED_GATEWAY_PONG: u64 = 1 << 3;
 
@@ -820,17 +811,12 @@ fn serve_loop_step_ping(
 }
 
 #[inline(never)]
-fn serve_loop_step_stek(
-    nic: &VirtioNet,
-    tls_cfg: &mut TlsServerConfig,
-    now_unix: u64,
-    last_stek_rot_unix: u64,
-) -> u64 {
-    if now_unix.saturating_sub(last_stek_rot_unix) >= 21_600 {
-        rotate_session_ticket_key(nic, tls_cfg);
-        return now_unix;
+fn serve_loop_step_stek(tls_cfg: &mut TlsServerConfig, now_unix: u64) {
+    let epoch = now_unix / 21_600;
+    if epoch != tls_cfg.vault.stek_epoch() {
+        tls_cfg.sync_epoch_stek(epoch);
+        println!("uws: rotated stateless TLS 1.3 session-ticket key (6h epoch)");
     }
-    last_stek_rot_unix
 }
 
 #[inline(never)]
@@ -1041,7 +1027,6 @@ extern "C" fn serve_loop(
     let mut outer_iters: u64 = 0;
     let now_u = arch::unix_time_secs();
     let mut last_hb_unix: u64 = now_u;
-    let mut last_stek_rot_unix: u64 = now_u;
     let mut last_retransmit_unix: u64 = now_u;
     let mut last_dhcp_bound_unix: u64 = now_u;
     let mut last_dhcp_renew_tx_unix: u64 = 0;
@@ -1074,8 +1059,7 @@ extern "C" fn serve_loop(
                 } else if !got_any && ticks.is_multiple_of(500) {
                     last_retransmit_unix = now_unix;
                 }
-                last_stek_rot_unix =
-                    serve_loop_step_stek(nic, tls_cfg, now_unix, last_stek_rot_unix);
+                serve_loop_step_stek(tls_cfg, now_unix);
                 serve_loop_step_dhcp(
                     nic,
                     net,
