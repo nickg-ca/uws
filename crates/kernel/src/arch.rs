@@ -978,6 +978,7 @@ const LAPIC_EOI: usize = 0x0b0;
 const LAPIC_SVR: usize = 0x0f0;
 const LAPIC_ISR_30_3F: usize = 0x110;
 const LAPIC_ICR_LOW: usize = 0x300;
+const LAPIC_ICR_HIGH: usize = 0x310;
 const LAPIC_LVT_TIMER: usize = 0x320;
 const LAPIC_TIMER_INIT_CNT: usize = 0x380;
 const LAPIC_TIMER_CUR_CNT: usize = 0x390;
@@ -1016,6 +1017,115 @@ pub fn lapic_send_nmi_all_excl_self_and_wait() {
     for _ in 0..200_000 {
         pause();
     }
+}
+
+/// Read the current `CR4` register value (boot-only helper for matching BSP `CR4` on APs).
+pub fn read_cr4() -> u64 {
+    let val: u64;
+    // SAFETY: ring 0 read of architectural `CR4`.
+    unsafe { asm!("mov {0}, cr4", out(reg) val, options(nomem, nostack, preserves_flags)) };
+    val
+}
+
+/// Reload `CR3` with its current value (`mov rax, cr3; mov cr3, rax`) to flush all non-global
+/// TLB entries on the executing core.
+pub fn reload_cr3() {
+    // SAFETY: ring 0 TLB flush; current `CR3` is valid and active.
+    unsafe {
+        asm!(
+            "mov {tmp}, cr3",
+            "mov cr3, {tmp}",
+            tmp = out(reg) _,
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+fn lapic_wait_icr_idle() {
+    for _ in 0..1_000_000u32 {
+        if (lapic_read(LAPIC_ICR_LOW) & (1 << 12)) == 0 {
+            return;
+        }
+        pause();
+    }
+}
+
+/// Send an INIT IPI (assert) to target Local APIC `apic_id` (boot-only).
+pub fn lapic_send_init_ipi(apic_id: u32) {
+    lapic_wait_icr_idle();
+    lapic_write(LAPIC_ICR_HIGH, (apic_id & 0xff) << 24);
+    lapic_write(LAPIC_ICR_LOW, 0x0000_4500); // INIT, Level=Assert, Physical dest
+    lapic_wait_icr_idle();
+}
+
+/// Send a Startup IPI (SIPI) with 4 KiB page vector `vector` (`trampoline_pa >> 12`) to
+/// target Local APIC `apic_id` (boot-only).
+pub fn lapic_send_sipi(apic_id: u32, vector: u8) {
+    lapic_wait_icr_idle();
+    lapic_write(LAPIC_ICR_HIGH, (apic_id & 0xff) << 24);
+    lapic_write(LAPIC_ICR_LOW, 0x0000_4600 | (vector as u32));
+    lapic_wait_icr_idle();
+}
+
+/// Delay for approximately `us` microseconds using PIT channel 2 mode 0 one-shot (boot-only).
+pub fn delay_us_pit(mut us: u32) {
+    while us > 0 {
+        let chunk = us.min(10_000);
+        // 1_193_182 Hz ~= 1.193182 ticks/us.
+        let ticks = (((chunk as u64) * 1_193_182) / 1_000_000).clamp(1, 65_535) as u16;
+        let gate = (inb(0x61) & !0x02) | 0x01;
+        outb(0x61, gate & !0x01); // reset gate low
+        outb(0x61, gate); // gate high
+        outb(0x43, 0xb0); // ch2, lobyte/hibyte, mode 0
+        outb(0x42, (ticks & 0xff) as u8);
+        outb(0x42, (ticks >> 8) as u8);
+        let mut spins: u32 = 0;
+        while (inb(0x61) & 0x20) == 0 {
+            spins += 1;
+            if spins >= 50_000_000 {
+                break;
+            }
+            pause();
+        }
+        us -= chunk;
+    }
+}
+
+/// Initialize an Application Processor's private GDT, 64-bit TSS (`IST1 = DF_STACK`),
+/// and IDT (exception gates `0..31` with `IST1` on `#NMI`/`#DF`/`#PF`, plus Priority-Class-3
+/// LAPIC vectors `0x30..=0x32` -> `uws_lapic_noop_isr`) (boot-only).
+pub fn init_ap_gdt_tss_idt() {
+    init_gdt_tss_and_exceptions();
+    let eoi = uws_irq_eoi_isr as *const () as usize;
+    let lapic_noop = uws_lapic_noop_isr as *const () as usize;
+    // SAFETY: AP boot with interrupts disabled (`cli`); updates AP's private `IDT`.
+    unsafe {
+        let idt = &mut *addr_of_mut!(IDT);
+        for i in 0x20..0x30 {
+            idt.0[i] = IdtEntry::gate(eoi, KERNEL_CS, 0);
+        }
+        idt.0[0x30] = IdtEntry::gate(lapic_noop, KERNEL_CS, 0);
+        idt.0[0x31] = IdtEntry::gate(lapic_noop, KERNEL_CS, 0);
+        idt.0[0x32] = IdtEntry::gate(lapic_noop, KERNEL_CS, 0);
+        let desc = DescriptorTablePtr {
+            limit: (size_of::<Idt>() - 1) as u16,
+            base: addr_of!(IDT) as u64,
+        };
+        asm!("lidt [{0}]", in(reg) &desc, options(readonly, nostack, preserves_flags));
+    }
+}
+
+/// Initialize an AP's Local APIC (`SVR = 0x1FF`, `TPR = 0`) and start its 1000 Hz periodic
+/// timer using the calibrated `ticks_per_ms` read from `BOOT_SEED_BASE` (boot-only).
+pub fn init_ap_lapic_timer(ticks_per_ms: u32) {
+    lapic_write(LAPIC_SVR, 0x1ff);
+    lapic_write(LAPIC_TPR, 0);
+    if ticks_per_ms > 0 {
+        lapic_write(LAPIC_TIMER_DIV, 0x03); // divide by 16
+        lapic_write(LAPIC_LVT_TIMER, 0x2_0030); // periodic, unmasked, vector 0x30
+        lapic_write(LAPIC_TIMER_INIT_CNT, ticks_per_ms);
+    }
+    LAPIC_ACTIVE.store(true, Ordering::Relaxed);
 }
 
 global_asm!(

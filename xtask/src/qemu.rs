@@ -64,11 +64,21 @@ pub(crate) fn assert_qemu_selftest_markers(
 }
 
 pub(crate) fn qemu(opts: &Opts) -> Result {
+    let smp = opts.smp.unwrap_or(1);
     let disk_raw = image(opts, opts.test)?;
     let virtio_dev = if opts.legacy_virtio {
-        "virtio-net-pci,netdev=n0,disable-modern=on"
+        if smp > 1 {
+            format!(
+                "virtio-net-pci,netdev=n0,disable-modern=on,mq=on,vectors={}",
+                2 * smp + 2
+            )
+        } else {
+            "virtio-net-pci,netdev=n0,disable-modern=on".to_string()
+        }
+    } else if smp > 1 {
+        format!("virtio-net-pci,netdev=n0,mq=on,vectors={}", 2 * smp + 2)
     } else {
-        "virtio-net-pci,netdev=n0"
+        "virtio-net-pci,netdev=n0".to_string()
     };
     let cpu_model = if opts.scalar_cpu {
         "qemu64,+rdrand,+rdseed,+smep,+smap"
@@ -76,11 +86,12 @@ pub(crate) fn qemu(opts: &Opts) -> Result {
         "Broadwell,+rdrand,+rdseed,+smep,+smap"
     };
     if !opts.test {
-        let mut c = qemu_base_command_with_cpu_and_net_device(
+        let mut c = qemu_base_command_with_smp_cpu_and_net_device(
             &disk_raw,
+            smp,
             cpu_model,
             "user,id=n0,hostfwd=tcp:127.0.0.1:18080-:80,hostfwd=tcp:127.0.0.1:18443-:443",
-            virtio_dev,
+            &virtio_dev,
         )?;
         eprintln!("xtask: $ {}", format_command_redacted(&c));
         let status = c.status().map_err(|e| e.to_string())?;
@@ -92,20 +103,52 @@ pub(crate) fn qemu(opts: &Opts) -> Result {
 
     let (log, expected_marker, pass_msg) = if opts.legacy_virtio {
         (
-            build_dir().join("qemu-legacy.log"),
+            build_dir().join(if smp > 1 {
+                format!("qemu-legacy-smp{smp}.log")
+            } else {
+                "qemu-legacy.log".to_string()
+            }),
             "initialized (legacy I/O",
-            "xtask: QEMU legacy virtio-net boot test passed",
+            if smp > 1 {
+                format!("xtask: QEMU legacy virtio-net SMP={smp} boot test passed")
+            } else {
+                "xtask: QEMU legacy virtio-net boot test passed".to_string()
+            },
         )
     } else {
         (
-            build_dir().join("qemu.log"),
+            build_dir().join(if smp > 1 {
+                format!("qemu-smp{smp}.log")
+            } else {
+                "qemu.log".to_string()
+            }),
             "initialized (modern MMIO",
-            "xtask: QEMU boot test passed",
+            if smp > 1 {
+                format!("xtask: QEMU SMP={smp} boot test passed")
+            } else {
+                "xtask: QEMU boot test passed".to_string()
+            },
         )
     };
     let kernel_output =
-        run_qemu_test_disk_with_cpu_and_device(&disk_raw, cpu_model, &log, virtio_dev)?;
+        run_qemu_test_disk_with_smp_cpu_and_device(&disk_raw, smp, cpu_model, &log, &virtio_dev)?;
     assert_qemu_selftest_markers(&kernel_output, expected_marker, &log)?;
+    let expected_smp_marker = if smp == 1 {
+        "uws: SMP: 1 core online".to_string()
+    } else {
+        format!("uws: SMP: {smp} cores online")
+    };
+    for marker in [
+        expected_smp_marker.as_str(),
+        "CR3 isolation verified, ARENA locked R--",
+    ] {
+        if !kernel_output.contains(marker) {
+            return Err(format!(
+                "QEMU SMP={smp} boot test missing expected serial marker `{marker}`; full log in {}",
+                log.display()
+            ));
+        }
+    }
     eprint!("{kernel_output}");
     eprintln!("{pass_msg}");
     Ok(())
@@ -134,19 +177,33 @@ pub(crate) fn qemu_base_command_with_cpu_and_net_device(
     netdev: &str,
     virtio_net_device: &str,
 ) -> Result<Command> {
+    qemu_base_command_with_smp_cpu_and_net_device(disk_raw, 1, cpu_model, netdev, virtio_net_device)
+}
+
+pub(crate) fn qemu_base_command_with_smp_cpu_and_net_device(
+    disk_raw: &Path,
+    smp: usize,
+    cpu_model: &str,
+    netdev: &str,
+    virtio_net_device: &str,
+) -> Result<Command> {
     let ovmf = find_ovmf()?;
+    let mem_arg = if smp > 2 { "512M" } else { "256M" };
     let mut c = Command::new("qemu-system-x86_64");
     c.args([
-        "-machine", "q35", "-cpu", cpu_model, "-m", "256M", "-display", "none", "-serial", "stdio",
-    ])
-    .args(["-no-reboot"])
-    .args(["-netdev", netdev, "-device", virtio_net_device])
-    .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
-    .arg("-drive")
-    .arg(format!(
-        "if=pflash,format=raw,readonly=on,file={}",
-        ovmf.display()
-    ));
+        "-machine", "q35", "-cpu", cpu_model, "-m", mem_arg, "-display", "none", "-serial", "stdio",
+    ]);
+    if smp > 1 {
+        c.args(["-smp", &smp.to_string()]);
+    }
+    c.args(["-no-reboot"])
+        .args(["-netdev", netdev, "-device", virtio_net_device])
+        .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
+        .arg("-drive")
+        .arg(format!(
+            "if=pflash,format=raw,readonly=on,file={}",
+            ovmf.display()
+        ));
     if let Some(vars) = ovmf_vars(&ovmf) {
         let copy = disk_raw.with_extension("ovmf-vars.fd");
         fs::copy(&vars, &copy).map_err(|e| format!("copy {}: {e}", vars.display()))?;
@@ -163,22 +220,25 @@ pub(crate) fn run_qemu_test_disk_with_device(
     log: &Path,
     virtio_net_device: &str,
 ) -> Result<String> {
-    run_qemu_test_disk_with_cpu_and_device(
+    run_qemu_test_disk_with_smp_cpu_and_device(
         disk_raw,
+        1,
         "Broadwell,+rdrand,+rdseed,+smep,+smap",
         log,
         virtio_net_device,
     )
 }
 
-pub(crate) fn run_qemu_test_disk_with_cpu_and_device(
+pub(crate) fn run_qemu_test_disk_with_smp_cpu_and_device(
     disk_raw: &Path,
+    smp: usize,
     cpu_model: &str,
     log: &Path,
     virtio_net_device: &str,
 ) -> Result<String> {
-    let mut c = qemu_base_command_with_cpu_and_net_device(
+    let mut c = qemu_base_command_with_smp_cpu_and_net_device(
         disk_raw,
+        smp,
         cpu_model,
         "user,id=n0",
         virtio_net_device,

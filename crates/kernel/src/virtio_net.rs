@@ -72,7 +72,7 @@ struct VirtqUsedElem {
 #[repr(C, align(4096))]
 struct QueueMem([u8; QUEUE_MEM_BYTES]);
 
-#[repr(C, align(64))]
+#[repr(C, align(4096))]
 struct PacketBuffers {
     rx: [[u8; BUF_CAPACITY]; NUM_RX_BUFFERS],
     tx: [[u8; TX_BUF_CAPACITY]; NUM_TX_BUFFERS],
@@ -333,7 +333,7 @@ pub struct VirtioNet {
     event_idx_enabled: u8,
     _pad_93: u8,
     tx_last_notified: u16,
-    _pad_96: [u8; 2],
+    queue_pair_idx: u16,
     tx_in_use: [u8; NUM_TX_BUFFERS],
     // --- Boot-only / MQ / MSI-X metadata (never touched in `serve_loop`) ---
     ctrlq: QueueState,
@@ -495,6 +495,118 @@ impl VirtioNet {
     #[inline]
     pub fn mq_negotiated(&self) -> bool {
         self.mq_negotiated
+    }
+
+    /// Return `true` iff this device uses Modern Virtio 1.0 MMIO transport.
+    #[inline]
+    pub fn is_modern(&self) -> bool {
+        self.transport.is_modern
+    }
+
+    /// Return the physical address of the `.rdata` `LEGACY_DUMMY_ISR` 4 KiB page.
+    #[inline]
+    pub fn legacy_dummy_isr_pa() -> u64 {
+        addr_of!(LEGACY_DUMMY_ISR) as u64
+    }
+
+    /// Return the fixed VMAs of the 4 DMA buffer regions in `.bss`.
+    #[inline]
+    pub fn dma_vmas() -> (u64, u64, u64, u64) {
+        // SAFETY: taking raw addresses of static `.bss` DMA regions (no reference created).
+        unsafe {
+            (
+                addr_of!(RX_QUEUE_MEM) as u64,
+                addr_of!(TX_QUEUE_MEM) as u64,
+                addr_of!(BUFFERS.rx) as u64,
+                addr_of!(BUFFERS.tx) as u64,
+            )
+        }
+    }
+
+    /// Boot-only helper for S1.6: patch a cloned `VirtioNet` handle for an AP owning hardware
+    /// Virtio-MQ queue pair `cfg.pair_idx` (`>= 1`).
+    pub fn apply_ap_queue_config(&mut self, cfg: &ApQueueConfig) {
+        self.transport.rx_notify_off = cfg.rx_notify_off;
+        self.transport.tx_notify_off = cfg.tx_notify_off;
+        self.transport.notify_base = uws_mmu::MMIO_NOTIFY_BASE;
+        self.transport.isr_base = uws_mmu::MMIO_ISR_BASE;
+        self.transport.rx_dma_phys = cfg.rx_dma_phys;
+        self.transport.tx_dma_phys = cfg.tx_dma_phys;
+        self.rxq = QueueState {
+            base: addr_of!(RX_QUEUE_MEM) as usize,
+            size: cfg.rx_q_size,
+            avail_off: cfg.rx_avail_off,
+            used_off: cfg.rx_used_off,
+            last_used_idx: 0,
+            next_avail_idx: 0,
+        };
+        self.txq = QueueState {
+            base: addr_of!(TX_QUEUE_MEM) as usize,
+            size: cfg.tx_q_size,
+            avail_off: cfg.tx_avail_off,
+            used_off: cfg.tx_used_off,
+            last_used_idx: 0,
+            next_avail_idx: 0,
+        };
+        self.tx_next_slot = 0;
+        self.tx_in_flight = 0;
+        self.rx_notify_pending = 0;
+        self.tx_notify_pending = 0;
+        self.tx_last_notified = 0;
+        self.queue_pair_idx = cfg.pair_idx;
+        self.tx_in_use = [0; NUM_TX_BUFFERS];
+        self.ctrlq = QueueState::empty();
+        self.ctrlq_ready = false;
+        self.active_pairs = 1; // signals AP owns a live hardware MQ pair
+    }
+
+    /// Boot-only helper for S1.6: configure a cloned `VirtioNet` handle for an online AP
+    /// running on a single-queue NIC (`c >= active_pairs`), backed by private zeroed rings and
+    /// private dummy notify/ISR pages so it never touches Core 0's NIC or I/O ports while
+    /// satisfying every M2/M3 `LIVE_NIC` `RegionValInv`.
+    pub fn configure_idle_ap(&mut self, rx_dma_phys: u64, tx_dma_phys: u64) {
+        self.transport.is_modern = true;
+        self.transport.chain_hdr = false;
+        self.transport.io_base = 0;
+        self.transport.rx_notify_off = 0;
+        self.transport.tx_notify_off = 0;
+        self.transport.notify_mult = 0;
+        self.transport.isr_off = 0;
+        self.transport.notify_base = uws_mmu::MMIO_NOTIFY_BASE;
+        self.transport.isr_base = uws_mmu::MMIO_ISR_BASE;
+        self.transport.rx_dma_phys = rx_dma_phys;
+        self.transport.tx_dma_phys = tx_dma_phys;
+        let rxq = QueueState::from_mem(addr_of!(RX_QUEUE_MEM) as usize, MODERN_QUEUE_CAP)
+            .unwrap_or_else(QueueState::empty);
+        let txq = QueueState::from_mem(addr_of!(TX_QUEUE_MEM) as usize, MODERN_QUEUE_CAP)
+            .unwrap_or_else(QueueState::empty);
+        self.rxq = rxq;
+        self.txq = txq;
+        self.tx_next_slot = 0;
+        self.tx_in_flight = 0;
+        self.rx_notify_pending = 0;
+        self.tx_notify_pending = 0;
+        self.event_idx_enabled = 0;
+        self.tx_last_notified = 0;
+        self.queue_pair_idx = 0;
+        self.tx_in_use = [0; NUM_TX_BUFFERS];
+        self.ctrlq = QueueState::empty();
+        self.ctrlq_ready = false;
+        self.active_pairs = 0; // signals AP has no hardware MQ pair (idle/helper AP)
+    }
+
+    /// Return `true` iff this AP's `VirtioNet` owns an active hardware Virtio-MQ queue pair.
+    #[inline]
+    pub fn is_active_mq_ap(&self) -> bool {
+        self.queue_pair_idx > 0 && self.active_pairs > 0
+    }
+
+    /// Boot-only AP helper: populate this AP's hardware RX descriptor ring before Core 0
+    /// activates `active_pairs` via `VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET`.
+    pub fn populate_ap_rx_ring(&mut self) {
+        if self.is_active_mq_ap() {
+            self.populate_rx_ring();
+        }
     }
 
     /// Return the Virtio control virtqueue index (`2 * raw_max_virtqueue_pairs` when MQ is
@@ -750,7 +862,7 @@ impl VirtioNet {
             event_idx_enabled,
             _pad_93: 0,
             tx_last_notified: 0,
-            _pad_96: [0; 2],
+            queue_pair_idx: 0,
             tx_in_use: [0; NUM_TX_BUFFERS],
             ctrlq,
             common_cfg: 0,
@@ -1102,7 +1214,7 @@ impl VirtioNet {
             event_idx_enabled,
             _pad_93: 0,
             tx_last_notified: 0,
-            _pad_96: [0; 2],
+            queue_pair_idx: 0,
             tx_in_use: [0; NUM_TX_BUFFERS],
             ctrlq,
             common_cfg: common,
@@ -1173,8 +1285,9 @@ impl VirtioNet {
     }
 
     fn notify_queue(&self, q_idx: u16) {
+        let hw_q_idx = self.queue_pair_idx.wrapping_mul(2).wrapping_add(q_idx & 1);
         if !self.transport.is_modern {
-            outw(self.transport.io_base + 0x10, q_idx);
+            outw(self.transport.io_base + 0x10, hw_q_idx);
         } else {
             let (page_base, off) = if (q_idx & 1) == 0 {
                 (
@@ -1188,7 +1301,7 @@ impl VirtioNet {
                 )
             };
             if off <= uws_mmu::PAGE_SIZE - 2 {
-                mmio_write_u16(page_base + off, q_idx);
+                mmio_write_u16(page_base + off, hw_q_idx);
             }
         }
     }

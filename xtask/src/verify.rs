@@ -78,6 +78,7 @@ fn verify_inner(skip_verus: bool, skip_m2: bool, skip_m3: bool) -> Result {
             only: None,
             iters: None,
             seed: None,
+            smp: None,
         },
         false,
         false,
@@ -129,91 +130,134 @@ pub(crate) fn verify_safety_binary(efi_path: &Path, map_path: &Path, verbose: bo
         efi_path.display(),
     );
     let trampoline_ret_rip = fault_handoff::resolve_post_ebs_trampoline_ret_rip(&pe, &symbols)?;
-    let (summary, scrub_stats, exc_summary, panic_summary, stage_summary, tramp_summary, post_ms) =
-        thread::Builder::new()
-            .name("xtask-verify-m2".into())
-            .stack_size(128 * 1024 * 1024)
-            .spawn(move || -> Result<_> {
-                let t_post = Instant::now();
-                let (scrub_stats, exc_summary, panic_summary, stage_summary) =
-                    thread::scope(|s| -> Result<_> {
-                        let pe_ref = &pe;
-                        let syms_ref = &symbols;
-                        let h_scrub = thread::Builder::new()
-                            .name("m2-post-scrub".into())
-                            .stack_size(64 * 1024 * 1024)
-                            .spawn_scoped(s, move || {
-                                fault_handoff::verify_scrub_live_secrets_zeroization(
-                                    pe_ref, syms_ref,
-                                )
-                            })
-                            .map_err(|e| format!("spawn m2-post-scrub: {e}"))?;
-                        let h_exc = thread::Builder::new()
-                            .name("m2-post-exc".into())
-                            .stack_size(64 * 1024 * 1024)
-                            .spawn_scoped(s, move || {
-                                fault_handoff::verify_cpu_exception_handler_m2(pe_ref, syms_ref)
-                            })
-                            .map_err(|e| format!("spawn m2-post-exc: {e}"))?;
-                        let h_panic = thread::Builder::new()
-                            .name("m2-post-panic".into())
-                            .stack_size(64 * 1024 * 1024)
-                            .spawn_scoped(s, move || {
-                                fault_handoff::verify_panic_claim_and_scrub(pe_ref, syms_ref)
-                            })
-                            .map_err(|e| format!("spawn m2-post-panic: {e}"))?;
-                        let h_stage = thread::Builder::new()
-                            .name("m2-post-stage".into())
-                            .stack_size(64 * 1024 * 1024)
-                            .spawn_scoped(s, move || {
-                                fault_handoff::verify_post_ebs_stage_handoff(pe_ref, syms_ref)
-                            })
-                            .map_err(|e| format!("spawn m2-post-stage: {e}"))?;
-                        let scrub = h_scrub
-                            .join()
-                            .map_err(|_| "m2-post-scrub panicked".to_string())??;
-                        let exc = h_exc
-                            .join()
-                            .map_err(|_| "m2-post-exc panicked".to_string())??;
-                        let panic = h_panic
-                            .join()
-                            .map_err(|_| "m2-post-panic panicked".to_string())??;
-                        let stage = h_stage
-                            .join()
-                            .map_err(|_| "m2-post-stage panicked".to_string())??;
-                        Ok((scrub, exc, panic, stage))
-                    })?;
-                let post_ms = t_post.elapsed().as_millis();
-                let (summary, layout, funcs, irq_cert_idx) =
-                    boundaries::verify_safety_compositional_on_pe_opts_with_bundle(
-                        &pe,
-                        &symbols,
-                        trampoline_ret_rip,
-                        boundaries::DEFAULT_MODULE_DEADLINE_SECS,
-                        verbose,
-                    )?;
-                let t_tramp = Instant::now();
-                let tramp_summary = fault_handoff::verify_post_ebs_enter_trampoline_m2(
+    let enter_sl_ret_rip =
+        fault_handoff::resolve_enter_serve_loop_trampoline_ret_rip(&pe, &symbols)?;
+    let ap_enter_sl_ret_rip =
+        fault_handoff::resolve_ap_enter_serve_loop_trampoline_ret_rip(&pe, &symbols)?;
+    let (
+        summary,
+        scrub_stats,
+        exc_summary,
+        panic_summary,
+        stage_summary,
+        tramp_summary,
+        enter_sl_summary,
+        ap_enter_sl_summary,
+        post_ms,
+    ) = thread::Builder::new()
+        .name("xtask-verify-m2".into())
+        .stack_size(128 * 1024 * 1024)
+        .spawn(move || -> Result<_> {
+            let t_post = Instant::now();
+            let (scrub_stats, exc_summary, panic_summary, stage_summary) =
+                thread::scope(|s| -> Result<_> {
+                    let pe_ref = &pe;
+                    let syms_ref = &symbols;
+                    let h_scrub = thread::Builder::new()
+                        .name("m2-post-scrub".into())
+                        .stack_size(64 * 1024 * 1024)
+                        .spawn_scoped(s, move || {
+                            fault_handoff::verify_scrub_live_secrets_zeroization(pe_ref, syms_ref)
+                        })
+                        .map_err(|e| format!("spawn m2-post-scrub: {e}"))?;
+                    let h_exc = thread::Builder::new()
+                        .name("m2-post-exc".into())
+                        .stack_size(64 * 1024 * 1024)
+                        .spawn_scoped(s, move || {
+                            fault_handoff::verify_cpu_exception_handler_m2(pe_ref, syms_ref)
+                        })
+                        .map_err(|e| format!("spawn m2-post-exc: {e}"))?;
+                    let h_panic = thread::Builder::new()
+                        .name("m2-post-panic".into())
+                        .stack_size(64 * 1024 * 1024)
+                        .spawn_scoped(s, move || {
+                            fault_handoff::verify_panic_claim_and_scrub(pe_ref, syms_ref)
+                        })
+                        .map_err(|e| format!("spawn m2-post-panic: {e}"))?;
+                    let h_stage = thread::Builder::new()
+                        .name("m2-post-stage".into())
+                        .stack_size(64 * 1024 * 1024)
+                        .spawn_scoped(s, move || {
+                            fault_handoff::verify_post_ebs_stage_handoff(pe_ref, syms_ref)
+                        })
+                        .map_err(|e| format!("spawn m2-post-stage: {e}"))?;
+                    let scrub = h_scrub
+                        .join()
+                        .map_err(|_| "m2-post-scrub panicked".to_string())??;
+                    let exc = h_exc
+                        .join()
+                        .map_err(|_| "m2-post-exc panicked".to_string())??;
+                    let panic = h_panic
+                        .join()
+                        .map_err(|_| "m2-post-panic panicked".to_string())??;
+                    let stage = h_stage
+                        .join()
+                        .map_err(|_| "m2-post-stage panicked".to_string())??;
+                    Ok((scrub, exc, panic, stage))
+                })?;
+            let post_ms = t_post.elapsed().as_millis();
+            let (summary, layout, funcs, irq_cert_idx) =
+                boundaries::verify_safety_compositional_on_pe_opts_with_bundle(
                     &pe,
                     &symbols,
-                    &layout,
-                    &funcs,
-                    irq_cert_idx,
+                    trampoline_ret_rip,
+                    boundaries::DEFAULT_MODULE_DEADLINE_SECS,
+                    verbose,
                 )?;
-                let tramp_ms = t_tramp.elapsed().as_millis();
-                Ok((
-                    summary,
-                    scrub_stats,
-                    exc_summary,
-                    panic_summary,
-                    stage_summary,
-                    tramp_summary,
-                    (post_ms, tramp_ms),
-                ))
-            })
-            .map_err(|e| format!("spawn verify-m2 worker thread: {e}"))?
-            .join()
-            .map_err(|_| "verify-m2 worker thread panicked".to_string())??;
+            let t_tramp = Instant::now();
+            let tramp_summary = fault_handoff::verify_post_ebs_enter_trampoline_m2(
+                &pe,
+                &symbols,
+                &layout,
+                &funcs,
+                irq_cert_idx,
+            )?;
+            let (_, sl_layout_bsp, sl_funcs_bsp, sl_irq_bsp) =
+                boundaries::verify_serve_loop_safety_compositional_on_pe_with_bundle(
+                    &pe,
+                    &symbols,
+                    enter_sl_ret_rip,
+                    boundaries::DEFAULT_MODULE_DEADLINE_SECS,
+                    verbose,
+                )?;
+            let enter_sl_summary = fault_handoff::verify_enter_serve_loop_trampoline_m2(
+                &pe,
+                &symbols,
+                &sl_layout_bsp,
+                &sl_funcs_bsp,
+                sl_irq_bsp,
+            )?;
+            let (_, sl_layout_ap, sl_funcs_ap, sl_irq_ap) =
+                boundaries::verify_serve_loop_safety_compositional_on_pe_with_bundle(
+                    &pe,
+                    &symbols,
+                    ap_enter_sl_ret_rip,
+                    boundaries::DEFAULT_MODULE_DEADLINE_SECS,
+                    verbose,
+                )?;
+            let ap_enter_sl_summary = fault_handoff::verify_ap_enter_serve_loop_trampoline_m2(
+                &pe,
+                &symbols,
+                &sl_layout_ap,
+                &sl_funcs_ap,
+                sl_irq_ap,
+            )?;
+            let tramp_ms = t_tramp.elapsed().as_millis();
+            Ok((
+                summary,
+                scrub_stats,
+                exc_summary,
+                panic_summary,
+                stage_summary,
+                tramp_summary,
+                enter_sl_summary,
+                ap_enter_sl_summary,
+                (post_ms, tramp_ms),
+            ))
+        })
+        .map_err(|e| format!("spawn verify-m2 worker thread: {e}"))?
+        .join()
+        .map_err(|_| "verify-m2 worker thread panicked".to_string())??;
     eprintln!(
         "xtask: verified `scrub_live_secrets` CT + zeroization ({} B = isn {} + tls {} + cfg {}, covering {}/{} writable M3_SECRET_FIELDS = {} B; {} .rdata SecretRo = {} B)",
         scrub_stats.total_zeroed_bytes,
@@ -266,6 +310,26 @@ pub(crate) fn verify_safety_binary(efi_path: &Path, map_path: &Path, verbose: bo
         tramp_summary.content_base,
         tramp_summary.combined_num_funcs,
         tramp_summary.if_true_df_true_verified,
+    );
+    eprintln!(
+        "xtask: verified M2 `uws_enter_serve_loop` @ {:#x} -> `serve_loop` @ {:#x} (stack_top={:#x}, nic={:#x}, content={:#x}, combined_funcs={}, IF=true&DF=true={})",
+        enter_sl_summary.entry_rip,
+        enter_sl_summary.run_network_rip,
+        enter_sl_summary.stack_top,
+        enter_sl_summary.nic_base,
+        enter_sl_summary.content_base,
+        enter_sl_summary.combined_num_funcs,
+        enter_sl_summary.if_true_df_true_verified,
+    );
+    eprintln!(
+        "xtask: verified M2 `uws_ap_enter_serve_loop` @ {:#x} -> `serve_loop` @ {:#x} (stack_top={:#x}, nic={:#x}, content={:#x}, combined_funcs={}, IF=true&DF=true={})",
+        ap_enter_sl_summary.entry_rip,
+        ap_enter_sl_summary.run_network_rip,
+        ap_enter_sl_summary.stack_top,
+        ap_enter_sl_summary.nic_base,
+        ap_enter_sl_summary.content_base,
+        ap_enter_sl_summary.combined_num_funcs,
+        ap_enter_sl_summary.if_true_df_true_verified,
     );
     if summary.indirect_branches != 0 {
         return Err(format!(
@@ -380,6 +444,7 @@ pub(crate) fn verify_m2(args: &[String]) -> Result {
             only: None,
             iters: None,
             seed: None,
+            smp: None,
         },
         false,
         false,
@@ -643,6 +708,7 @@ pub(crate) fn verify_ct() -> Result {
             only: None,
             iters: None,
             seed: None,
+            smp: None,
         },
         false,
         true,
@@ -782,6 +848,7 @@ pub(crate) fn ci(args: &[String]) -> Result {
         only: None,
         iters: None,
         seed: None,
+        smp: None,
     })?;
     let legacy_log = build_dir().join("qemu-legacy.log");
     let legacy_out = run_qemu_test_disk_with_device(

@@ -18,6 +18,7 @@
 //!        --test           (qemu) headless with timeout; succeed iff the kernel reports success
 //!        --legacy-virtio  (qemu) force legacy I/O virtio-net-pci (`disable-modern=on`)
 //!        --scalar-cpu     (qemu) boot with baseline `qemu64,+rdrand,+rdseed,+smep,+smap` (no AVX2/AES-NI)
+//!        --smp=N          (qemu) vCPU count (default 1; enables `-smp N` + `mq=on,vectors=2*N+2` when N > 1)
 //!        --policy-only    (verify-m3) enforce & print M3-B policy gate without M3-C bundle synthesis
 //!        --iters=N        (fuzz) total adversarial inputs to run
 //!        --seed=S         (fuzz) deterministic PRNG seed (decimal or 0x hex)
@@ -87,6 +88,7 @@ struct Opts {
     only: Option<String>,
     iters: Option<usize>,
     seed: Option<u64>,
+    smp: Option<usize>,
 }
 
 fn parse_seed_arg(s: &str) -> Result<u64> {
@@ -150,6 +152,31 @@ fn main() -> ExitCode {
                 .find(|w| w[0] == "--only")
                 .map(|w| w[1].clone())
         });
+    let smp = match args
+        .iter()
+        .find_map(|a| a.strip_prefix("--smp=").map(str::to_string))
+        .or_else(|| {
+            args.windows(2)
+                .find(|w| w[0] == "--smp")
+                .map(|w| w[1].clone())
+        })
+        .map(|v| {
+            let n = v
+                .parse::<usize>()
+                .map_err(|e| format!("invalid --smp={v}: {e}"))?;
+            if n == 0 || n > 64 {
+                return Err(format!("invalid --smp={n}: expected 1..=64"));
+            }
+            Ok(n)
+        })
+        .transpose()
+    {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("xtask: error: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let opts = Opts {
         release: args.iter().any(|a| a == "--release"),
         test: args.iter().any(|a| a == "--test"),
@@ -162,11 +189,15 @@ fn main() -> ExitCode {
         only,
         iters,
         seed,
+        smp,
     };
     let cmd = args
         .iter()
         .enumerate()
-        .find(|(i, a)| !a.starts_with("--") && (*i == 0 || args[*i - 1] != "--only"))
+        .find(|(i, a)| {
+            !a.starts_with("--")
+                && (*i == 0 || (args[*i - 1] != "--only" && args[*i - 1] != "--smp"))
+        })
         .map(|(_, a)| a.as_str());
     let result = match cmd {
         Some("site") => site(),
@@ -195,7 +226,7 @@ fn main() -> ExitCode {
         Some("bench") => bench(),
         _ => {
             eprintln!(
-                "usage: cargo xtask <site|content|kernel|image|qemu|verify|verify-ct|verify-safety|verify-secrecy|verify-m2|verify-m3|fuzz|test-e2e|ci|bench> [--release] [--test] [--legacy-virtio] [--policy-only] [--force] [--staging] [--iters=N] [--seed=S]"
+                "usage: cargo xtask <site|content|kernel|image|qemu|verify|verify-ct|verify-safety|verify-secrecy|verify-m2|verify-m3|fuzz|test-e2e|ci|bench> [--release] [--test] [--legacy-virtio] [--smp=N] [--policy-only] [--force] [--staging] [--iters=N] [--seed=S]"
             );
             return ExitCode::from(2);
         }

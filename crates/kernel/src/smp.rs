@@ -1,0 +1,1270 @@
+//! Post-`boot_phase` SMP bring-up, same-VMA `CR3[c]` cloning, 16 -> 32 -> 64-bit SIPI
+//! trampoline, `ARENA` read-only lock-down, and runtime Verus-verified cross-core isolation
+//! check (`uws_mmu::verify_smp_arenas_isolated_exec`).
+//!
+//! Runs strictly on Core 0 between `serve::boot_phase` and `uws_enter_serve_loop -> serve_loop`
+//! (never reachable from `boot_phase` or `serve_loop`).
+
+use core::mem::{offset_of, size_of};
+use core::ptr::{
+    addr_of, addr_of_mut, copy_nonoverlapping, read_unaligned, read_volatile, write_bytes,
+    write_volatile,
+};
+use core::sync::atomic::{Ordering, fence};
+
+use uws_mmu::{
+    ApFixedMappings, ApRemapEntry, BOOT_SCRATCH_BASE, BOOT_SEED_BASE, CORE0_CTRL_READ_BASE,
+    CORE0_CTRL_WRITE_BASE, MAX_PE_SECTIONS, MAX_SMP_CORES, MMIO_NOTIFY_BASE, PAGE_SIZE,
+    PTE_ACCESSED, PTE_DIRTY, PTE_NX, PTE_PCD, PTE_PRESENT, PTE_PWT, PTE_WRITABLE, PageTableArena,
+    PhysRange, SingleWriterRange, build_ap_page_tables, verify_smp_arenas_isolated_exec,
+};
+use uws_net::{VIRTIO_QUEUE_MEM_BYTES, VIRTIO_RX_POOL_BYTES, VIRTIO_TX_POOL_BYTES};
+
+use crate::acpi::{BootSeedPage, Core0CtrlPage, PreEbsAcpiInfo};
+use crate::arch;
+use crate::mmu;
+use crate::println;
+use crate::serial;
+use crate::uefi;
+use crate::virtio_net::VirtioNet;
+
+const MAX_EXTENTS: usize = 128;
+const MAX_AP_REMAPS: usize = 4096;
+const ARENA_PAGES: usize = size_of::<PageTableArena>() / PAGE_SIZE;
+
+const _: () = {
+    assert!(size_of::<PageTableArena>().is_multiple_of(PAGE_SIZE));
+    assert!(ARENA_PAGES <= 130);
+    assert!(offset_of!(PageTableArena, pml4).is_multiple_of(PAGE_SIZE));
+    assert!(offset_of!(PageTableArena, pool).is_multiple_of(PAGE_SIZE));
+    assert!(VIRTIO_QUEUE_MEM_BYTES.is_multiple_of(PAGE_SIZE));
+    assert!(VIRTIO_RX_POOL_BYTES.is_multiple_of(PAGE_SIZE));
+    assert!(VIRTIO_TX_POOL_BYTES.is_multiple_of(PAGE_SIZE));
+};
+
+#[derive(Clone, Copy)]
+struct PhysExtent {
+    start: u64,
+    end: u64,
+}
+
+/// Physical frame allocator carved strictly from persisted UEFI `EFI_CONVENTIONAL_MEMORY`
+/// (type 7) descriptors in `MMAP_BUF`, excluding reserved boot/image ranges.
+struct BootFrameAlloc {
+    extents: [PhysExtent; MAX_EXTENTS],
+    len: usize,
+}
+
+impl BootFrameAlloc {
+    fn from_uefi_mmap(
+        mmap: &[u8],
+        desc_size: usize,
+        max_phys_bits: u8,
+        excludes: &[(u64, u64)],
+    ) -> Self {
+        let mut alloc = Self {
+            extents: [PhysExtent { start: 0, end: 0 }; MAX_EXTENTS],
+            len: 0,
+        };
+        if desc_size < size_of::<uefi::MemoryDescriptor>() {
+            return alloc;
+        }
+        let max_phys_addr: u64 = 1u64 << (max_phys_bits as u64);
+        for chunk in mmap.chunks_exact(desc_size) {
+            // SAFETY: `desc_size >= size_of::<MemoryDescriptor>()` checked above.
+            let d = unsafe { read_unaligned(chunk.as_ptr().cast::<uefi::MemoryDescriptor>()) };
+            if d.ty != uefi::CONVENTIONAL_MEMORY || d.number_of_pages == 0 {
+                continue;
+            }
+            let start = d.physical_start;
+            if (start & 0xfff) != 0 || start >= max_phys_addr {
+                continue;
+            }
+            let Some(bytes) = d.number_of_pages.checked_mul(PAGE_SIZE as u64) else {
+                continue;
+            };
+            let end = start.saturating_add(bytes).min(max_phys_addr);
+            if end <= start {
+                continue;
+            }
+            alloc.push_extent(start, end);
+        }
+
+        // Always exclude null page `0x0..0x1000` plus all caller-specified reserved spans.
+        alloc.exclude_range(0, PAGE_SIZE as u64);
+        for &(ex_s, ex_e) in excludes {
+            if ex_e > ex_s {
+                let s = ex_s & !0xfffu64;
+                let e = ex_e.saturating_add(0xfff) & !0xfffu64;
+                alloc.exclude_range(s, e);
+            }
+        }
+        alloc
+    }
+
+    fn push_extent(&mut self, start: u64, end: u64) {
+        if end > start && self.len < MAX_EXTENTS {
+            self.extents[self.len] = PhysExtent { start, end };
+            self.len += 1;
+        }
+    }
+
+    fn exclude_range(&mut self, ex_start: u64, ex_end: u64) {
+        if ex_end <= ex_start {
+            return;
+        }
+        let mut i = 0usize;
+        while i < self.len {
+            let ext = self.extents[i];
+            if ex_end <= ext.start || ex_start >= ext.end {
+                i += 1;
+                continue;
+            }
+            if ex_start <= ext.start && ex_end >= ext.end {
+                // Entire extent covered; remove by swap-remove.
+                self.len -= 1;
+                self.extents[i] = self.extents[self.len];
+                continue;
+            }
+            if ex_start <= ext.start {
+                self.extents[i].start = ex_end;
+                i += 1;
+            } else if ex_end >= ext.end {
+                self.extents[i].end = ex_start;
+                i += 1;
+            } else {
+                // Split extent into `[ext.start, ex_start)` and `[ex_end, ext.end)`.
+                self.extents[i].end = ex_start;
+                self.push_extent(ex_end, ext.end);
+                i += 1;
+            }
+        }
+    }
+
+    /// Carve one 4 KiB low `< 1 MiB` trampoline frame strictly inside `[0x8000, 0x9F000]`.
+    fn alloc_low_trampoline_frame(&mut self) -> Option<u64> {
+        const LO: u64 = 0x8000;
+        const HI: u64 = 0x9_f000;
+        for i in 0..self.len {
+            let ext = self.extents[i];
+            let cand_start = ext.start.max(LO);
+            let cand_end = ext.end.min(HI);
+            if cand_end >= cand_start.saturating_add(PAGE_SIZE as u64) {
+                let pa = cand_start;
+                self.exclude_range(pa, pa + (PAGE_SIZE as u64));
+                return Some(pa);
+            }
+        }
+        None
+    }
+
+    /// Remove all remaining `[0, 1 MiB)` frames so no AP private RAM/DMA/PT ever resides `< 1 MiB`.
+    fn exclude_below_1mib(&mut self) {
+        self.exclude_range(0, 0x10_0000);
+    }
+
+    /// Count total available 4 KiB pages strictly inside `[1 MiB, 4 GiB)`.
+    fn free_pages_below_4g(&self) -> usize {
+        const FOUR_G: u64 = 0x1_0000_0000;
+        let mut total = 0usize;
+        for i in 0..self.len {
+            let ext = self.extents[i];
+            if ext.start >= FOUR_G {
+                continue;
+            }
+            let hi = ext.end.min(FOUR_G);
+            if hi > ext.start {
+                total = total.saturating_add(((hi - ext.start) / (PAGE_SIZE as u64)) as usize);
+            }
+        }
+        total
+    }
+
+    /// Allocate `pages` contiguous 4 KiB frames strictly inside `[1 MiB, 4 GiB)`.
+    fn alloc_contiguous_below_4g(&mut self, pages: usize) -> Option<u64> {
+        const FOUR_G: u64 = 0x1_0000_0000;
+        if pages == 0 {
+            return None;
+        }
+        let bytes = (pages as u64).checked_mul(PAGE_SIZE as u64)?;
+        for i in 0..self.len {
+            let ext = self.extents[i];
+            if ext.start < 0x10_0000 || ext.start >= FOUR_G {
+                continue;
+            }
+            let hi = ext.end.min(FOUR_G);
+            if hi >= ext.start.saturating_add(bytes) {
+                let pa = ext.start;
+                let new_start = pa + bytes;
+                if new_start >= ext.end {
+                    self.len -= 1;
+                    self.extents[i] = self.extents[self.len];
+                } else {
+                    self.extents[i].start = new_start;
+                }
+                return Some(pa);
+            }
+        }
+        None
+    }
+}
+
+/// Write bytes into a single physical 4 KiB frame via temporary `BOOT_SCRATCH_BASE` (`RW- | NX`).
+fn zero_phys_pages_via_scratch(phys_base: u64, num_pages: usize) -> bool {
+    let mut p = 0usize;
+    while p < num_pages {
+        let chunk = (num_pages - p).min(ARENA_PAGES);
+        let pa = phys_base + (p as u64) * (PAGE_SIZE as u64);
+        if !mmu::map_scratch_range(BOOT_SCRATCH_BASE as u64, pa, chunk, true) {
+            return false;
+        }
+        // SAFETY: `BOOT_SCRATCH_BASE..+chunk*4096` is freshly mapped `RW- | NX` to private `pa`.
+        unsafe {
+            write_bytes(BOOT_SCRATCH_BASE as *mut u8, 0, chunk * PAGE_SIZE);
+        }
+        if !mmu::unmap_scratch_range(BOOT_SCRATCH_BASE as u64, chunk) {
+            return false;
+        }
+        p += chunk;
+    }
+    true
+}
+
+/// Copy 4096 bytes from Core 0's live `src_va` into physical frame `dst_pa` via `BOOT_SCRATCH_BASE`.
+fn copy_page_to_phys_via_scratch(src_va: u64, dst_pa: u64) -> bool {
+    if !mmu::map_scratch_range(BOOT_SCRATCH_BASE as u64, dst_pa, 1, true) {
+        return false;
+    }
+    // SAFETY: `src_va` is a mapped readable 4 KiB page in Core 0's `.data`/`.bss`;
+    // `BOOT_SCRATCH_BASE` is freshly mapped `RW- | NX` to AP's private `dst_pa`.
+    unsafe {
+        copy_nonoverlapping(src_va as *const u8, BOOT_SCRATCH_BASE as *mut u8, PAGE_SIZE);
+    }
+    mmu::unmap_scratch_range(BOOT_SCRATCH_BASE as u64, 1)
+}
+
+/// Lookup the physical frame mapped for `page_va` in `remaps`.
+fn find_remap_phys(remaps: &[ApRemapEntry], page_va: u64) -> Option<u64> {
+    for r in remaps {
+        if r.vaddr == page_va {
+            return Some(r.phys);
+        }
+    }
+    None
+}
+
+/// Patch an arbitrary byte slice at virtual address `dst_vma` inside an AP's private physical
+/// frames (handling straddling across 4 KiB page boundaries cleanly).
+fn write_ap_vma_bytes(remaps: &[ApRemapEntry], dst_vma: u64, data: &[u8]) -> bool {
+    let mut done = 0usize;
+    while done < data.len() {
+        let cur_va = dst_vma + (done as u64);
+        let page_va = cur_va & !0xfffu64;
+        let page_off = (cur_va & 0xfffu64) as usize;
+        let chunk = (PAGE_SIZE - page_off).min(data.len() - done);
+        let Some(pa) = find_remap_phys(remaps, page_va) else {
+            return false;
+        };
+        if !mmu::map_scratch_range(BOOT_SCRATCH_BASE as u64, pa, 1, true) {
+            return false;
+        }
+        // SAFETY: `BOOT_SCRATCH_BASE + page_off..+chunk` lies strictly inside the mapped 4 KiB page.
+        unsafe {
+            copy_nonoverlapping(
+                data.as_ptr().add(done),
+                (BOOT_SCRATCH_BASE + page_off) as *mut u8,
+                chunk,
+            );
+        }
+        if !mmu::unmap_scratch_range(BOOT_SCRATCH_BASE as u64, 1) {
+            return false;
+        }
+        done += chunk;
+    }
+    true
+}
+
+/// Zero `len` bytes starting at `dst_vma` inside an AP's private physical frames.
+fn zero_ap_vma_bytes(remaps: &[ApRemapEntry], dst_vma: u64, len: usize) -> bool {
+    let mut done = 0usize;
+    while done < len {
+        let cur_va = dst_vma + (done as u64);
+        let page_va = cur_va & !0xfffu64;
+        let page_off = (cur_va & 0xfffu64) as usize;
+        let chunk = (PAGE_SIZE - page_off).min(len - done);
+        let Some(pa) = find_remap_phys(remaps, page_va) else {
+            return false;
+        };
+        if !mmu::map_scratch_range(BOOT_SCRATCH_BASE as u64, pa, 1, true) {
+            return false;
+        }
+        // SAFETY: `BOOT_SCRATCH_BASE + page_off..+chunk` lies strictly inside the mapped 4 KiB page.
+        unsafe {
+            write_bytes((BOOT_SCRATCH_BASE + page_off) as *mut u8, 0, chunk);
+        }
+        if !mmu::unmap_scratch_range(BOOT_SCRATCH_BASE as u64, 1) {
+            return false;
+        }
+        done += chunk;
+    }
+    true
+}
+
+/// Populate the 16 -> 32 -> 64-bit SIPI trampoline code, GDT, and static mailbox fields
+/// into `trampoline_pa` (`0x8000 <= trampoline_pa <= 0x9E000`).
+fn write_sipi_trampoline(
+    trampoline_pa: u64,
+    cr4_val: u32,
+    ap_stack_top: u64,
+    ap_rust_init_addr: u64,
+) -> bool {
+    let p = trampoline_pa as u32;
+    let mut page = [0u8; PAGE_SIZE];
+
+    // --- 0x000: 16-bit Real Mode (CS = p >> 4, IP = 0) ---
+    let mut o = 0x000usize;
+    let rm: &[u8] = &[
+        0xfa, // cli
+        0xfc, // cld
+        0x8c, 0xc8, // mov ax, cs
+        0x8e, 0xd8, // mov ds, ax
+        0x0f, 0x01, 0x16, 0x00, 0x01, // lgdt [0x0100]
+        0x0f, 0x20, 0xc0, // mov eax, cr0
+        0x0c, 0x01, // or al, 1 (CR0.PE)
+        0x0f, 0x22, 0xc0, // mov cr0, eax
+        0x66, 0xea, // far jmp ptr16:32 -> 0x0008:(p + 0x0040)
+    ];
+    page[o..o + rm.len()].copy_from_slice(rm);
+    o += rm.len();
+    page[o..o + 4].copy_from_slice(&(p + 0x0040).to_le_bytes());
+    o += 4;
+    page[o..o + 2].copy_from_slice(&0x0008u16.to_le_bytes());
+
+    // --- 0x040: 32-bit Protected Mode (CS = 0x08, flat base = 0) ---
+    o = 0x040;
+    let pm0: &[u8] = &[
+        0xb8, 0x10, 0x00, 0x00, 0x00, // mov eax, 0x10
+        0x8e, 0xd8, // mov ds, ax
+        0x8e, 0xc0, // mov es, ax
+        0x8e, 0xd0, // mov ss, ax
+        0xa1, // mov eax, [p + 0x0140] (cr4_val)
+    ];
+    page[o..o + pm0.len()].copy_from_slice(pm0);
+    o += pm0.len();
+    page[o..o + 4].copy_from_slice(&(p + 0x0140).to_le_bytes());
+    o += 4;
+    let pm1: &[u8] = &[
+        0x0f, 0x22, 0xe0, // mov cr4, eax
+        0xa1, // mov eax, [p + 0x0144] (ap_pml4_pa)
+    ];
+    page[o..o + pm1.len()].copy_from_slice(pm1);
+    o += pm1.len();
+    page[o..o + 4].copy_from_slice(&(p + 0x0144).to_le_bytes());
+    o += 4;
+    let pm2: &[u8] = &[
+        0x0f, 0x22, 0xd8, // mov cr3, eax
+        // Enable IA32_EFER.LME | NXE (0x900) strictly BEFORE setting CR0.PG!
+        0xb9, 0x80, 0x00, 0x00, 0xc0, // mov ecx, 0xC0000080 (IA32_EFER)
+        0x0f, 0x32, // rdmsr
+        0x0d, 0x00, 0x09, 0x00, 0x00, // or eax, 0x00000900 (LME | NXE)
+        0x0f, 0x30, // wrmsr
+        0x0f, 0x20, 0xc0, // mov eax, cr0
+        0x25, 0xf3, 0xff, 0xff, 0xff, // and eax, ~0x0C (clear EM, TS)
+        0x0d, 0x23, 0x00, 0x01, 0x80, // or eax, 0x80010023 (PG | WP | NE | MP | PE)
+        0x0f, 0x22, 0xc0, // mov cr0, eax
+        0xea, // far jmp 0x0018:(p + 0x00A0)
+    ];
+    page[o..o + pm2.len()].copy_from_slice(pm2);
+    o += pm2.len();
+    page[o..o + 4].copy_from_slice(&(p + 0x00a0).to_le_bytes());
+    o += 4;
+    page[o..o + 2].copy_from_slice(&0x0018u16.to_le_bytes());
+
+    // --- 0x0A0: 64-bit Long Mode (CS = 0x18, CR3 = ap_pml4_pa) ---
+    o = 0x0a0;
+    let lm0: &[u8] = &[
+        0xb8, 0x10, 0x00, 0x00, 0x00, // mov eax, 0x10
+        0x8e, 0xd8, // mov ds, ax
+        0x8e, 0xc0, // mov es, ax
+        0x8e, 0xd0, // mov ss, ax
+        0x31, 0xc0, // xor eax, eax
+        0x8e, 0xe0, // mov fs, ax
+        0x8e, 0xe8, // mov gs, ax
+        0xbe, // mov esi, p (zero-extends to rsi)
+    ];
+    page[o..o + lm0.len()].copy_from_slice(lm0);
+    o += lm0.len();
+    page[o..o + 4].copy_from_slice(&p.to_le_bytes());
+    o += 4;
+    let lm1: &[u8] = &[
+        0x48, 0x8b, 0xa6, 0x48, 0x01, 0x00, 0x00, // mov rsp, [rsi + 0x148] (ap_stack_top)
+        0x48, 0x8b, 0xbe, 0x50, 0x01, 0x00, 0x00, // mov rdi, [rsi + 0x150] (core_id)
+        0x48, 0x8b, 0x86, 0x58, 0x01, 0x00, 0x00, // mov rax, [rsi + 0x158] (ap_rust_init)
+        0x31, 0xed, // xor ebp, ebp
+        0xff, 0xd0, // call rax (sysv64: rsp % 16 == 8)
+        0x0f, 0x0b, // ud2
+    ];
+    page[o..o + lm1.len()].copy_from_slice(lm1);
+
+    // --- 0x100: Read-only GDTR + GDT (4 descriptors) ---
+    page[0x100..0x102].copy_from_slice(&31u16.to_le_bytes());
+    page[0x102..0x106].copy_from_slice(&(p + 0x0110).to_le_bytes());
+    let gdt: [u64; 4] = [
+        0x0000_0000_0000_0000, // 0x00: null
+        0x00cf_9a00_0000_ffff, // 0x08: 32-bit flat ring-0 code
+        0x00cf_9200_0000_ffff, // 0x10: flat ring-0 data/stack
+        0x00af_9a00_0000_ffff, // 0x18: 64-bit ring-0 code
+    ];
+    for (idx, desc) in gdt.iter().enumerate() {
+        let off = 0x110 + idx * 8;
+        page[off..off + 8].copy_from_slice(&desc.to_le_bytes());
+    }
+
+    // --- 0x140: Mailbox ---
+    page[0x140..0x144].copy_from_slice(&cr4_val.to_le_bytes());
+    page[0x144..0x148].copy_from_slice(&0u32.to_le_bytes()); // ap_pml4_pa patched per-AP
+    page[0x148..0x150].copy_from_slice(&ap_stack_top.to_le_bytes());
+    page[0x150..0x158].copy_from_slice(&0u64.to_le_bytes()); // core_id patched per-AP
+    page[0x158..0x160].copy_from_slice(&ap_rust_init_addr.to_le_bytes());
+
+    if !mmu::map_scratch_range(BOOT_SCRATCH_BASE as u64, trampoline_pa, 1, true) {
+        return false;
+    }
+    // SAFETY: `BOOT_SCRATCH_BASE` is freshly mapped `RW- | NX` to `trampoline_pa`.
+    unsafe {
+        copy_nonoverlapping(page.as_ptr(), BOOT_SCRATCH_BASE as *mut u8, PAGE_SIZE);
+    }
+    fence(Ordering::SeqCst);
+    mmu::unmap_scratch_range(BOOT_SCRATCH_BASE as u64, 1)
+}
+
+/// Update per-AP `ap_pml4_pa` and `core_id` in the SIPI trampoline mailbox before sending SIPI.
+fn patch_trampoline_mailbox(trampoline_pa: u64, ap_pml4_pa: u32, core_id: u64) -> bool {
+    if !mmu::map_scratch_range(BOOT_SCRATCH_BASE as u64, trampoline_pa, 1, true) {
+        return false;
+    }
+    // SAFETY: `BOOT_SCRATCH_BASE` is mapped `RW- | NX` to `trampoline_pa`.
+    unsafe {
+        write_volatile((BOOT_SCRATCH_BASE + 0x144) as *mut u32, ap_pml4_pa);
+        write_volatile((BOOT_SCRATCH_BASE + 0x150) as *mut u64, core_id);
+    }
+    fence(Ordering::SeqCst);
+    mmu::unmap_scratch_range(BOOT_SCRATCH_BASE as u64, 1)
+}
+
+/// Poll `ap_boot_ack` inside AP `c`'s private `ap_dummy_ctrl_write_pa` via `BOOT_SCRATCH_BASE`.
+fn read_ap_boot_ack(ap_dummy_ctrl_write_pa: u64) -> u64 {
+    if !mmu::map_scratch_range(BOOT_SCRATCH_BASE as u64, ap_dummy_ctrl_write_pa, 1, false) {
+        return 0;
+    }
+    // SAFETY: `BOOT_SCRATCH_BASE` is mapped `R-- | NX` to AP `c`'s `Core0CtrlPage` dummy page.
+    let val = unsafe {
+        let p = &*(BOOT_SCRATCH_BASE as *const Core0CtrlPage);
+        p.ap_boot_ack.load(Ordering::Acquire)
+    };
+    let _ = mmu::unmap_scratch_range(BOOT_SCRATCH_BASE as u64, 1);
+    val
+}
+
+/// High-`.text` 64-bit Rust entry point for every Application Processor `core_id >= 1`.
+#[inline(never)]
+extern "sysv64" fn ap_rust_init(core_id: u64) -> ! {
+    // 1. Install AP's private GDT, 64-bit TSS (`IST1 = DF_STACK`), and IDT (`0..31` + `0x30..=0x32`).
+    arch::init_ap_gdt_tss_idt();
+
+    // 2. Match BSP CPU hardware mitigations, RNG caps, XSAVE/XCR0/AVX2, and MXCSR = 0x1F80.
+    let _ = arch::init_cpu_rng_caps();
+    let _ = arch::init_cpu_simd_caps();
+    let _ = arch::enable_hardware_doit();
+    let _ = arch::enable_spec_ctrl();
+
+    // 3. Initialize AP's own Local APIC + 1000 Hz periodic timer using BSP's calibrated count.
+    // SAFETY: `BOOT_SEED_BASE` is mapped `R-- | NX` in every AP's `CR3`.
+    let ticks_per_ms = unsafe {
+        let seed = &*(BOOT_SEED_BASE as *const BootSeedPage);
+        read_volatile(&raw const seed.lapic_ticks_per_ms)
+    };
+    arch::init_ap_lapic_timer(ticks_per_ms);
+
+    // 4. Reseed AP's private `LIVE_DRBG` from hardware `RDRAND`/`RDSEED` + rotate AP's private
+    //    ephemeral TLS 1.3 X25519/ML-KEM/server_random secrets.
+    // SAFETY: AP owns private `.bss` frames for `LIVE_NIC`, `LIVE_DRBG`, `LIVE_TLS_CFG`, `LIVE_NET`.
+    unsafe {
+        let nic = (*addr_of_mut!(crate::LIVE_NIC)).0.assume_init_mut();
+        let mac = nic.mac;
+        crate::serve::reseed_ap_drbg_and_ephemerals(core_id, &mac);
+        // 5. Populate AP's hardware RX ring if this AP owns a live Virtio-MQ queue pair.
+        nic.populate_ap_rx_ring();
+    }
+
+    // 6. Ack Core 0 via AP's own isolated `CORE0_CTRL_WRITE_BASE` (`ap_dummy_ctrl_write_pa[c]`).
+    // SAFETY: `CORE0_CTRL_WRITE_BASE` maps AP `c`'s private writable dummy `Core0CtrlPage`.
+    unsafe {
+        let my_ctrl = &*(CORE0_CTRL_WRITE_BASE as *const Core0CtrlPage);
+        my_ctrl.ap_boot_ack.store(1, Ordering::Release);
+    }
+
+    // 7. Spin-wait on `CORE0_CTRL_READ_BASE` (`R-- | NX`) until Core 0 finishes unmapping
+    //    `trampoline_pa`, locks `ARENA` `R--`, verifies `verify_smp_arenas_isolated_exec`,
+    //    and publishes `smp_enter_serve_loop = 1`.
+    // SAFETY: `CORE0_CTRL_READ_BASE` maps Core 0's `Core0CtrlPage` `R-- | NX`.
+    unsafe {
+        let ctrl_ro = &*(CORE0_CTRL_READ_BASE as *const Core0CtrlPage);
+        while ctrl_ro.smp_enter_serve_loop.load(Ordering::Acquire) == 0 {
+            arch::pause();
+        }
+    }
+
+    // 8. Reload AP's own `CR3` (`mov rax, cr3; mov cr3, rax`) to flush `< 1 MiB` trampoline TLB
+    //    entries so `[0, 1 MiB)` is 100% unmapped before entering M2-certified `serve_loop`!
+    arch::reload_cr3();
+
+    // 9. Enter M2-certified `uws_ap_enter_serve_loop -> serve_loop`.
+    // SAFETY: AP's `CR3[c]` passed `verify_smp_arenas_isolated_exec`, `LIVE_NIC` / `LIVE_CONTENT` /
+    // `LIVE_NET` / `LIVE_TLS_CFG` / `LIVE_DRBG` are initialized in AP's private `.bss`.
+    unsafe { crate::uws_ap_enter_serve_loop() }
+}
+
+/// Build `shared_ro_ranges`, `single_writer_ranges`, and `mmio_ranges` and invoke Verus-verified
+/// `uws_mmu::verify_smp_arenas_isolated_exec` across all `arenas[0..num_online_cores]`.
+/// Fails closed (scrubs secrets + halts/reboots) if verification fails!
+fn verify_and_assert_smp_isolation(
+    num_online_cores: usize,
+    ap_arena_scratch_base: u64,
+    boot_mmu: &mmu::BootMmuInfo,
+    acpi_info: &PreEbsAcpiInfo,
+    lapic_mapped: bool,
+    extra_mmio_pages: &[u64],
+) {
+    let mut shared_ro = [PhysRange {
+        start_phys: 0,
+        num_pages: 0,
+    }; MAX_PE_SECTIONS + 4];
+    let mut ro_len = 0usize;
+
+    // PE headers (`R--`)
+    let hdr_pages = boot_mmu.layout.headers_len.div_ceil(PAGE_SIZE);
+    shared_ro[ro_len] = PhysRange {
+        start_phys: boot_mmu.layout.image_base as u64,
+        num_pages: hdr_pages,
+    };
+    ro_len += 1;
+
+    // All non-writable PE sections (`.text`, `.rdata`, etc.)
+    for i in 0..boot_mmu.num_sections {
+        let sec = boot_mmu.sections[i];
+        if sec.len > 0 && !sec.is_write && ro_len < shared_ro.len() {
+            shared_ro[ro_len] = PhysRange {
+                start_phys: sec.start as u64,
+                num_pages: sec.len.div_ceil(PAGE_SIZE),
+            };
+            ro_len += 1;
+        }
+    }
+    if acpi_info.pages_ok && acpi_info.boot_seed_pa != 0 && ro_len < shared_ro.len() {
+        shared_ro[ro_len] = PhysRange {
+            start_phys: acpi_info.boot_seed_pa,
+            num_pages: 1,
+        };
+        ro_len += 1;
+    }
+
+    // Single-writer frames: `core0_ctrl_pa` owned strictly by Core 0.
+    let mut sw = [SingleWriterRange {
+        owner_core: 0,
+        start_phys: 0,
+        num_pages: 0,
+    }; 2];
+    let mut sw_len = 0usize;
+    if acpi_info.pages_ok && acpi_info.core0_ctrl_pa != 0 {
+        sw[sw_len] = SingleWriterRange {
+            owner_core: 0,
+            start_phys: acpi_info.core0_ctrl_pa,
+            num_pages: 1,
+        };
+        sw_len += 1;
+    }
+
+    // Uncacheable MMIO frames (`PWT | PCD | NX`).
+    let mut mmio = [PhysRange {
+        start_phys: 0,
+        num_pages: 0,
+    }; MAX_SMP_CORES * 2 + 8];
+    let mut mmio_len = 0usize;
+    let push_mmio = |arr: &mut [PhysRange], len: &mut usize, pa: u64| {
+        if pa == 0 || (pa & 0xfff) != 0 {
+            return;
+        }
+        for entry in arr.iter().take(*len) {
+            if entry.start_phys == pa {
+                return;
+            }
+        }
+        if *len < arr.len() {
+            arr[*len] = PhysRange {
+                start_phys: pa,
+                num_pages: 1,
+            };
+            *len += 1;
+        }
+    };
+    if lapic_mapped {
+        push_mmio(&mut mmio, &mut mmio_len, acpi_info.topology.lapic_phys_base);
+    }
+    if boot_mmu.notify_uncacheable {
+        push_mmio(&mut mmio, &mut mmio_len, boot_mmu.notify_pa0);
+        push_mmio(&mut mmio, &mut mmio_len, boot_mmu.notify_pa1);
+    }
+    if boot_mmu.isr_uncacheable {
+        push_mmio(&mut mmio, &mut mmio_len, boot_mmu.isr_pa);
+    }
+    for &pa in extra_mmio_pages {
+        push_mmio(&mut mmio, &mut mmio_len, pa);
+    }
+
+    // Build `&PageTableArena` slice: index 0 = Core 0's `ARENA`, indices 1..N = read-only aliases
+    // of `ap_arena[1..N]` mapped at `ap_arena_scratch_base`.
+    // SAFETY: Core 0's `ARENA` is locked `R-- | NX`; `ap_arena[1..N]` are mapped `R-- | NX` at
+    // `ap_arena_scratch_base + (c - 1) * size_of::<PageTableArena>()`.
+    let core0_arena = unsafe { mmu::arena_ref() };
+    let mut arena_refs: [&PageTableArena; MAX_SMP_CORES] = [core0_arena; MAX_SMP_CORES];
+    for (c, slot) in arena_refs
+        .iter_mut()
+        .enumerate()
+        .take(num_online_cores)
+        .skip(1)
+    {
+        let va = ap_arena_scratch_base + ((c - 1) * size_of::<PageTableArena>()) as u64;
+        // SAFETY: `va` is mapped `R-- | NX` to AP `c`'s initialized `PageTableArena`.
+        *slot = unsafe { &*(va as *const PageTableArena) };
+    }
+
+    let ok = verify_smp_arenas_isolated_exec(
+        &arena_refs[..num_online_cores],
+        &shared_ro[..ro_len],
+        &sw[..sw_len],
+        &mmio[..mmio_len],
+    );
+    if !ok {
+        println!(
+            "uws: FATAL: verify_smp_arenas_isolated_exec REJECTED SMP page tables (cores=",
+            num_online_cores, "); scrubbing secrets and halting"
+        );
+        crate::scrub_live_secrets();
+        arch::fatal_reboot_or_halt();
+    }
+}
+
+/// Lock Core 0's `ARENA` read-only and run `verify_smp_arenas_isolated_exec` in single-core mode
+/// (`num_online_cores == 1`).
+fn lock_down_single_core(
+    nic: &VirtioNet,
+    boot_mmu: &mmu::BootMmuInfo,
+    acpi_info: &PreEbsAcpiInfo,
+    lapic_mapped: bool,
+) {
+    assert!(
+        mmu::unmap_boot_mmio_ranges(),
+        "failed to unmap boot MMIO ranges"
+    );
+    assert!(
+        mmu::lock_arena_ro_and_flush(),
+        "failed to lock Core 0 ARENA read-only"
+    );
+    verify_and_assert_smp_isolation(1, 0, boot_mmu, acpi_info, lapic_mapped, &[]);
+    println!(
+        "uws: SMP: 1 core online (active_pairs=1, mq=",
+        nic.mq_negotiated() as u8,
+        "), CR3 isolation verified, ARENA locked R--"
+    );
+}
+
+/// Post-`boot_phase` SMP bring-up, AP cloning, SIPI boot, `ARENA` read-only lock-down, and
+/// runtime Verus-verified `verify_smp_arenas_isolated_exec` gate.
+///
+/// Runs strictly on Core 0 between `serve::boot_phase` and `uws_enter_serve_loop -> serve_loop`.
+#[inline(never)]
+pub fn bring_up_aps(
+    nic: &mut VirtioNet,
+    acpi_info: PreEbsAcpiInfo,
+    lapic_mapped: bool,
+    mmap_size: usize,
+    desc_size: usize,
+) {
+    let boot_mmu = mmu::boot_mmu_info();
+    let madt_cores = acpi_info.topology.num_cores.clamp(1, MAX_SMP_CORES);
+    let max_pairs = nic.max_virtqueue_pairs().max(1) as usize;
+    let active_pairs_target = if nic.mq_negotiated() && max_pairs > 1 {
+        madt_cores.min(max_pairs)
+    } else {
+        1
+    };
+
+    // Single-core fast path (or fallback when LAPIC / ACPI control pages are unavailable).
+    if madt_cores <= 1 || !lapic_mapped || !arch::lapic_is_active() || !acpi_info.pages_ok {
+        lock_down_single_core(nic, &boot_mmu, &acpi_info, lapic_mapped);
+        return;
+    }
+
+    // Build physical frame allocator from persisted `MMAP_BUF`.
+    let excludes = [
+        (boot_mmu.image_start as u64, boot_mmu.image_end as u64),
+        (
+            acpi_info.boot_seed_pa,
+            acpi_info.boot_seed_pa.saturating_add(PAGE_SIZE as u64),
+        ),
+        (
+            acpi_info.core0_ctrl_pa,
+            acpi_info.core0_ctrl_pa.saturating_add(PAGE_SIZE as u64),
+        ),
+    ];
+    // SAFETY: single-threaded Core 0 post-`boot_phase`; `MMAP_BUF` holds the final UEFI memory map.
+    let mmap_slice = unsafe {
+        let ptr = crate::mmap_buf_vma() as *const u8;
+        let len = mmap_size.min(crate::mmap_buf_pages() * PAGE_SIZE);
+        core::slice::from_raw_parts(ptr, len)
+    };
+    let mut alloc =
+        BootFrameAlloc::from_uefi_mmap(mmap_slice, desc_size, boot_mmu.max_phys_bits, &excludes);
+
+    let Some(trampoline_pa) = alloc.alloc_low_trampoline_frame() else {
+        println!("uws: SMP: no low < 1 MiB trampoline frame available; falling back to 1 core");
+        lock_down_single_core(nic, &boot_mmu, &acpi_info, lapic_mapped);
+        return;
+    };
+    alloc.exclude_below_1mib();
+
+    // Compute exact per-AP page budget so we fall back gracefully if RAM is tight.
+    let (arena_va, arena_pages) = mmu::arena_vma_and_pages();
+    let arena_end = arena_va + (arena_pages * PAGE_SIZE) as u64;
+    let mmap_va = crate::mmap_buf_vma() as u64;
+    let mmap_pages = crate::mmap_buf_pages();
+    let mmap_end = mmap_va + (mmap_pages * PAGE_SIZE) as u64;
+    let (rxq_va, txq_va, buf_rx_va, buf_tx_va) = VirtioNet::dma_vmas();
+    let rxq_pages = VIRTIO_QUEUE_MEM_BYTES / PAGE_SIZE;
+    let txq_pages = VIRTIO_QUEUE_MEM_BYTES / PAGE_SIZE;
+    let buf_rx_pages = VIRTIO_RX_POOL_BYTES / PAGE_SIZE;
+    let buf_tx_pages = VIRTIO_TX_POOL_BYTES / PAGE_SIZE;
+    let rxq_end = rxq_va + VIRTIO_QUEUE_MEM_BYTES as u64;
+    let txq_end = txq_va + VIRTIO_QUEUE_MEM_BYTES as u64;
+    let buf_rx_end = buf_rx_va + VIRTIO_RX_POOL_BYTES as u64;
+    let buf_tx_end = buf_tx_va + VIRTIO_TX_POOL_BYTES as u64;
+
+    let kstack_va = boot_mmu.layout.k_guard as u64;
+    let kstack_end = (boot_mmu.layout.k_top_guard + PAGE_SIZE) as u64;
+    let dfstack_va = boot_mmu.layout.df_guard as u64;
+    let dfstack_end = (boot_mmu.layout.df_stack_usable_start
+        + boot_mmu.layout.df_stack_usable_pages * PAGE_SIZE) as u64;
+
+    let mut writable_non_dma_pages = 0usize;
+    for s_idx in 0..boot_mmu.num_sections {
+        let sec = boot_mmu.sections[s_idx];
+        if !sec.is_write || sec.len == 0 {
+            continue;
+        }
+        let sec_start = sec.start as u64;
+        let sec_end = sec_start + (sec.len.div_ceil(PAGE_SIZE) * PAGE_SIZE) as u64;
+        let mut va = sec_start;
+        while va < sec_end {
+            let skip = (va >= arena_va && va < arena_end)
+                || (va >= mmap_va && va < mmap_end)
+                || va == boot_mmu.layout.k_guard as u64
+                || va == boot_mmu.layout.k_top_guard as u64
+                || va == boot_mmu.layout.df_guard as u64
+                || (va >= rxq_va && va < rxq_end)
+                || (va >= txq_va && va < txq_end)
+                || (va >= buf_rx_va && va < buf_rx_end)
+                || (va >= buf_tx_va && va < buf_tx_end);
+            if !skip {
+                writable_non_dma_pages += 1;
+            }
+            va += PAGE_SIZE as u64;
+        }
+    }
+    let total_remaps_per_ap =
+        writable_non_dma_pages + rxq_pages + txq_pages + buf_rx_pages + buf_tx_pages;
+    if total_remaps_per_ap > MAX_AP_REMAPS {
+        println!(
+            "uws: SMP: per-AP writable page count ",
+            total_remaps_per_ap, " exceeds MAX_AP_REMAPS; falling back to 1 core"
+        );
+        lock_down_single_core(nic, &boot_mmu, &acpi_info, lapic_mapped);
+        return;
+    }
+
+    let pages_per_ap = total_remaps_per_ap + ARENA_PAGES + 4; // + dummy_ctrl + dummy_notify slack
+    let free_pages = alloc.free_pages_below_4g();
+    let max_aps_by_ram = free_pages / pages_per_ap;
+    let target_cores = madt_cores.min(1 + max_aps_by_ram);
+    let active_pairs = active_pairs_target.min(target_cores);
+    if target_cores <= 1 {
+        println!(
+            "uws: SMP: insufficient <4G RAM (",
+            free_pages, " pages < ", pages_per_ap, " needed per AP); falling back to 1 core"
+        );
+        lock_down_single_core(nic, &boot_mmu, &acpi_info, lapic_mapped);
+        return;
+    }
+
+    // Write the 16 -> 32 -> 64-bit SIPI trampoline into `trampoline_pa`.
+    let bsp_cr4 = ((arch::read_cr4() & !((1u64 << 7) | (1u64 << 12))) | (1u64 << 5)) as u32;
+    if !write_sipi_trampoline(
+        trampoline_pa,
+        bsp_cr4,
+        mmu::kernel_stack_top() as u64,
+        ap_rust_init as *const () as u64,
+    ) {
+        println!("uws: SMP: failed to write SIPI trampoline; falling back to 1 core");
+        lock_down_single_core(nic, &boot_mmu, &acpi_info, lapic_mapped);
+        return;
+    }
+
+    let mut ap_arena_pas = [0u64; MAX_SMP_CORES];
+    let mut ap_pml4_pas = [0u64; MAX_SMP_CORES];
+    let mut ap_dummy_ctrl_pas = [0u64; MAX_SMP_CORES];
+    let mut extra_mmio_pages = [0u64; MAX_SMP_CORES * 2];
+    let mut extra_mmio_len = 0usize;
+    let mut remaps = [ApRemapEntry {
+        vaddr: 0,
+        phys: 0,
+        flags: 0,
+    }; MAX_AP_REMAPS];
+
+    let rw_wb_flags = PTE_PRESENT | PTE_WRITABLE | PTE_ACCESSED | PTE_DIRTY | PTE_NX;
+    let rw_uc_flags =
+        PTE_PRESENT | PTE_WRITABLE | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_DIRTY | PTE_NX;
+
+    let live_net_core_id_va = unsafe { addr_of!(crate::serve::LIVE_NET.core_id) as u64 };
+    let live_drbg_va = addr_of!(crate::serve::LIVE_DRBG) as u64;
+    let live_nic_va = addr_of!(crate::LIVE_NIC) as u64;
+
+    let mut built_cores = 1usize;
+    let mut active_pairs_configured = 1usize;
+
+    for c in 1..target_cores {
+        let apic_id = acpi_info.topology.apic_ids[c];
+
+        // 1. Allocate contiguous `< 4 GiB` DMA spans + AP `PageTableArena` + dummy ctrl page.
+        let Some(ap_rxq_pa) = alloc.alloc_contiguous_below_4g(rxq_pages) else {
+            break;
+        };
+        let Some(ap_txq_pa) = alloc.alloc_contiguous_below_4g(txq_pages) else {
+            break;
+        };
+        let Some(ap_buf_rx_pa) = alloc.alloc_contiguous_below_4g(buf_rx_pages) else {
+            break;
+        };
+        let Some(ap_buf_tx_pa) = alloc.alloc_contiguous_below_4g(buf_tx_pages) else {
+            break;
+        };
+        let Some(ap_arena_pa) = alloc.alloc_contiguous_below_4g(ARENA_PAGES) else {
+            break;
+        };
+        let Some(ap_dummy_ctrl_pa) = alloc.alloc_contiguous_below_4g(1) else {
+            break;
+        };
+        if !zero_phys_pages_via_scratch(ap_rxq_pa, rxq_pages)
+            || !zero_phys_pages_via_scratch(ap_txq_pa, txq_pages)
+            || !zero_phys_pages_via_scratch(ap_buf_rx_pa, buf_rx_pages)
+            || !zero_phys_pages_via_scratch(ap_buf_tx_pa, buf_tx_pages)
+            || !zero_phys_pages_via_scratch(ap_arena_pa, ARENA_PAGES)
+            || !zero_phys_pages_via_scratch(ap_dummy_ctrl_pa, 1)
+        {
+            break;
+        }
+
+        // 2. Build `remaps` for all writable `.data` + `.bss` + stacks (skipping `ARENA`,
+        //    `MMAP_BUF`, and the 3 stack guard pages).
+        let mut rlen = 0usize;
+        let mut alloc_ok = true;
+        for s_idx in 0..boot_mmu.num_sections {
+            let sec = boot_mmu.sections[s_idx];
+            if !sec.is_write || sec.len == 0 {
+                continue;
+            }
+            let sec_start = sec.start as u64;
+            let sec_end = sec_start + (sec.len.div_ceil(PAGE_SIZE) * PAGE_SIZE) as u64;
+            let mut va = sec_start;
+            while va < sec_end {
+                if (va >= arena_va && va < arena_end)
+                    || (va >= mmap_va && va < mmap_end)
+                    || va == boot_mmu.layout.k_guard as u64
+                    || va == boot_mmu.layout.k_top_guard as u64
+                    || va == boot_mmu.layout.df_guard as u64
+                {
+                    va += PAGE_SIZE as u64;
+                    continue;
+                }
+                let pa = if va >= rxq_va && va < rxq_end {
+                    ap_rxq_pa + (va - rxq_va)
+                } else if va >= txq_va && va < txq_end {
+                    ap_txq_pa + (va - txq_va)
+                } else if va >= buf_rx_va && va < buf_rx_end {
+                    ap_buf_rx_pa + (va - buf_rx_va)
+                } else if va >= buf_tx_va && va < buf_tx_end {
+                    ap_buf_tx_pa + (va - buf_tx_va)
+                } else {
+                    let Some(frame_pa) = alloc.alloc_contiguous_below_4g(1) else {
+                        alloc_ok = false;
+                        break;
+                    };
+                    let is_stack = (va >= kstack_va && va < kstack_end)
+                        || (va >= dfstack_va && va < dfstack_end);
+                    let ok = if is_stack {
+                        zero_phys_pages_via_scratch(frame_pa, 1)
+                    } else {
+                        copy_page_to_phys_via_scratch(va, frame_pa)
+                    };
+                    if !ok {
+                        alloc_ok = false;
+                        break;
+                    }
+                    frame_pa
+                };
+                if rlen >= MAX_AP_REMAPS {
+                    alloc_ok = false;
+                    break;
+                }
+                remaps[rlen] = ApRemapEntry {
+                    vaddr: va,
+                    phys: pa,
+                    flags: rw_wb_flags,
+                };
+                rlen += 1;
+                va += PAGE_SIZE as u64;
+            }
+            if !alloc_ok {
+                break;
+            }
+        }
+        if !alloc_ok {
+            break;
+        }
+
+        // 3. Patch AP `c`'s private `LIVE_NET.core_id`, zero AP `c`'s `LIVE_DRBG`, and configure
+        //    AP `c`'s private `LIVE_NIC` (hardware MQ pair for `c < active_pairs`, or isolated
+        //    idle AP handle for `c >= active_pairs`).
+        if !write_ap_vma_bytes(&remaps[..rlen], live_net_core_id_va, &[c as u8])
+            || !zero_ap_vma_bytes(
+                &remaps[..rlen],
+                live_drbg_va,
+                size_of::<uws_tls::drbg::FastKeyErasureDrbg>(),
+            )
+        {
+            break;
+        }
+
+        // Clone Core 0's `VirtioNet` handle into a stack copy to patch for AP `c`.
+        // SAFETY: `nic` is a valid initialized `&mut VirtioNet`; `VirtioNet` is `#[repr(C)]` plain data.
+        let mut ap_nic_bytes = [0u8; size_of::<VirtioNet>()];
+        unsafe {
+            copy_nonoverlapping(
+                (nic as *const VirtioNet).cast::<u8>(),
+                ap_nic_bytes.as_mut_ptr(),
+                size_of::<VirtioNet>(),
+            );
+        }
+        // SAFETY: `ap_nic_bytes` holds an exact bitwise copy of initialized `VirtioNet`.
+        let ap_nic = unsafe { &mut *(ap_nic_bytes.as_mut_ptr().cast::<VirtioNet>()) };
+
+        let (ap_rx_notify_pa, ap_tx_notify_pa, ap_notify_uc, ap_isr_pa, ap_isr_uc) =
+            if c < active_pairs {
+                if let Some(cfg) = nic.configure_ap_queue_pair(
+                    c as u16,
+                    apic_id,
+                    ap_rxq_pa,
+                    ap_txq_pa,
+                    ap_buf_rx_pa,
+                    ap_buf_tx_pa,
+                ) {
+                    ap_nic.apply_ap_queue_config(&cfg);
+                    active_pairs_configured = c + 1;
+                    if nic.is_modern() {
+                        if extra_mmio_len < extra_mmio_pages.len() {
+                            extra_mmio_pages[extra_mmio_len] = cfg.rx_notify_page_pa;
+                            extra_mmio_len += 1;
+                        }
+                        if extra_mmio_len < extra_mmio_pages.len() {
+                            extra_mmio_pages[extra_mmio_len] = cfg.tx_notify_page_pa;
+                            extra_mmio_len += 1;
+                        }
+                        (
+                            cfg.rx_notify_page_pa,
+                            cfg.tx_notify_page_pa,
+                            true,
+                            boot_mmu.isr_pa,
+                            boot_mmu.isr_uncacheable,
+                        )
+                    } else {
+                        let Some(dummy_notify_pa) = alloc.alloc_contiguous_below_4g(1) else {
+                            break;
+                        };
+                        if !zero_phys_pages_via_scratch(dummy_notify_pa, 1) {
+                            break;
+                        }
+                        (
+                            dummy_notify_pa,
+                            dummy_notify_pa,
+                            false,
+                            VirtioNet::legacy_dummy_isr_pa(),
+                            false,
+                        )
+                    }
+                } else {
+                    let Some(dummy_notify_pa) = alloc.alloc_contiguous_below_4g(1) else {
+                        break;
+                    };
+                    if !zero_phys_pages_via_scratch(dummy_notify_pa, 1) {
+                        break;
+                    }
+                    ap_nic.configure_idle_ap(ap_buf_rx_pa, ap_buf_tx_pa);
+                    (
+                        dummy_notify_pa,
+                        dummy_notify_pa,
+                        false,
+                        VirtioNet::legacy_dummy_isr_pa(),
+                        false,
+                    )
+                }
+            } else {
+                let Some(dummy_notify_pa) = alloc.alloc_contiguous_below_4g(1) else {
+                    break;
+                };
+                if !zero_phys_pages_via_scratch(dummy_notify_pa, 1) {
+                    break;
+                }
+                ap_nic.configure_idle_ap(ap_buf_rx_pa, ap_buf_tx_pa);
+                (
+                    dummy_notify_pa,
+                    dummy_notify_pa,
+                    false,
+                    VirtioNet::legacy_dummy_isr_pa(),
+                    false,
+                )
+            };
+
+        if !write_ap_vma_bytes(&remaps[..rlen], live_nic_va, &ap_nic_bytes) {
+            break;
+        }
+
+        // 4. Build `CR3[c]` via Verus-verified `uws_mmu::build_ap_page_tables`.
+        if !mmu::map_scratch_range(BOOT_SCRATCH_BASE as u64, ap_arena_pa, ARENA_PAGES, true) {
+            break;
+        }
+        let ap_pml4_pa = ap_arena_pa + (offset_of!(PageTableArena, pml4) as u64);
+        let ap_pool_pa = ap_arena_pa + (offset_of!(PageTableArena, pool) as u64);
+        let fixed = ApFixedMappings {
+            boot_seed_pa: acpi_info.boot_seed_pa,
+            core0_ctrl_read_pa: acpi_info.core0_ctrl_pa,
+            core0_ctrl_write_dummy_pa: ap_dummy_ctrl_pa,
+            notify_pa: ap_rx_notify_pa,
+            notify_uncacheable: ap_notify_uc,
+            isr_pa: ap_isr_pa,
+            isr_uncacheable: ap_isr_uc,
+            lapic_pa: acpi_info.topology.lapic_phys_base,
+            bsp_arena_va: arena_va,
+            bsp_arena_pages: arena_pages,
+            mmap_buf_va: mmap_va,
+            mmap_buf_pages: mmap_pages,
+        };
+        // SAFETY: `BOOT_SCRATCH_BASE` maps `ap_arena_pa` (`ARENA_PAGES` zeroed pages) `RW- | NX`.
+        let build_ok = unsafe {
+            let ap_arena = &mut *(BOOT_SCRATCH_BASE as *mut PageTableArena);
+            match build_ap_page_tables(
+                ap_arena,
+                ap_pml4_pa,
+                ap_pool_pa,
+                boot_mmu.max_phys_bits,
+                &boot_mmu.layout,
+                &boot_mmu.sections[..boot_mmu.num_sections],
+                &remaps[..rlen],
+                &fixed,
+            ) {
+                Ok(_) => {
+                    let mut ok = true;
+                    if ap_tx_notify_pa != ap_rx_notify_pa {
+                        let nf = if ap_notify_uc {
+                            rw_uc_flags
+                        } else {
+                            rw_wb_flags
+                        };
+                        if ap_arena
+                            .map_page_4k((MMIO_NOTIFY_BASE + PAGE_SIZE) as u64, ap_tx_notify_pa, nf)
+                            .is_err()
+                        {
+                            ok = false;
+                        }
+                    }
+                    // Temporarily map `trampoline_pa` 1:1 `R-X` for SIPI bring-up only.
+                    if ok
+                        && ap_arena
+                            .map_page_4k(trampoline_pa, trampoline_pa, PTE_PRESENT | PTE_ACCESSED)
+                            .is_err()
+                    {
+                        ok = false;
+                    }
+                    ok
+                }
+                Err(_) => false,
+            }
+        };
+        let _ = mmu::unmap_scratch_range(BOOT_SCRATCH_BASE as u64, ARENA_PAGES);
+        if !build_ok {
+            println!("uws: SMP: build_ap_page_tables failed for AP ", c);
+            break;
+        }
+
+        ap_arena_pas[c] = ap_arena_pa;
+        ap_pml4_pas[c] = ap_pml4_pa;
+        ap_dummy_ctrl_pas[c] = ap_dummy_ctrl_pa;
+        built_cores = c + 1;
+    }
+
+    if built_cores <= 1 {
+        let _ = zero_phys_pages_via_scratch(trampoline_pa, 1);
+        lock_down_single_core(nic, &boot_mmu, &acpi_info, lapic_mapped);
+        return;
+    }
+
+    // 5. Boot each prepared AP `c in 1..built_cores` sequentially via INIT -> 10 ms -> SIPI -> 200 us -> SIPI.
+    let sipi_vec = (trampoline_pa >> 12) as u8;
+    let mut online_cores = 1usize;
+    for c in 1..built_cores {
+        let apic_id = acpi_info.topology.apic_ids[c];
+        if !patch_trampoline_mailbox(trampoline_pa, ap_pml4_pas[c] as u32, c as u64) {
+            println!(
+                "uws: SMP: FATAL: failed to patch trampoline mailbox for AP ",
+                c
+            );
+            crate::scrub_live_secrets();
+            arch::fatal_reboot_or_halt();
+        }
+        arch::lapic_send_init_ipi(apic_id);
+        arch::delay_us_pit(10_000);
+        arch::lapic_send_sipi(apic_id, sipi_vec);
+        arch::delay_us_pit(200);
+        if read_ap_boot_ack(ap_dummy_ctrl_pas[c]) == 0 {
+            arch::lapic_send_sipi(apic_id, sipi_vec);
+        }
+
+        // Wait up to ~500 ms for AP `c` to complete `ap_rust_init` and set `ap_boot_ack = 1`.
+        let mut acked = false;
+        for _ in 0..500u32 {
+            if read_ap_boot_ack(ap_dummy_ctrl_pas[c]) != 0 {
+                acked = true;
+                break;
+            }
+            arch::delay_us_pit(1_000);
+        }
+        if !acked {
+            println!(
+                "uws: SMP: FATAL: AP ",
+                c,
+                " (apic_id=",
+                apic_id,
+                ") timed out waiting for boot ack; scrubbing secrets and halting"
+            );
+            crate::scrub_live_secrets();
+            arch::fatal_reboot_or_halt();
+        }
+        online_cores = c + 1;
+    }
+
+    // 6. Activate multi-queue steering over `CTRL_VQ` AFTER AP queues `2..2*active_pairs`
+    //    are initialized and populated by APs (keeping `curr_queue_pairs == 1` during `boot_phase`!).
+    let final_active_pairs = if active_pairs_configured > 1 {
+        if !nic.set_mq_pairs(active_pairs_configured as u16) {
+            println!(
+                "uws: SMP: FATAL: CTRL_VQ VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET(",
+                active_pairs_configured, ") failed"
+            );
+            crate::scrub_live_secrets();
+            arch::fatal_reboot_or_halt();
+        }
+        active_pairs_configured
+    } else {
+        1
+    };
+
+    // 7. Strict Lock-Down on Core 0 BEFORE releasing `SMP_ENTER_SERVE_LOOP = 1`:
+    //    (7a) Unmap `trampoline_pa` from EVERY AP `CR3[c]` (`1..online_cores`) and zero physical
+    //         `trampoline_pa` (`4096 B`).
+    for &ap_arena_pa in ap_arena_pas.iter().take(online_cores).skip(1) {
+        assert!(
+            mmu::map_scratch_range(BOOT_SCRATCH_BASE as u64, ap_arena_pa, ARENA_PAGES, true),
+            "failed to map AP arena for trampoline unmap"
+        );
+        // SAFETY: `BOOT_SCRATCH_BASE` maps AP `c`'s `PageTableArena` `RW- | NX`.
+        unsafe {
+            let ap_arena = &mut *(BOOT_SCRATCH_BASE as *mut PageTableArena);
+            assert!(
+                ap_arena.unmap_page_4k(trampoline_pa).is_ok(),
+                "failed to unmap trampoline_pa from AP CR3"
+            );
+        }
+        assert!(
+            mmu::unmap_scratch_range(BOOT_SCRATCH_BASE as u64, ARENA_PAGES),
+            "failed to unmap BOOT_SCRATCH_BASE after trampoline unmap"
+        );
+    }
+    assert!(
+        zero_phys_pages_via_scratch(trampoline_pa, 1),
+        "failed to zero physical trampoline_pa"
+    );
+
+    //    (7b) Unmap boot-only MMIO ranges from Core 0's `CR3[0]`.
+    assert!(
+        mmu::unmap_boot_mmio_ranges(),
+        "failed to unmap boot MMIO ranges from Core 0 CR3"
+    );
+
+    //    (7c) Map `ap_arena[1..online_cores]` strictly `R-- | NX` at `BOOT_SCRATCH_BASE` so
+    //         `verify_smp_arenas_isolated_exec` verifies the exact final immutable tables with
+    //         ZERO writable page-table mappings on ANY core `(I-2)`.
+    for (c, &ap_arena_pa) in ap_arena_pas.iter().enumerate().take(online_cores).skip(1) {
+        let ro_va = (BOOT_SCRATCH_BASE as u64) + ((c - 1) * size_of::<PageTableArena>()) as u64;
+        assert!(
+            mmu::map_scratch_range(ro_va, ap_arena_pa, ARENA_PAGES, false),
+            "failed to map AP arena R-- for isolation audit"
+        );
+    }
+
+    //    (7d) Lock Core 0's `ARENA` strictly `R-- | NX` and reload `CR3[0]` to flush TLB.
+    assert!(
+        mmu::lock_arena_ro_and_flush(),
+        "failed to lock Core 0 ARENA read-only"
+    );
+
+    //    (7e) Run Verus-verified `verify_smp_arenas_isolated_exec` (`theorem_smp_same_vma_cr3_isolation`,
+    //         checking `(I-1)..(I-5)` across ALL `0..online_cores`!) — fail closed on rejection!
+    verify_and_assert_smp_isolation(
+        online_cores,
+        BOOT_SCRATCH_BASE as u64,
+        &boot_mmu,
+        &acpi_info,
+        lapic_mapped,
+        &extra_mmio_pages[..extra_mmio_len],
+    );
+
+    //    (7f) Publish `SMP_ENTER_SERVE_LOOP = 1` into `CORE0_CTRL_WRITE_BASE` so all APs
+    //         reload their `CR3` (flushing `< 1 MiB` trampoline TLB entries) and enter
+    //         M2-certified `uws_ap_enter_serve_loop -> serve_loop`!
+    // SAFETY: `CORE0_CTRL_WRITE_BASE` is mapped `RW- | NX` on Core 0 to `core0_ctrl_pa`.
+    unsafe {
+        let ctrl_rw = &*(CORE0_CTRL_WRITE_BASE as *const Core0CtrlPage);
+        ctrl_rw.smp_enter_serve_loop.store(1, Ordering::Release);
+    }
+    fence(Ordering::SeqCst);
+
+    println!(
+        "uws: SMP: ",
+        online_cores,
+        " cores online (active_pairs=",
+        final_active_pairs,
+        ", mq=",
+        nic.mq_negotiated() as u8,
+        ", trampoline=",
+        serial::Hex(trampoline_pa),
+        " unmapped+zeroed), CR3 isolation verified, ARENA locked R--"
+    );
+}

@@ -19,8 +19,8 @@ use super::super::secrecy_policy::{
 };
 use super::super::steady_state::{
     STEADY_STATE_STACK_BYTES, SafetyCertSummary, StaticGlobalRegion, SteadyStatePlacement,
-    build_steady_state_layout, build_uws_irq_eoi_isr_cert, collect_steady_state_globals,
-    compute_transitive_static_refs,
+    build_serve_loop_safety_layout, build_steady_state_layout, build_uws_irq_eoi_isr_cert,
+    collect_steady_state_globals, compute_transitive_static_refs,
 };
 use uws_ct_dag::dag::SymDag;
 use uws_ct_dag::pe::PeSections;
@@ -2927,6 +2927,34 @@ pub fn verify_safety_compositional_on_pe_at(
 }
 
 #[allow(dead_code)]
+pub fn verify_serve_loop_safety_compositional_on_pe_with_bundle(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    sentinel_rip: u64,
+    per_module_deadline_secs: u64,
+    verbose: bool,
+) -> Result<
+    (
+        SafetyCertSummary,
+        OwnedSteadyStateLayout,
+        Vec<OwnedFuncCert>,
+        Option<u16>,
+    ),
+    String,
+> {
+    let placement = SteadyStatePlacement::from_kernel_map(symbols)?;
+    verify_safety_compositional_inner(
+        pe,
+        symbols,
+        sentinel_rip,
+        per_module_deadline_secs,
+        verbose,
+        placement,
+        true,
+    )
+}
+
+#[allow(dead_code)]
 pub fn verify_safety_compositional_on_pe_at_with_bundle(
     pe: &PeSections,
     symbols: &[(u64, String)],
@@ -2943,17 +2971,72 @@ pub fn verify_safety_compositional_on_pe_at_with_bundle(
     ),
     String,
 > {
+    verify_safety_compositional_inner(
+        pe,
+        symbols,
+        sentinel_rip,
+        per_module_deadline_secs,
+        verbose,
+        placement,
+        false,
+    )
+}
+
+fn verify_safety_compositional_inner(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    sentinel_rip: u64,
+    per_module_deadline_secs: u64,
+    verbose: bool,
+    placement: SteadyStatePlacement,
+    serve_loop_root: bool,
+) -> Result<
+    (
+        SafetyCertSummary,
+        OwnedSteadyStateLayout,
+        Vec<OwnedFuncCert>,
+        Option<u16>,
+    ),
+    String,
+> {
     let globals = collect_steady_state_globals(symbols)?;
     super::super::steady_state::verify_isr_standalone(pe, symbols)?;
     let isr_cert = build_uws_irq_eoi_isr_cert(pe, symbols)?;
     let isr_entry_rip = isr_cert.entry_rip;
-    let (mut layout, ret_addr_node) =
-        build_steady_state_layout(pe, symbols, sentinel_rip, &globals, placement)?;
-    let (func_static_refs, indirect_branches) =
-        compute_transitive_static_refs(pe, symbols, layout.run_network_rip, &globals)?;
+    let (mut layout, ret_addr_node) = if serve_loop_root {
+        build_serve_loop_safety_layout(pe, symbols, sentinel_rip, &globals, placement)?
+    } else {
+        build_steady_state_layout(pe, symbols, sentinel_rip, &globals, placement)?
+    };
+    let root_name = if serve_loop_root {
+        "serve_loop"
+    } else {
+        "run_network"
+    };
+    let root_cache_tag: &[u8] = if serve_loop_root {
+        b"M2_SL_ROOT"
+    } else {
+        b"M2_ROOT"
+    };
+    // Always compute `func_static_refs` from `run_network` so the boundary contract table and
+    // `cert-cache` keys are 100% identical between `run_network` and `serve_loop` M2 certifications.
+    let run_network_rip = find_module_rip(symbols, "run_network")
+        .ok_or_else(|| "missing `run_network` symbol in build/uws-kernel.map".to_string())?;
+    let (func_static_refs, rn_indirect) =
+        compute_transitive_static_refs(pe, symbols, run_network_rip, &globals)?;
+    let (_, root_indirect) = if serve_loop_root {
+        compute_transitive_static_refs(pe, symbols, layout.run_network_rip, &globals)?
+    } else {
+        (HashMap::new(), rn_indirect)
+    };
+    let indirect_branches = if serve_loop_root {
+        root_indirect
+    } else {
+        rn_indirect
+    };
     if indirect_branches > 0 {
         return Err(format!(
-            "M2 CFI gate failed: {indirect_branches} indirect branches in steady-state graph"
+            "M2 CFI gate failed: {indirect_branches} indirect branches in `{root_name}` steady-state graph"
         ));
     }
 
@@ -2986,7 +3069,7 @@ pub fn verify_safety_compositional_on_pe_at_with_bundle(
         let use_cache = cache_enabled(false);
         let root_cache_entry = if use_cache {
             Some(build_layout_cache_key_and_manifest(
-                b"M2_ROOT",
+                root_cache_tag,
                 pe,
                 symbols,
                 &table,
@@ -3068,7 +3151,7 @@ pub fn verify_safety_compositional_on_pe_at_with_bundle(
         let root_dag =
             SymDag::from_nodes(root_layout.num_func_vars, root_layout.func_nodes.clone());
         let root_cert = builder.certify_function_with_invs(
-            "run_network".to_string(),
+            root_name.to_string(),
             root_layout.run_network_rip,
             root_dag,
             ret_addr_node,

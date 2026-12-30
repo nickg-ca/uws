@@ -2757,3 +2757,942 @@ pub fn verify_post_ebs_enter_trampoline_m2(
         if_true_df_true_verified: true,
     })
 }
+
+/// Decode and structurally verify `uws_enter_serve_loop`:
+/// ```asm
+/// cli
+/// cld
+/// mov r8, rcx
+/// lea rsp, [rip + KERNEL_STACK + 528384]
+/// lea rcx, [rip + LIVE_NIC]
+/// lea rdx, [rip + LIVE_CONTENT]
+/// call serve_loop
+/// ud2
+/// ```
+fn decode_serve_loop_trampoline(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    is_ap: bool,
+) -> Result<(u64, u64, u64, u64, u64, u64), String> {
+    let sym_name = if is_ap {
+        "uws_ap_enter_serve_loop"
+    } else {
+        "uws_enter_serve_loop"
+    };
+    let tramp_rip = find_symbol_exact_or_contains(symbols, sym_name, sym_name)?;
+    let serve_loop_rip = find_symbol_vma(symbols, "10serve_loop")?;
+    let (kstack_base, _) =
+        find_static_exact_or_contains(symbols, "KERNEL_STACK", "KERNEL_STACK", 0)?;
+    let (live_nic_base, _) = find_static_exact_or_contains(symbols, "LIVE_NIC", "LIVE_NIC", 0)?;
+    let (live_content_base, _) =
+        find_static_exact_or_contains(symbols, "LIVE_CONTENT", "LIVE_CONTENT", 0)?;
+    let expected_stack_top = kstack_base.wrapping_add(KERNEL_STACK_TOP_OFFSET);
+
+    let mut cur = tramp_rip;
+    let mut insts: Vec<(u64, X86Inst, usize, u64)> = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let (inst, len) = decode_at_rip(pe.code_base, &pe.code, cur)?;
+        let next = cur.wrapping_add(len as u64);
+        insts.push((cur, inst, len, next));
+        cur = next;
+    }
+
+    if !matches!(insts[0].1, X86Inst::Cli) {
+        return Err(format!(
+            "{sym_name}[0]: expected `cli`, got {:?}",
+            insts[0].1
+        ));
+    }
+    if !matches!(insts[1].1, X86Inst::Cld) {
+        return Err(format!(
+            "{sym_name}[1]: expected `cld`, got {:?}",
+            insts[1].1
+        ));
+    }
+    let check_lea_rip_rel = |idx: usize, expected_reg: u8, expected_target: u64, what: &str| {
+        match insts[idx].1 {
+            X86Inst::Lea { dst_reg, addr, .. }
+                if dst_reg == expected_reg
+                    && addr.rip_rel
+                    && addr.base.is_none()
+                    && addr.index.is_none() =>
+            {
+                let target = insts[idx].3.wrapping_add(addr.disp as u64);
+                if target != expected_target {
+                    return Err(format!(
+                        "{sym_name}[{idx}] ({what}): target {target:#x} != expected {expected_target:#x}"
+                    ));
+                }
+                Ok(())
+            }
+            other => Err(format!(
+                "{sym_name}[{idx}] ({what}): expected RIP-relative `lea`, got {other:?}"
+            )),
+        }
+    };
+    if is_ap {
+        check_lea_rip_rel(2, REG_RSP, expected_stack_top, "RSP = kernel_stack_top")?;
+        check_lea_rip_rel(3, REG_RCX, live_nic_base, "RCX = &LIVE_NIC")?;
+        check_lea_rip_rel(4, REG_RDX, live_content_base, "RDX = &LIVE_CONTENT")?;
+        if !matches!(
+            insts[5].1,
+            X86Inst::AluBin {
+                bin_op: AluOp::Xor,
+                width: Width::W32,
+                dst: uws_x86_ct::isa::model::RegOrMem::Reg(uws_ct_dag::dag::REG_R8),
+                src_op: uws_x86_ct::isa::model::Operand::Reg(uws_ct_dag::dag::REG_R8),
+                ..
+            }
+        ) {
+            return Err(format!(
+                "{sym_name}[5]: expected `xor r8d, r8d`, got {:?}",
+                insts[5].1
+            ));
+        }
+    } else {
+        if !matches!(
+            insts[2].1,
+            X86Inst::Mov {
+                width: Width::W64,
+                dst: uws_x86_ct::isa::model::RegOrMem::Reg(uws_ct_dag::dag::REG_R8),
+                src_op: uws_x86_ct::isa::model::Operand::Reg(REG_RCX),
+                ..
+            }
+        ) {
+            return Err(format!(
+                "{sym_name}[2]: expected `mov r8, rcx`, got {:?}",
+                insts[2].1
+            ));
+        }
+        check_lea_rip_rel(3, REG_RSP, expected_stack_top, "RSP = kernel_stack_top")?;
+        check_lea_rip_rel(4, REG_RCX, live_nic_base, "RCX = &LIVE_NIC")?;
+        check_lea_rip_rel(5, REG_RDX, live_content_base, "RDX = &LIVE_CONTENT")?;
+    }
+
+    let call_ret_rip = match insts[6].1 {
+        X86Inst::Call { target } if target == serve_loop_rip => insts[6].3,
+        other => {
+            return Err(format!(
+                "{sym_name}[6]: expected `call serve_loop` ({serve_loop_rip:#x}), got {other:?}"
+            ));
+        }
+    };
+    if !matches!(insts[7].1, X86Inst::Ud2) {
+        return Err(format!(
+            "{sym_name}[7]: expected `ud2`, got {:?}",
+            insts[7].1
+        ));
+    }
+    check_code_range_reloc_free(pe, sym_name, tramp_rip, cur)?;
+
+    Ok((
+        tramp_rip,
+        call_ret_rip,
+        serve_loop_rip,
+        expected_stack_top,
+        live_nic_base,
+        live_content_base,
+    ))
+}
+
+/// Decode and structurally verify `uws_enter_serve_loop`.
+pub fn decode_enter_serve_loop_trampoline(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+) -> Result<(u64, u64, u64, u64, u64, u64), String> {
+    decode_serve_loop_trampoline(pe, symbols, false)
+}
+
+/// Decode and structurally verify `uws_ap_enter_serve_loop`.
+pub fn decode_ap_enter_serve_loop_trampoline(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+) -> Result<(u64, u64, u64, u64, u64, u64), String> {
+    decode_serve_loop_trampoline(pe, symbols, true)
+}
+
+/// Resolve the return RIP right after `call serve_loop` inside `uws_enter_serve_loop`.
+pub fn resolve_enter_serve_loop_trampoline_ret_rip(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+) -> Result<u64, String> {
+    let (_, call_ret_rip, _, _, _, _) = decode_serve_loop_trampoline(pe, symbols, false)?;
+    Ok(call_ret_rip)
+}
+
+/// Resolve the return RIP right after `call serve_loop` inside `uws_ap_enter_serve_loop`.
+pub fn resolve_ap_enter_serve_loop_trampoline_ret_rip(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+) -> Result<u64, String> {
+    let (_, call_ret_rip, _, _, _, _) = decode_serve_loop_trampoline(pe, symbols, true)?;
+    Ok(call_ret_rip)
+}
+
+/// Certify `uws_enter_serve_loop` -> `serve_loop` through frozen `check_m2_bundle` (+ `IF=true & DF=true`).
+pub fn verify_enter_serve_loop_trampoline_m2(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    sl_layout: &OwnedSteadyStateLayout,
+    sl_funcs: &[OwnedFuncCert],
+    sl_irq_idx: Option<u16>,
+) -> Result<TrampolineCertSummary, String> {
+    verify_serve_loop_trampoline_m2_inner(pe, symbols, sl_layout, sl_funcs, sl_irq_idx, false)
+}
+
+/// Certify `uws_ap_enter_serve_loop` -> `serve_loop` through frozen `check_m2_bundle` (+ `IF=true & DF=true`).
+pub fn verify_ap_enter_serve_loop_trampoline_m2(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    sl_layout: &OwnedSteadyStateLayout,
+    sl_funcs: &[OwnedFuncCert],
+    sl_irq_idx: Option<u16>,
+) -> Result<TrampolineCertSummary, String> {
+    verify_serve_loop_trampoline_m2_inner(pe, symbols, sl_layout, sl_funcs, sl_irq_idx, true)
+}
+
+fn verify_serve_loop_trampoline_m2_inner(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    sl_layout: &OwnedSteadyStateLayout,
+    sl_funcs: &[OwnedFuncCert],
+    sl_irq_idx: Option<u16>,
+    is_ap: bool,
+) -> Result<TrampolineCertSummary, String> {
+    let sym_name = if is_ap {
+        "uws_ap_enter_serve_loop"
+    } else {
+        "uws_enter_serve_loop"
+    };
+    let (tramp_rip, call_ret_rip, serve_loop_rip, stack_top, nic_base, content_base) =
+        decode_serve_loop_trampoline(pe, symbols, is_ap)?;
+
+    if sl_layout.run_network_rip != serve_loop_rip {
+        return Err(format!(
+            "{sym_name} serve_loop RIP mismatch: {serve_loop_rip:#x} != layout {:#x}",
+            sl_layout.run_network_rip
+        ));
+    }
+    if sl_layout.stack_top != stack_top {
+        return Err(format!(
+            "{sym_name} stack_top mismatch: {stack_top:#x} != layout {:#x}",
+            sl_layout.stack_top
+        ));
+    }
+    if sl_layout.sentinel_rip != call_ret_rip {
+        return Err(format!(
+            "{sym_name} call_ret_rip {call_ret_rip:#x} != serve_loop layout sentinel_rip {:#x}",
+            sl_layout.sentinel_rip
+        ));
+    }
+    let Some(sl_root) = sl_funcs.first() else {
+        return Err("empty serve_loop M2 bundle".to_string());
+    };
+    if sl_root.entry_rip != serve_loop_rip {
+        return Err("serve_loop M2 bundle funcs[0] is not serve_loop".to_string());
+    }
+    if sl_root.alt_exit.is_some() {
+        return Err("serve_loop M2 bundle unexpectedly has alt_exit".to_string());
+    }
+    if sl_root.num_func_vars != 1 {
+        return Err(format!(
+            "serve_loop M2 bundle expected 1 func var (`not_after_unix`), got {}",
+            sl_root.num_func_vars
+        ));
+    }
+    if sl_root.num_exit_vars > sl_root.num_func_vars {
+        return Err(format!(
+            "serve_loop M2 bundle has unexpected extra exit vars: {} > {}",
+            sl_root.num_exit_vars, sl_root.num_func_vars
+        ));
+    }
+
+    let placement = SteadyStatePlacement::from_kernel_map(symbols)?;
+    if placement.nic_base != nic_base || placement.content_base != content_base {
+        return Err(format!(
+            "{sym_name} arg bases ({nic_base:#x}, {content_base:#x}) != placement ({:#x}, {:#x})",
+            placement.nic_base, placement.content_base
+        ));
+    }
+
+    let sl_efn = sl_root.entry_func_node_len as usize;
+    let sl_fn_len = sl_root.func_nodes.len();
+
+    // Build trampoline `FuncCert` reusing `sl_root`'s entry DAG & regions (with `regions[0]`
+    // extended to `stack_top` and `regions[1]` dropped because the trampoline never returns).
+    let mut tramp_dag =
+        SymDag::from_nodes(sl_root.num_func_vars, sl_root.func_nodes[..sl_efn].to_vec());
+    let c0_node = tramp_dag.const_u64(0);
+    let non_isr_floor = placement.non_isr_stack_floor();
+    let full_stack_len = stack_top - non_isr_floor;
+    let full_stack_len_n = tramp_dag.const_u64(full_stack_len);
+    let ret_addr_node = tramp_dag.const_u64(call_ret_rip);
+    let non_isr_floor_n = tramp_dag.const_u64(non_isr_floor);
+    let stack_top_n = tramp_dag.const_u64(stack_top);
+    let v_rsp_var = tramp_dag.alloc_var();
+    let v_rsp_n = tramp_dag.var(v_rsp_var);
+
+    let mut tramp_preconds = sl_root.preconditions.clone();
+    let mut tramp_precond_steps = sl_root.precond_steps.clone();
+    let lo_idx = tramp_preconds.len() as u16;
+    let c_lo = uws_x86_ct::symbolic::domain::Constraint::Ule {
+        a: non_isr_floor_n,
+        b: v_rsp_n,
+    };
+    tramp_preconds.push(c_lo);
+    tramp_precond_steps.push(uws_x86_ct::symbolic::domain::VerifiedStep {
+        out: c_lo,
+        rule: uws_x86_ct::symbolic::domain::ProofRule::Premise { idx: lo_idx },
+    });
+    let hi_idx = tramp_preconds.len() as u16;
+    let c_hi = uws_x86_ct::symbolic::domain::Constraint::Ule {
+        a: v_rsp_n,
+        b: stack_top_n,
+    };
+    tramp_preconds.push(c_hi);
+    tramp_precond_steps.push(uws_x86_ct::symbolic::domain::VerifiedStep {
+        out: c_hi,
+        rule: uws_x86_ct::symbolic::domain::ProofRule::Premise { idx: hi_idx },
+    });
+
+    let mut tramp_regions = sl_root.regions.clone();
+    tramp_regions[0].len_node = full_stack_len_n;
+    let mut tramp_region_invs = sl_root.region_invs.clone();
+    for inv in &mut tramp_region_invs {
+        if inv.region_idx >= 2 {
+            inv.region_idx -= 1;
+        }
+        if let uws_x86_ct::symbolic::domain::RegionValInvKind::PtrInRegion {
+            target_region, ..
+        } = &mut inv.kind
+        {
+            if *target_region >= 2 {
+                *target_region -= 1;
+            }
+        }
+    }
+    let mut tramp_overrides = sl_root.entry_overrides.clone();
+    for ov in &mut tramp_overrides {
+        if ov.region_idx >= 2 {
+            ov.region_idx -= 1;
+        }
+    }
+    tramp_regions.remove(1);
+
+    let mut tramp_ctx = ProofCtx::new(tramp_preconds.clone());
+    tramp_ctx.steps = tramp_precond_steps;
+    uws_ct_explorer::explorer::prove_all_func_regions_valid(
+        &mut tramp_dag,
+        &mut tramp_ctx,
+        &tramp_regions,
+        pe.rdata_base,
+        &pe.rdata,
+    )?;
+    for inv in &mut tramp_region_invs {
+        if let uws_x86_ct::symbolic::domain::RegionValInvKind::PtrInRegion {
+            target_region,
+            min_rem_const_node,
+            target_len_bound_step,
+            ..
+        } = &mut inv.kind
+        {
+            let tgt_len_n = tramp_regions[*target_region as usize].len_node;
+            if let Some(st) = tramp_ctx.prove_ule(&mut tramp_dag, *min_rem_const_node, tgt_len_n) {
+                *target_len_bound_step = st;
+            }
+        }
+    }
+    let tramp_precond_steps = tramp_ctx.steps;
+
+    let find_var_node = |nodes: &[SymNode], v: u16| -> Result<u16, String> {
+        nodes
+            .iter()
+            .position(|n| matches!(*n, SymNode::Var(idx) if idx == v))
+            .map(|i| i as u16)
+            .ok_or_else(|| format!("missing SymNode::Var({v}) in {sym_name} trampoline DAG"))
+    };
+    let mut tramp_var_subst = Vec::with_capacity(tramp_dag.num_vars as usize);
+    for v in 0..tramp_dag.num_vars {
+        tramp_var_subst.push(find_var_node(&tramp_dag.nodes, v)?);
+    }
+    let v_not_after_n = tramp_var_subst[0];
+    let callee_var_subst: Vec<u16> = if is_ap {
+        vec![c0_node]
+    } else {
+        vec![v_not_after_n]
+    };
+    let callee_node_map: Vec<u16> = if is_ap {
+        uws_ct_explorer::explorer::embed_nodes_into_dag(
+            &sl_root.func_nodes,
+            sl_efn,
+            &callee_var_subst,
+            &mut tramp_dag,
+        )?
+    } else {
+        (0..sl_efn as u16).collect()
+    };
+    let mut full_cal_nm: Vec<u16> = callee_node_map.clone();
+    let mut callee_exit_node_map: Vec<u16> = Vec::with_capacity(sl_fn_len - sl_efn);
+    if sl_fn_len > sl_efn {
+        let embedded = uws_ct_explorer::explorer::embed_nodes_into_dag(
+            &sl_root.func_nodes,
+            sl_fn_len,
+            &callee_var_subst,
+            &mut tramp_dag,
+        )?;
+        for &m in &embedded[sl_efn..sl_fn_len] {
+            callee_exit_node_map.push(m);
+            full_cal_nm.push(m);
+        }
+    }
+
+    let mapped_post: Vec<uws_x86_ct::symbolic::domain::Constraint> = sl_root
+        .postconditions
+        .iter()
+        .map(|c| uws_x86_ct::symbolic::domain::map_constraint_exec(*c, &full_cal_nm))
+        .collect();
+    let mut ud2_assumptions = tramp_preconds.clone();
+    ud2_assumptions.extend_from_slice(&mapped_post);
+    let ud2_steps: Vec<uws_x86_ct::symbolic::domain::VerifiedStep> = ud2_assumptions
+        .iter()
+        .enumerate()
+        .map(|(i, &out)| uws_x86_ct::symbolic::domain::VerifiedStep {
+            out,
+            rule: uws_x86_ct::symbolic::domain::ProofRule::Premise { idx: i as u16 },
+        })
+        .collect();
+    let ud2_false_step = ud2_steps
+        .iter()
+        .position(|st| matches!(st.out, uws_x86_ct::symbolic::domain::Constraint::Ne { a, b } if a == b))
+        .ok_or_else(|| {
+            format!(
+                "serve_loop M2 bundle postconditions do not contain a syntactic contradiction (`Ne(x, x)`): {:?}",
+                sl_root.postconditions
+            )
+        })? as u16;
+    let mut ud2_regs = [AbsByte::Secret; 128];
+    for slot in 32..40usize {
+        ud2_regs[slot] = match sl_root.exit_core.regs[slot] {
+            AbsByte::Secret => AbsByte::Secret,
+            AbsByte::Const(c) => AbsByte::Const(c),
+            AbsByte::Param(_) | AbsByte::CallerXmm(_) => AbsByte::Secret,
+            AbsByte::PubExpr { node, byte_idx } => AbsByte::PubExpr {
+                node: full_cal_nm[node as usize],
+                byte_idx,
+            },
+        };
+    }
+    let ud2_blk = OwnedBlockCert {
+        num_vars: tramp_dag.num_vars,
+        num_entry_vars: tramp_dag.num_vars,
+        num_entry_assumptions: ud2_assumptions.len() as u16,
+        fresh_vars: Vec::new(),
+        entry_node_len: tramp_dag.nodes.len() as u16,
+        nodes: tramp_dag.nodes.clone(),
+        assumptions: ud2_assumptions,
+        entry_core: SymCoreState {
+            regs: ud2_regs,
+            flags: SymFlags {
+                cf: AbsFlag::Secret,
+                pf: AbsFlag::Secret,
+                af: AbsFlag::Secret,
+                zf: AbsFlag::Secret,
+                sf: AbsFlag::Secret,
+                of: AbsFlag::Secret,
+                df: AbsFlag::Const(false),
+                if_flag: AbsFlag::Const(false),
+            },
+            rip: call_ret_rip,
+        },
+        entry_overrides: Vec::new(),
+        steps: ud2_steps,
+        inst_hints: Vec::new(),
+        term: OwnedTermCert::Ud2Unreachable(uws_x86_ct::symbolic::cert::Ud2Cert {
+            false_step: ud2_false_step,
+            alt_step: None,
+        }),
+    };
+
+    let make_tramp_block = |if_flag: AbsFlag, df_flag: AbsFlag| -> Result<OwnedBlockCert, String> {
+        let mut b_dag = SymDag::from_nodes(tramp_dag.num_vars, tramp_dag.nodes.clone());
+        let b_assumptions = tramp_preconds.clone();
+        let mut b_ctx = ProofCtx::new(b_assumptions.clone());
+        b_ctx.import_premises_and_saturate(&mut b_dag);
+        let mut b_fresh = Vec::new();
+
+        let mut init_regs = [AbsByte::Secret; 128];
+        write_reg_local(
+            &mut init_regs,
+            REG_RSP,
+            Width::W64,
+            true,
+            uws_ct_dag::dag::abs_word_from_node(v_rsp_n),
+        );
+        if !is_ap {
+            write_reg_local(
+                &mut init_regs,
+                REG_RCX,
+                Width::W64,
+                true,
+                uws_ct_dag::dag::abs_word_from_node(v_not_after_n),
+            );
+        }
+        let entry_core = SymCoreState {
+            regs: init_regs,
+            flags: SymFlags {
+                cf: AbsFlag::Secret,
+                pf: AbsFlag::Secret,
+                af: AbsFlag::Secret,
+                zf: AbsFlag::Secret,
+                sf: AbsFlag::Secret,
+                of: AbsFlag::Secret,
+                df: df_flag,
+                if_flag,
+            },
+            rip: tramp_rip,
+        };
+        let mut core = entry_core;
+        let mut ov_buf = vec![
+            TrackedMemByte {
+                region_idx: 0,
+                off: 0,
+                val: AbsByte::Secret,
+            };
+            uws_x86_ct::symbolic::step::MAX_OVERRIDES
+        ];
+        let mut ov_len = tramp_overrides.len();
+        ov_buf[..ov_len].copy_from_slice(&tramp_overrides);
+
+        let mut inst_hints = Vec::with_capacity(6);
+        let mut cur_var = tramp_dag.num_vars;
+        for _ in 0..6 {
+            let (inst, inst_len) = decode_at_rip(pe.code_base, &pe.code, core.rip)?;
+            let hint = build_inst_hint(
+                &mut b_dag,
+                &mut b_ctx,
+                &mut b_fresh,
+                &mut Vec::new(),
+                &tramp_regions,
+                &tramp_region_invs,
+                pe.rdata_base,
+                &pe.rdata,
+                &core,
+                &ov_buf[..ov_len],
+                inst,
+                inst_len,
+                true,
+                false,
+                false,
+            )?;
+            let bctx = StepBlockCtx {
+                num_entry_vars: tramp_dag.num_vars,
+                fresh_vars: &b_fresh,
+                region_invs: &tramp_region_invs,
+            };
+            let mut bound_load = None;
+            if !step_sym_inst(
+                &b_dag.nodes,
+                b_dag.num_vars,
+                &tramp_regions,
+                &b_ctx.steps,
+                pe.rdata_base,
+                &pe.rdata,
+                &mut core,
+                &mut ov_buf,
+                &mut ov_len,
+                bctx,
+                &mut cur_var,
+                &mut bound_load,
+                inst,
+                inst_len as u64,
+                &hint,
+            ) {
+                return Err(format!(
+                    "{sym_name} step_sym_inst failed on {inst:?} @ {:#x}",
+                    core.rip
+                ));
+            }
+            inst_hints.push(hint);
+        }
+
+        if core.flags.if_flag != AbsFlag::Const(false) || core.flags.df != AbsFlag::Const(false) {
+            return Err(format!(
+                "{sym_name} failed to clear IF/DF before call: if={:?}, df={:?}",
+                core.flags.if_flag, core.flags.df
+            ));
+        }
+        let (call_inst, call_len) = decode_at_rip(pe.code_base, &pe.code, core.rip)?;
+        let X86Inst::Call { target } = call_inst else {
+            return Err(format!(
+                "{sym_name} inst[6] expected Call, got {call_inst:?}"
+            ));
+        };
+        if target != serve_loop_rip {
+            return Err(format!(
+                "{sym_name} Call target {target:#x} != {serve_loop_rip:#x}"
+            ));
+        }
+        let fallthrough = core.rip.wrapping_add(call_len as u64);
+        if fallthrough != call_ret_rip {
+            return Err(format!("{sym_name} fallthrough mismatch"));
+        }
+
+        let aw_rsp = read_reg_local(&core.regs, REG_RSP, Width::W64, true);
+        let rsp_hint = b_ctx
+            .prove_word_pub_masked(&mut b_dag, &aw_rsp, Width::W64)
+            .ok_or_else(|| format!("{sym_name} RSP not public before call"))?;
+        let new_rsp_val = stack_top - 8;
+        let eight_n = b_dag.const_u64(8);
+        let new_rsp_raw_node = b_dag.intern(SymNode::AluVal {
+            bin_op: AluOp::Sub,
+            w: Width::W64,
+            a: rsp_hint.node,
+            b: eight_n,
+            cf_in: uws_x86_ct::symbolic::domain::AbsFlagPub::Const(false),
+        });
+        let new_rsp_node = b_dag.const_u64(new_rsp_val);
+        let new_rsp_eq_step = b_ctx.prove_eq(&mut b_dag, new_rsp_raw_node, new_rsp_node);
+        let push_mem = b_ctx
+            .prove_mem_access(
+                &mut b_dag,
+                &tramp_regions,
+                pe.rdata_base,
+                &pe.rdata,
+                &core.regs,
+                MemAddr {
+                    base: Some(REG_RSP),
+                    index: None,
+                    disp: -8,
+                    rip_rel: false,
+                },
+                fallthrough,
+                Width::W64,
+                false,
+            )
+            .ok_or_else(|| format!("{sym_name} push_mem proof failed"))?;
+
+        let callee_precond_proofs: Vec<u16> = (0..sl_root.preconditions.len())
+            .map(|pi| {
+                let mc = uws_x86_ct::symbolic::domain::map_constraint_exec(
+                    sl_root.preconditions[pi],
+                    &callee_node_map,
+                );
+                b_ctx
+                    .steps
+                    .iter()
+                    .position(|st| st.out == mc)
+                    .map(|idx| idx as u16)
+                    .ok_or_else(|| format!("missing premise step for serve_loop precond[{pi}]"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut region_binds = Vec::with_capacity(sl_root.regions.len());
+        let caller_sb_0 = b_dag.addr_offset(tramp_regions[0].base_node, 0);
+        let base_eq_0 = b_ctx.prove_eq(
+            &mut b_dag,
+            callee_node_map[sl_root.regions[0].base_node as usize],
+            caller_sb_0,
+        );
+        region_binds.push(CalleeRegionBind {
+            caller_region_idx: 0,
+            const_sub_off: Some(0),
+            sub_off_node: None,
+            sub_base_add_node: caller_sb_0,
+            base_eq_step: base_eq_0,
+            sub_end_add_node: 0,
+            end_no_ovf_step: None,
+            end_bound_step: None,
+            sub_stride_slot: None,
+        });
+        let ret_off_in_caller = stack_top - 8 - non_isr_floor;
+        let caller_ret_base = b_dag.addr_offset(tramp_regions[0].base_node, ret_off_in_caller);
+        let ret_base_eq = b_ctx.prove_eq(
+            &mut b_dag,
+            callee_node_map[sl_root.regions[1].base_node as usize],
+            caller_ret_base,
+        );
+        region_binds.push(CalleeRegionBind {
+            caller_region_idx: 0,
+            const_sub_off: Some(ret_off_in_caller as u32),
+            sub_off_node: None,
+            sub_base_add_node: caller_ret_base,
+            base_eq_step: ret_base_eq,
+            sub_end_add_node: 0,
+            end_no_ovf_step: None,
+            end_bound_step: None,
+            sub_stride_slot: None,
+        });
+        for ci in 2..sl_root.regions.len() {
+            let caller_r = (ci - 1) as u8;
+            let caller_base_add = b_dag.addr_offset(tramp_regions[caller_r as usize].base_node, 0);
+            let base_eq = b_ctx.prove_eq(
+                &mut b_dag,
+                callee_node_map[sl_root.regions[ci].base_node as usize],
+                caller_base_add,
+            );
+            region_binds.push(CalleeRegionBind {
+                caller_region_idx: caller_r,
+                const_sub_off: Some(0),
+                sub_off_node: None,
+                sub_base_add_node: caller_base_add,
+                base_eq_step: base_eq,
+                sub_end_add_node: 0,
+                end_no_ovf_step: None,
+                end_bound_step: None,
+                sub_stride_slot: None,
+            });
+        }
+
+        let mut post_push_regs = core.regs;
+        write_reg_local(
+            &mut post_push_regs,
+            REG_RSP,
+            Width::W64,
+            true,
+            uws_ct_dag::dag::abs_word_from_node(new_rsp_node),
+        );
+        let mut entry_reg_eq_steps = [None; 128];
+        for slot in 0..128usize {
+            let cal_b = sl_root.entry_core.regs[slot];
+            let cur_b = post_push_regs[slot];
+            if let (
+                AbsByte::PubExpr {
+                    node: cn,
+                    byte_idx: cb,
+                },
+                AbsByte::PubExpr {
+                    node: hn,
+                    byte_idx: hb,
+                },
+            ) = (cal_b, cur_b)
+            {
+                let mapped_cn = callee_node_map[cn as usize];
+                if cb == hb && mapped_cn != hn {
+                    entry_reg_eq_steps[slot] = b_ctx.prove_eq(&mut b_dag, hn, mapped_cn);
+                }
+            }
+        }
+        for reg in [REG_RCX, REG_RDX, REG_RSP, uws_ct_dag::dag::REG_R8] {
+            let base_slot = (reg as usize) * 8;
+            let mut expected: u64 = 0;
+            let mut all_const = true;
+            for k in 0..8usize {
+                if let AbsByte::Const(bk) = sl_root.entry_core.regs[base_slot + k] {
+                    expected |= (bk as u64) << (8 * k);
+                } else {
+                    all_const = false;
+                }
+            }
+            if all_const {
+                let exp_n = b_dag.const_u64(expected);
+                for k in 0..8usize {
+                    if let AbsByte::PubExpr { node: hn, byte_idx } = post_push_regs[base_slot + k] {
+                        if byte_idx as usize == k && hn != exp_n {
+                            entry_reg_eq_steps[base_slot + k] =
+                                b_ctx.prove_eq(&mut b_dag, hn, exp_n);
+                        }
+                    }
+                }
+            }
+        }
+
+        let ret_const_n = b_dag.const_u64(call_ret_rip);
+        let mapped_ret_n = callee_node_map[sl_root.ret_addr_node as usize];
+        let ret_addr_eq_step = b_ctx.prove_eq(&mut b_dag, mapped_ret_n, ret_const_n);
+
+        let mut edge_hyps = tramp_preconds.clone();
+        let mut edge_hyp_sources: Vec<Option<u16>> =
+            Vec::with_capacity(tramp_preconds.len() + mapped_post.len());
+        for (pi, &pc) in tramp_preconds.iter().enumerate() {
+            let si = b_ctx
+                .steps
+                .iter()
+                .position(|st| st.out == pc)
+                .ok_or_else(|| format!("missing step for tramp_precond[{pi}]"))?
+                as u16;
+            edge_hyp_sources.push(Some(si));
+        }
+        for &mc in &mapped_post {
+            edge_hyps.push(mc);
+            edge_hyp_sources.push(None);
+        }
+        let edge_steps: Vec<uws_x86_ct::symbolic::domain::VerifiedStep> = edge_hyps
+            .iter()
+            .enumerate()
+            .map(|(i, &out)| uws_x86_ct::symbolic::domain::VerifiedStep {
+                out,
+                rule: uws_x86_ct::symbolic::domain::ProofRule::Premise { idx: i as u16 },
+            })
+            .collect();
+        let assumption_proofs: Vec<u16> = (0..ud2_blk.assumptions.len() as u16).collect();
+        let ret_edge = OwnedEdgeCert {
+            target_block: 1,
+            var_subst: tramp_var_subst.clone(),
+            node_map: (0..tramp_dag.nodes.len() as u16).collect(),
+            edge_hyps,
+            edge_hyp_sources,
+            edge_steps,
+            assumption_proofs,
+            reg_eq_steps: [None; 128],
+            flag_eq_steps: [None; 8],
+            ov_eq_steps: Vec::new(),
+        };
+        let call_cert = OwnedCallCert {
+            callee_idx: 1,
+            rsp_hint,
+            new_rsp_raw_node,
+            new_rsp_node,
+            new_rsp_eq_step,
+            push_mem,
+            ret_addr_const_node: ret_const_n,
+            ret_addr_eq_step,
+            callee_var_subst: callee_var_subst.clone(),
+            callee_node_map: callee_node_map.clone(),
+            callee_precond_proofs,
+            entry_reg_eq_steps,
+            entry_flag_eq_steps: [None; 8],
+            entry_ov_eq_steps: vec![None; sl_root.entry_overrides.len()],
+            region_binds,
+            exit_mem_transfers: Vec::<CalleeMemTransfer>::new(),
+            callee_exit_var_nodes: Vec::new(),
+            callee_exit_node_map: callee_exit_node_map.clone(),
+            ret_edge,
+            alt_ret: None,
+        };
+
+        let blk = OwnedBlockCert {
+            num_vars: tramp_dag.num_vars,
+            num_entry_vars: tramp_dag.num_vars,
+            num_entry_assumptions: b_assumptions.len() as u16,
+            fresh_vars: b_fresh,
+            entry_node_len: tramp_dag.nodes.len() as u16,
+            nodes: b_dag.nodes,
+            assumptions: b_assumptions,
+            entry_core,
+            entry_overrides: tramp_overrides.clone(),
+            steps: b_ctx.steps,
+            inst_hints,
+            term: OwnedTermCert::Call(Box::new(call_cert)),
+        };
+        Ok(blk)
+    };
+
+    let blk0 = make_tramp_block(AbsFlag::Const(false), AbsFlag::Secret)?;
+    let blk_if_true = make_tramp_block(AbsFlag::Const(true), AbsFlag::Const(true))?;
+    let tramp_entry_core = blk0.entry_core;
+    let tramp_cert = OwnedFuncCert {
+        name: sym_name.to_string(),
+        entry_rip: tramp_rip,
+        expected_irq_rip: Some(sl_layout.isr_entry_rip),
+        isr_frame_region: None,
+        num_func_vars: tramp_dag.num_vars,
+        num_exit_vars: tramp_dag.num_vars,
+        entry_func_node_len: tramp_dag.nodes.len() as u16,
+        ret_addr_node,
+        func_nodes: tramp_dag.nodes.clone(),
+        preconditions: tramp_preconds.clone(),
+        precond_steps: tramp_precond_steps,
+        postconditions: Vec::new(),
+        regions: tramp_regions.clone(),
+        region_invs: tramp_region_invs.clone(),
+        entry_core: tramp_entry_core,
+        entry_overrides: tramp_overrides.clone(),
+        exit_core: tramp_entry_core,
+        exit_overrides: Vec::new(),
+        alt_exit: None,
+        blocks: vec![blk0, ud2_blk],
+        uses_simd: false,
+        block_entry_ymms: Vec::new(),
+        exit_ymm: None,
+    };
+
+    let mut combined = Vec::with_capacity(1 + sl_funcs.len());
+    combined.push(tramp_cert);
+    let mut shifted = sl_funcs.to_vec();
+    shift_bundle_func_indices(&mut shifted, 1);
+    combined.extend(shifted);
+    let combined_irq_idx = sl_irq_idx.map(|i| i + 1);
+
+    let tramp_layout = OwnedSteadyStateLayout {
+        stack_top,
+        run_network_rip: tramp_rip,
+        isr_entry_rip: sl_layout.isr_entry_rip,
+        sentinel_rip: call_ret_rip,
+        num_func_vars: tramp_dag.num_vars,
+        func_nodes: tramp_dag.nodes.clone(),
+        preconditions: tramp_preconds,
+        regions: tramp_regions,
+        region_invs: tramp_region_invs,
+        entry_core: tramp_entry_core,
+        entry_overrides: tramp_overrides,
+    };
+
+    if !check_owned_safety_bundle(
+        pe.code_base,
+        &pe.code,
+        pe.rdata_base,
+        &pe.rdata,
+        &tramp_layout,
+        &combined,
+        combined_irq_idx,
+    ) {
+        let diag = crate::boundaries::check_safety_block_exec_mirror(pe, &combined[0], 0)
+            .err()
+            .or_else(|| {
+                crate::boundaries::check_safety_block_exec_mirror(pe, &combined[0], 1).err()
+            })
+            .unwrap_or_else(|| {
+                diagnose_owned_bundle(
+                    pe.code_base,
+                    &pe.code,
+                    pe.rdata_base,
+                    &pe.rdata,
+                    call_ret_rip,
+                    &combined,
+                )
+            });
+        return Err(format!(
+            "frozen `check_m2_bundle` REJECTED `{sym_name}` -> `serve_loop` bundle: {diag}"
+        ));
+    }
+
+    combined[0].blocks.push(blk_if_true);
+    let block_vecs: Vec<Vec<BlockCert<'_>>> = combined
+        .iter()
+        .map(|f| f.blocks.iter().map(OwnedBlockCert::as_ref).collect())
+        .collect();
+    let func_refs: Vec<FuncCert<'_>> = combined
+        .iter()
+        .zip(block_vecs.iter())
+        .map(|(f, blks)| build_single_func_ref(f, blks))
+        .collect();
+    if !check_func_wf_exec(&func_refs[0], pe.rdata_base, &pe.rdata)
+        || !check_symbolic_block_cert(
+            &func_refs,
+            None,
+            0,
+            2,
+            &[],
+            &pe.code,
+            pe.code_base,
+            pe.rdata_base,
+            &pe.rdata,
+            SymbolicPolicy::M2,
+        )
+    {
+        return Err(format!(
+            "Verus `check_symbolic_block_cert` REJECTED `{sym_name}` with IF=true, DF=true"
+        ));
+    }
+
+    Ok(TrampolineCertSummary {
+        entry_rip: tramp_rip,
+        call_ret_rip,
+        run_network_rip: serve_loop_rip,
+        stack_top,
+        nic_base,
+        content_base,
+        combined_num_funcs: combined.len(),
+        if_true_df_true_verified: true,
+    })
+}

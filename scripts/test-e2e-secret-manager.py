@@ -4,7 +4,7 @@ End-to-end QEMU test harness for boot-time Secret Manager `UWSTLS02` sync,
 hybrid `X25519MLKEM768` TLS 1.3, and fail-closed boot recovery
 (`local-stub-endpoints` feature -> SNI `uws.test`).
 
-Runs 7 isolated QEMU unikernel boots over a userspace virtual Ethernet switch
+Runs 8 isolated QEMU unikernel boots over a userspace virtual Ethernet switch
 connected via an OS-preconnected `socket.socketpair(AF_UNIX, SOCK_STREAM)` and
 QEMU `-netdev socket,id=n0,fd=<fd>` (avoiding any bind/listen/accept/connect
 handshake race or Unix path/sandbox restriction):
@@ -24,6 +24,10 @@ handshake race or Unix path/sandbox restriction):
      Solicited|Override NA, unicast NUD NS -> Solicited|Override NA), ICMPv6
      Echo Request/Reply, and TCPv6 + TLS 1.3 + HTTP/1.1 keep-alive on both
      link-local (`fe80::...`) and leased global unicast (`2001:db8:1::10`)
+  H. SMP multi-core serving (`-smp 2`, `mq=on,vectors=6`): SIPI AP bring-up,
+     runtime Verus `verify_smp_arenas_isolated_exec` (`CR3 isolation verified,
+     ARENA locked R--`), TLS 1.3 `X-Origin-Verify` HTTPS 200/403/400, and
+     TLS 1.3 session-ticket resumption (deterministic 6h epoch STEK + SYN cookies)
 """
 
 from __future__ import annotations
@@ -3583,11 +3587,13 @@ class QemuSession:
         ovmf_path: Path,
         work_dir: Path,
         legacy_virtio: bool = False,
+        smp: int = 1,
     ) -> None:
         self.esp_dir = esp_dir
         self.ovmf_path = ovmf_path
         self.work_dir = work_dir
         self.legacy_virtio = legacy_virtio
+        self.smp = smp
 
         self.host_sock: socket.socket | None = None
         self.proc: subprocess.Popen[bytes] | None = None
@@ -3600,6 +3606,13 @@ class QemuSession:
     def start(self) -> None:
         host_sock, qemu_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         qemu_fd = qemu_sock.fileno()
+        virtio_dev = (
+            "virtio-net-pci,netdev=n0,disable-modern=on,romfile="
+            if self.legacy_virtio
+            else "virtio-net-pci,netdev=n0,romfile="
+        )
+        if self.smp > 1:
+            virtio_dev += f",mq=on,vectors={2 * self.smp + 2}"
         cmd = [
             "qemu-system-x86_64",
             "-machine",
@@ -3607,21 +3620,23 @@ class QemuSession:
             "-cpu",
             "Broadwell,+rdrand,+rdseed,+smep,+smap",
             "-m",
-            "256M",
+            "512M" if self.smp > 2 else "256M",
             "-display",
             "none",
             "-serial",
             "stdio",
+        ]
+        if self.smp > 1:
+            cmd.extend(["-smp", str(self.smp)])
+        cmd.extend([
             "-no-reboot",
             "-netdev",
             f"socket,id=n0,fd={qemu_fd}",
             "-device",
-            "virtio-net-pci,netdev=n0,disable-modern=on,romfile="
-            if self.legacy_virtio
-            else "virtio-net-pci,netdev=n0,romfile=",
+            virtio_dev,
             "-drive",
             f"if=pflash,format=raw,readonly=on,file={self.ovmf_path}",
-        ]
+        ])
         ovmf_vars = find_ovmf_vars(self.ovmf_path)
         if ovmf_vars is not None:
             vars_copy = self.work_dir / "ovmf-vars.fd"
@@ -4423,6 +4438,126 @@ def run_all_scenarios(
             sw.stop()
             qemu.stop()
         print("[PASS] Scenario 7")
+
+        # Scenario 8 (H): SMP multi-core serving (-smp 2, mq=on) + CR3 isolation + TLS 1.3 resumption
+        print("=== Scenario 8: SMP multi-core serving (-smp 2, mq=on) ===")
+        backend_smp = StubBackend(
+            openssl_bin=openssl_bin,
+            work_dir=work_dir,
+            scenario_name="H",
+            sm_access_status=200,
+            sm_access_body=sm_body_a,
+        )
+        qemu = QemuSession(
+            esp_dir, ovmf_path, work_dir, legacy_virtio=legacy_virtio, smp=2
+        )
+        qemu.start()
+        sw = VirtualNetSwitch(
+            qemu.host_sock, stub_tls_ctx, backend_smp, acme_tls_ctx=acme_p256_tls_ctx
+        )
+        sw.start()
+        try:
+            qemu.wait_for_log(
+                "loaded Let's Encrypt certificate chain from Secret Manager", timeout=45.0
+            )
+            smp_line = qemu.wait_for_log(
+                "uws: SMP: 2 cores online", timeout=30.0, switch=sw
+            )
+            assert "CR3 isolation verified, ARENA locked R--" in smp_line, (
+                f"unexpected SMP line: {smp_line!r}"
+            )
+            print(f"  [PASS] smp (1) {smp_line.strip()}")
+
+            # Verify TLS 1.3 + X-Origin-Verify 200/403/400 and stateless SYN cookies under SMP
+            assert_origin_verify_https(sw, DOMAIN, client_ca_ctx)
+            print("  [PASS] smp (2) TLS 1.3 X-Origin-Verify 200/403/400 under SMP=2")
+
+            # Exercise TLS 1.3 session-ticket issuance & resumption (deterministic 6h epoch STEK)
+            sess_file = work_dir / "smp_tls_session.pem"
+            if sess_file.exists():
+                sess_file.unlink()
+
+            def run_smp_s_client(extra_args: list[str]) -> str:
+                srv = socket.create_server(("127.0.0.1", 0))
+                port = srv.getsockname()[1]
+                rconn = sw.open_raw_inbound_tcp(timeout=20.0)
+                stop_bridge = threading.Event()
+
+                def bridge_fn() -> None:
+                    conn, _ = srv.accept()
+                    conn.settimeout(0.05)
+                    srv.close()
+                    sent_off = 0
+                    try:
+                        while not stop_bridge.is_set():
+                            try:
+                                data = conn.recv(4096)
+                                if data:
+                                    sw.send_raw_inbound_tcp(rconn, data, max_chunk=1360)
+                            except socket.timeout:
+                                pass
+                            with sw._lock:
+                                avail = bytes(rconn["rx_buf"][sent_off:])
+                            if avail:
+                                conn.sendall(avail)
+                                sent_off += len(avail)
+                            if rconn["closed_ev"].is_set() and sent_off >= len(rconn["rx_buf"]):
+                                break
+                    finally:
+                        conn.close()
+
+                bt = threading.Thread(target=bridge_fn, daemon=True)
+                bt.start()
+                req = (
+                    f"GET / HTTP/1.1\r\nHost: {DOMAIN}\r\n"
+                    f"X-Origin-Verify: {ORIGIN_VERIFY_TOKEN}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                try:
+                    proc = subprocess.run(
+                        [
+                            openssl_bin,
+                            "s_client",
+                            "-connect",
+                            f"127.0.0.1:{port}",
+                            "-servername",
+                            DOMAIN,
+                            "-tls1_3",
+                            "-CAfile",
+                            str(inter_ca_crt),
+                            "-verify_return_error",
+                            "-ign_eof",
+                            *extra_args,
+                        ],
+                        input=req,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        timeout=25.0,
+                        check=False,
+                    )
+                    return proc.stdout.decode("utf-8", errors="replace")
+                finally:
+                    stop_bridge.set()
+                    bt.join(timeout=2.0)
+
+            out_full = run_smp_s_client(["-sess_out", str(sess_file)])
+            assert "HTTP/1.1 200 OK" in out_full, f"SMP full handshake failed:\n{out_full}"
+            assert sess_file.is_file() and sess_file.stat().st_size > 0, (
+                f"SMP full handshake did not issue NewSessionTicket:\n{out_full}"
+            )
+            out_resumed = run_smp_s_client(["-sess_in", str(sess_file)])
+            assert "HTTP/1.1 200 OK" in out_resumed, f"SMP resumed handshake failed:\n{out_resumed}"
+            assert "Reused, TLSv1.3" in out_resumed, (
+                f"SMP session ticket not reused (expected Reused, TLSv1.3):\n{out_resumed}"
+            )
+            print("  [PASS] smp (3) TLS 1.3 NewSessionTicket issuance + epoch-STEK resumption OK")
+
+            serial_text = "\n".join(qemu.serial_lines)
+            assert "uws: PANIC" not in serial_text, f"Scenario 8 unexpected PANIC:\n{serial_text}"
+        finally:
+            sw.stop()
+            qemu.stop()
+        print("[PASS] Scenario 8")
 
 def main() -> int:
     parser = argparse.ArgumentParser(

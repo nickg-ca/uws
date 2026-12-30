@@ -1047,11 +1047,39 @@ fn serve_loop_step_heartbeat(
     last_hb_unix
 }
 
+/// Boot-only AP helper: reseed this AP's private `LIVE_DRBG` from fresh hardware entropy
+/// (`RDRAND`/`RDSEED` + `core_id`) and rotate this AP's private ephemeral TLS 1.3 X25519 key,
+/// `server_random`, and ML-KEM-768 encapsulation seed so no AP shares ephemeral randomness with Core 0.
+#[inline(never)]
+pub(crate) fn reseed_ap_drbg_and_ephemerals(core_id: u64, mac: &[u8; 6]) {
+    EPHEMERAL_RNG_COUNTER.store(
+        1024u64.wrapping_add(core_id.wrapping_mul(1_000_003)),
+        Ordering::Relaxed,
+    );
+    drbg_reseed_from_hw(mac);
+    // SAFETY: called once on AP `core_id` inside `ap_rust_init` before entering `serve_loop`;
+    // AP has its own private `.bss` frames for `LIVE_TLS_CFG` and `LIVE_NET`.
+    unsafe {
+        let tls_cfg = (*addr_of_mut!(LIVE_TLS_CFG)).assume_init_mut();
+        let mut x25519_priv = drbg_secret_32(b"uws-x255", mac);
+        tls_cfg
+            .vault
+            .set_x25519_priv(uws_tls::Secret::new(x25519_priv));
+        uws_tls::aead::zeroize_32(&mut x25519_priv);
+        let mut server_random = drbg_public_32(b"uws-srnd", mac);
+        tls_cfg.server_random = server_random;
+        uws_tls::aead::zeroize_32(&mut server_random);
+        let mut mlkem_encaps_m = drbg_secret_32(b"uws-mlkm", mac);
+        tls_cfg.set_mlkem_encaps_m(mlkem_encaps_m);
+        uws_tls::aead::zeroize_32(&mut mlkem_encaps_m);
+    }
+}
+
 /// Boot phase: initialize network state, acquire DHCP lease + gateway ARP,
 /// and fetch the `UWSTLS02` certificate bundle from GCP Secret Manager (on GCE).
 /// Resets via `arch::fatal_reboot_or_halt()` on persistent failure.
 #[inline(never)]
-fn boot_phase(nic: &mut VirtioNet, content: &Content<'static>) -> u64 {
+pub(crate) fn boot_phase(nic: &mut VirtioNet, content: &Content<'static>) -> u64 {
     let mut tx_frame = [0u8; MIN_TX_BUF_LEN];
     init_network_state(nic, &mut tx_frame);
 
@@ -1108,7 +1136,7 @@ fn boot_phase(nic: &mut VirtioNet, content: &Content<'static>) -> u64 {
 /// session-ticket keys, and sends plain-HTTP guest-attribute heartbeats (public data only).
 /// Never calls the TLS client, DNS, or Secret Manager.
 #[inline(never)]
-extern "C" fn serve_loop(
+pub(crate) extern "C" fn serve_loop(
     nic: &mut VirtioNet,
     content: &Content<'static>,
     not_after_unix: u64,

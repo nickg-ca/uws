@@ -83,6 +83,13 @@ pub struct Core0CtrlPage {
     pub ipv6_flags: u8,
     pub ipv6_phase: u8,
     pub _pad: [u8; 5],
+    /// Published `1` by Core 0 after `ARENA` is locked `R--` and `verify_smp_arenas_isolated_exec`
+    /// succeeds; APs spin-wait on `CORE0_CTRL_READ_BASE` until this becomes `1`.
+    pub smp_enter_serve_loop: AtomicU64,
+    /// Per-AP boot ack slot written `1` by each AP `c` into its OWN isolated writable dummy page
+    /// (`CORE0_CTRL_WRITE_BASE` -> `ap_dummy_ctrl_write_pa[c]`), polled by Core 0 via
+    /// `BOOT_SCRATCH_BASE` (never shared writable across cores, preserving `(I-4)`).
+    pub ap_boot_ack: AtomicU64,
 }
 
 const _: () = assert!(core::mem::size_of::<Core0CtrlPage>() <= uws_mmu::PAGE_SIZE);

@@ -12,9 +12,69 @@ use core::arch::asm;
 use core::ptr::{addr_of, addr_of_mut, read_volatile};
 
 use uws_mmu::{
-    KernelMemoryLayout, MAX_PHYS_BITS, MIN_PHYS_BITS, PAGE_SIZE, PT_POOL_PAGES, PageTableArena,
-    is_pe32_plus_header_page, parse_pe32_plus_headers,
+    KernelMemoryLayout, MAX_PE_SECTIONS, MAX_PHYS_BITS, MIN_PHYS_BITS, PAGE_SIZE, PT_POOL_PAGES,
+    PageTableArena, PeSectionSpec, is_pe32_plus_header_page, parse_pe32_plus_headers,
 };
+
+pub const MAX_BOOT_MMIO_RANGES: usize = 16;
+
+/// Boot-only MMU metadata recorded on Core 0 before `smp::bring_up_aps` (never touched
+/// during `boot_phase` or `serve_loop`).
+#[derive(Clone, Copy)]
+pub struct BootMmuInfo {
+    pub layout: KernelMemoryLayout,
+    pub sections: [PeSectionSpec; MAX_PE_SECTIONS],
+    pub num_sections: usize,
+    pub image_start: usize,
+    pub image_end: usize,
+    pub max_phys_bits: u8,
+    pub notify_pa0: u64,
+    pub notify_pa1: u64,
+    pub notify_uncacheable: bool,
+    pub isr_pa: u64,
+    pub isr_uncacheable: bool,
+    pub boot_mmio_ranges: [(u64, usize); MAX_BOOT_MMIO_RANGES],
+    pub num_boot_mmio: usize,
+}
+
+impl BootMmuInfo {
+    const fn empty() -> Self {
+        Self {
+            layout: KernelMemoryLayout {
+                image_base: 0,
+                headers_len: 0,
+                k_guard: 0,
+                k_stack_usable_start: 0,
+                k_stack_usable_pages: 0,
+                k_home_page: 0,
+                k_top_guard: 0,
+                df_guard: 0,
+                df_stack_usable_start: 0,
+                df_stack_usable_pages: 0,
+                code_anchor: 0,
+                content_start: 0,
+                content_len: 0,
+            },
+            sections: [PeSectionSpec {
+                start: 0,
+                len: 0,
+                is_exec: false,
+                is_write: false,
+            }; MAX_PE_SECTIONS],
+            num_sections: 0,
+            image_start: 0,
+            image_end: 0,
+            max_phys_bits: MIN_PHYS_BITS,
+            notify_pa0: 0,
+            notify_pa1: 0,
+            notify_uncacheable: false,
+            isr_pa: 0,
+            isr_uncacheable: false,
+            boot_mmio_ranges: [(0, 0); MAX_BOOT_MMIO_RANGES],
+            num_boot_mmio: 0,
+        }
+    }
+}
 
 use crate::println;
 
@@ -45,6 +105,7 @@ static mut ARENA: PageTableArena = PageTableArena::empty();
 static mut MMU_ACTIVE: bool = false;
 static mut KERNEL_IMAGE_START: usize = 0;
 static mut KERNEL_IMAGE_END: usize = 0;
+static mut BOOT_MMU_INFO: BootMmuInfo = BootMmuInfo::empty();
 
 pub(crate) static mut KERNEL_STACK: GuardedKernelStack = GuardedKernelStack {
     guard: [0; PAGE_SIZE],
@@ -292,6 +353,12 @@ pub fn init_kernel_page_tables(code_anchor: usize, content_slice: &[u8]) {
         }
         KERNEL_IMAGE_START = summary.image_start;
         KERNEL_IMAGE_END = summary.image_end;
+        BOOT_MMU_INFO.layout = layout;
+        BOOT_MMU_INFO.sections = sections;
+        BOOT_MMU_INFO.num_sections = num_sections;
+        BOOT_MMU_INFO.image_start = summary.image_start;
+        BOOT_MMU_INFO.image_end = summary.image_end;
+        BOOT_MMU_INFO.max_phys_bits = max_phys_bits;
         asm!("mov cr3, {0}", in(reg) pml4_phys, options(nostack, preserves_flags));
         MMU_ACTIVE = true;
     }
@@ -332,6 +399,14 @@ pub fn map_mmio(phys_addr: usize, len: usize) {
         let (ps, pe) = arena
             .map_mmio_checked(phys_addr, len, KERNEL_IMAGE_START, KERNEL_IMAGE_END)
             .expect("map_mmio rejected by verified MMU builder");
+        if pe > ps {
+            let pages = (pe - ps) / PAGE_SIZE;
+            let n = BOOT_MMU_INFO.num_boot_mmio;
+            if n < MAX_BOOT_MMIO_RANGES {
+                BOOT_MMU_INFO.boot_mmio_ranges[n] = (ps as u64, pages);
+                BOOT_MMU_INFO.num_boot_mmio = n + 1;
+            }
+        }
         invlpg_range(ps, pe);
     }
 }
@@ -369,6 +444,13 @@ pub fn map_notify_page_fixed(phys_addr: usize, len: usize, uncacheable: bool) ->
             arena.check_notify_page_mapped(vaddr),
             "fixed MMIO_NOTIFY_BASE verification failed after map"
         );
+        BOOT_MMU_INFO.notify_pa0 = phys_addr as u64;
+        BOOT_MMU_INFO.notify_pa1 = if len == uws_mmu::MMIO_NOTIFY_LEN {
+            (phys_addr + PAGE_SIZE) as u64
+        } else {
+            phys_addr as u64
+        };
+        BOOT_MMU_INFO.notify_uncacheable = uncacheable;
         vaddr
     }
 }
@@ -422,6 +504,8 @@ pub fn map_isr_page_fixed(phys_addr: usize, len: usize, uncacheable: bool) -> us
             arena.check_isr_page_mapped(vaddr),
             "fixed MMIO_ISR_BASE verification failed after map"
         );
+        BOOT_MMU_INFO.isr_pa = phys_addr as u64;
+        BOOT_MMU_INFO.isr_uncacheable = uncacheable;
         vaddr
     }
 }
@@ -473,6 +557,127 @@ pub fn map_fixed_vma_page(vaddr: usize, phys_addr: u64, writable: bool, uncachea
             return false;
         }
         invlpg_range(vaddr, vaddr + PAGE_SIZE);
+        true
+    }
+}
+
+/// Return a snapshot of Core 0's boot-only MMU layout & section metadata.
+pub fn boot_mmu_info() -> BootMmuInfo {
+    // SAFETY: called strictly on single-threaded Core 0 post-`init_kernel_page_tables`.
+    unsafe { BOOT_MMU_INFO }
+}
+
+/// Return the 4 KiB-aligned VMA of Core 0's `ARENA` static and its page count.
+#[inline]
+pub fn arena_vma_and_pages() -> (u64, usize) {
+    let va = addr_of!(ARENA) as u64;
+    let pages = core::mem::size_of::<PageTableArena>() / PAGE_SIZE;
+    (va, pages)
+}
+
+/// Return a shared reference to Core 0's `ARENA` (used after locking `ARENA` `R--` for
+/// `verify_smp_arenas_isolated_exec`).
+///
+/// # Safety
+/// Must be called on Core 0 only after `ARENA` is initialized and no `&mut ARENA` exists.
+pub unsafe fn arena_ref() -> &'static PageTableArena {
+    // SAFETY: caller ensures `ARENA` is initialized and unaliased.
+    unsafe { &*addr_of!(ARENA) }
+}
+
+/// Map `num_pages` contiguous physical frames starting at `phys_base` into Core 0's `CR3[0]`
+/// at `vaddr_base` with `flags` (`RW- | NX` or `R-- | NX`), flushing TLB for each page.
+pub fn map_scratch_range(
+    vaddr_base: u64,
+    phys_base: u64,
+    num_pages: usize,
+    writable: bool,
+) -> bool {
+    let flags = if writable {
+        uws_mmu::PTE_PRESENT
+            | uws_mmu::PTE_WRITABLE
+            | uws_mmu::PTE_ACCESSED
+            | uws_mmu::PTE_DIRTY
+            | uws_mmu::PTE_NX
+    } else {
+        uws_mmu::PTE_PRESENT | uws_mmu::PTE_ACCESSED | uws_mmu::PTE_NX
+    };
+    // SAFETY: single-threaded Core 0 boot before `ARENA` is locked read-only.
+    unsafe {
+        if !MMU_ACTIVE {
+            return false;
+        }
+        let arena = &mut *addr_of_mut!(ARENA);
+        for p in 0..num_pages {
+            let va = vaddr_base + (p as u64) * (PAGE_SIZE as u64);
+            let pa = phys_base + (p as u64) * (PAGE_SIZE as u64);
+            if arena.map_page_4k(va, pa, flags).is_err() {
+                return false;
+            }
+            invlpg_range(va as usize, (va as usize) + PAGE_SIZE);
+        }
+        true
+    }
+}
+
+/// Unmap `num_pages` contiguous 4 KiB pages starting at `vaddr_base` from Core 0's `CR3[0]`.
+pub fn unmap_scratch_range(vaddr_base: u64, num_pages: usize) -> bool {
+    // SAFETY: single-threaded Core 0 boot before `ARENA` is locked read-only.
+    unsafe {
+        if !MMU_ACTIVE {
+            return false;
+        }
+        let arena = &mut *addr_of_mut!(ARENA);
+        if uws_mmu::unmap_vma_range(arena, vaddr_base, num_pages).is_err() {
+            return false;
+        }
+        invlpg_range(
+            vaddr_base as usize,
+            (vaddr_base as usize) + num_pages * PAGE_SIZE,
+        );
+        true
+    }
+}
+
+/// Unmap all boot-only identity-mapped PCI MMIO windows (`common_cfg`, `device_cfg`,
+/// `msix_table`, `ctrlq_notify_page`) from Core 0's `CR3[0]` before `ARENA` lock-down.
+pub fn unmap_boot_mmio_ranges() -> bool {
+    // SAFETY: single-threaded Core 0 boot before `ARENA` is locked read-only.
+    unsafe {
+        if !MMU_ACTIVE {
+            return false;
+        }
+        let arena = &mut *addr_of_mut!(ARENA);
+        let n = BOOT_MMU_INFO.num_boot_mmio;
+        for i in 0..n {
+            let (base, pages) = BOOT_MMU_INFO.boot_mmio_ranges[i];
+            if pages == 0 {
+                continue;
+            }
+            if uws_mmu::unmap_vma_range(arena, base, pages).is_err() {
+                return false;
+            }
+            invlpg_range(base as usize, (base as usize) + pages * PAGE_SIZE);
+        }
+        true
+    }
+}
+
+/// Lock Core 0's entire `ARENA` (`pml4` + `PT_POOL_PAGES` + metadata) strictly `R-- | NX`
+/// via Verus-verified `uws_mmu::lock_vma_range_ro` (`(I-2)` global page-table self-immutability),
+/// then reload `CR3` so the hardware TLB immediately enforces read-only protection.
+pub fn lock_arena_ro_and_flush() -> bool {
+    let (va, pages) = arena_vma_and_pages();
+    // SAFETY: single-threaded Core 0 lock-down right before `verify_smp_arenas_isolated_exec`.
+    unsafe {
+        if !MMU_ACTIVE {
+            return false;
+        }
+        let arena = &mut *addr_of_mut!(ARENA);
+        if uws_mmu::lock_vma_range_ro(arena, va, pages).is_err() {
+            return false;
+        }
+        crate::arch::reload_cr3();
         true
     }
 }

@@ -22,6 +22,7 @@ mod pci;
 mod self_test;
 mod serial;
 mod serve;
+mod smp;
 mod uefi;
 mod virtio_net;
 
@@ -56,21 +57,34 @@ const _: () = assert!(
     "UWS_GIT_REV exceeds 128-byte Verus requires bound"
 );
 
-/// Buffer for the UEFI memory map (lives in .bss, so no allocation needed).
+/// Buffer for the UEFI memory map (lives in .bss, 4 KiB-aligned so AP `CR3[c]` unmaps it cleanly).
 const MMAP_BUF_LEN: usize = 64 * 1024;
-#[repr(C, align(8))]
+#[repr(C, align(4096))]
 struct MmapBuf([u8; MMAP_BUF_LEN]);
 static mut MMAP_BUF: MmapBuf = MmapBuf([0; MMAP_BUF_LEN]);
+
+#[inline]
+pub(crate) fn mmap_buf_vma() -> usize {
+    core::ptr::addr_of!(MMAP_BUF) as usize
+}
+
+#[inline]
+pub(crate) fn mmap_buf_pages() -> usize {
+    MMAP_BUF_LEN / uws_mmu::PAGE_SIZE
+}
 
 #[derive(Default)]
 struct MemorySummary {
     usable_bytes: u64,
     regions: usize,
+    map_size: usize,
+    desc_size: usize,
 }
 
 #[repr(C, align(16))]
-struct AlignedBss16<T>(T);
-static mut LIVE_NIC: AlignedBss16<MaybeUninit<VirtioNet>> = AlignedBss16(MaybeUninit::zeroed());
+pub(crate) struct AlignedBss16<T>(pub(crate) T);
+pub(crate) static mut LIVE_NIC: AlignedBss16<MaybeUninit<VirtioNet>> =
+    AlignedBss16(MaybeUninit::zeroed());
 static mut LIVE_CONTENT: AlignedBss16<MaybeUninit<Content<'static>>> =
     AlignedBss16(MaybeUninit::zeroed());
 
@@ -93,14 +107,37 @@ global_asm!(
     "lea rdx, [rip + {live_content}]",
     "call {run_network}",
     "ud2",
+    ".global uws_enter_serve_loop",
+    "uws_enter_serve_loop:",
+    "cli",
+    "cld",
+    "mov r8, rcx",
+    "lea rsp, [rip + {kstack} + 528384]",
+    "lea rcx, [rip + {live_nic}]",
+    "lea rdx, [rip + {live_content}]",
+    "call {serve_loop}",
+    "ud2",
+    ".global uws_ap_enter_serve_loop",
+    "uws_ap_enter_serve_loop:",
+    "cli",
+    "cld",
+    "lea rsp, [rip + {kstack} + 528384]",
+    "lea rcx, [rip + {live_nic}]",
+    "lea rdx, [rip + {live_content}]",
+    "xor r8d, r8d",
+    "call {serve_loop}",
+    "ud2",
     kstack = sym mmu::KERNEL_STACK,
     live_nic = sym LIVE_NIC,
     live_content = sym LIVE_CONTENT,
     run_network = sym serve::run_network,
+    serve_loop = sym serve::serve_loop,
 );
 
 unsafe extern "C" {
     fn uws_post_ebs_enter_run_network() -> !;
+    fn uws_enter_serve_loop(not_after_unix: u64) -> !;
+    pub(crate) fn uws_ap_enter_serve_loop() -> !;
 }
 
 /// Stage `nic` and `content` into `.bss` (`LIVE_NIC` / `LIVE_CONTENT`) after re-verifying
@@ -186,6 +223,8 @@ static mut PRE_EBS_ACPI: acpi::PreEbsAcpiInfo = acpi::PreEbsAcpiInfo {
     acpi_ok: false,
     pages_ok: false,
 };
+static mut PRE_EBS_MMAP_SIZE: usize = 0;
+static mut PRE_EBS_DESC_SIZE: usize = 0;
 
 #[unsafe(no_mangle)]
 pub extern "efiapi" fn efi_main(image: uefi::Handle, st: *const uefi::SystemTable) -> uefi::Status {
@@ -207,6 +246,11 @@ pub extern "efiapi" fn efi_main(image: uefi::Handle, st: *const uefi::SystemTabl
     unsafe { PRE_EBS_ACPI = acpi_info };
 
     let mem = exit_boot_services(image, st);
+    // SAFETY: single-threaded post-ExitBootServices before switching to `kernel_post_ebs`.
+    unsafe {
+        PRE_EBS_MMAP_SIZE = mem.map_size;
+        PRE_EBS_DESC_SIZE = mem.desc_size;
+    }
     let stack_top = mmu::kernel_stack_top();
     // SAFETY: post-ExitBootServices, single-threaded ring 0; `stack_top` is 4096-byte
     // aligned in `.bss`, and `call` pushes an 8-byte return address as required by `sysv64`.
@@ -383,11 +427,34 @@ extern "sysv64" fn kernel_post_ebs(usable_bytes: u64, regions: usize) -> ! {
     mmu::assert_isr_page_mapped(nic.isr_base());
 
     post_ebs_stage_handoff(&nic, &content);
-    // SAFETY: single-threaded post-ExitBootServices handoff; `LIVE_NIC` and `LIVE_CONTENT` are
-    // initialized in mapped `RW-` `.bss`, and `uws_post_ebs_enter_run_network` clears `IF`/`DF`,
-    // resets `RSP` to `kernel_stack_top()`, loads `RCX`/`RDX`, and executes `call run_network`
-    // (`RSP == stack_top - 8`, full 512 KiB stack headroom at steady-state entry, `H-BOOT-1`).
-    unsafe { uws_post_ebs_enter_run_network() }
+    // Keep unified `uws_post_ebs_enter_run_network -> run_network` linked in `.text` for
+    // M2 (`boot_phase` + `serve_loop`) and M3 (`check_boot_to_serve_layout_compatibility`)
+    // without executing it directly at runtime (Core 0 executes `boot_phase` -> `smp::bring_up_aps`
+    // -> `uws_enter_serve_loop -> serve_loop`).
+    if core::hint::black_box(false) {
+        // SAFETY: unreachable (`black_box(false)`).
+        unsafe { uws_post_ebs_enter_run_network() }
+    }
+    // 1. Run M2-certified `boot_phase` on Core 0 with `curr_queue_pairs == 1`.
+    // SAFETY: `post_ebs_stage_handoff` initialized `LIVE_NIC` and `LIVE_CONTENT`.
+    let not_after_unix = unsafe {
+        let live_nic = (*addr_of_mut!(LIVE_NIC)).0.assume_init_mut();
+        let live_content = (*addr_of_mut!(LIVE_CONTENT)).0.assume_init_ref();
+        serve::boot_phase(live_nic, live_content)
+    };
+    // 2. Clone hydrated `.data`/`.bss` to APs, boot APs via SIPI, lock `ARENA` `R--`,
+    //    verify `verify_smp_arenas_isolated_exec`, and publish `SMP_ENTER_SERVE_LOOP = 1`.
+    // SAFETY: single-threaded Core 0 post-`boot_phase`; `LIVE_NIC` & `PRE_EBS_*` initialized.
+    unsafe {
+        let live_nic = (*addr_of_mut!(LIVE_NIC)).0.assume_init_mut();
+        let map_size = PRE_EBS_MMAP_SIZE;
+        let desc_size = PRE_EBS_DESC_SIZE;
+        smp::bring_up_aps(live_nic, acpi_info, lapic_mapped, map_size, desc_size);
+    }
+    // 3. Enter M2/M3-certified `uws_enter_serve_loop -> serve_loop` with full 512 KiB stack.
+    // SAFETY: `ARENA` locked `R--`, `verify_smp_arenas_isolated_exec` passed, `LIVE_NIC` &
+    // `LIVE_CONTENT` initialized.
+    unsafe { uws_enter_serve_loop(not_after_unix) }
 }
 
 /// Obtain the final memory map and call `ExitBootServices`. After this we own
@@ -442,7 +509,10 @@ fn exit_boot_services(image: uefi::Handle, st: *const uefi::SystemTable) -> Memo
 
         // SAFETY: `image` is our handle and `key` is the latest map key.
         if unsafe { (bs.exit_boot_services)(image, key) } == uefi::SUCCESS {
-            return summarize(&buf.0[..size], desc_size);
+            let mut s = summarize(&buf.0[..size], desc_size);
+            s.map_size = size;
+            s.desc_size = desc_size;
+            return s;
         }
     }
     panic!("ExitBootServices kept failing");

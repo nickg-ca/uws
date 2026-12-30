@@ -1397,6 +1397,38 @@ pub fn build_steady_state_layout(
     Ok((layout, ret_addr_node))
 }
 
+/// Build the `H-BOOT-1` `OwnedSteadyStateLayout` rooted directly at
+/// `serve_loop(nic: &mut VirtioNet, content: &Content<'static>, not_after_unix: u64) -> !`
+/// for certifying both Core 0's `uws_enter_serve_loop` and APs' `uws_ap_enter_serve_loop`
+/// entrypoints (`RSP == stack_top - 8`, `RCX == nic`, `RDX == content`, `R8 == Var(0)`).
+pub fn build_serve_loop_safety_layout(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    sentinel_rip: u64,
+    globals: &[StaticGlobalRegion],
+    placement: SteadyStatePlacement,
+) -> Result<(OwnedSteadyStateLayout, u16), String> {
+    let (mut layout, ret_addr_node) =
+        build_steady_state_layout(pe, symbols, sentinel_rip, globals, placement)?;
+    let serve_loop_rip = find_symbol_vma(symbols, "10serve_loop")?;
+    layout.run_network_rip = serve_loop_rip;
+    layout.entry_core.rip = serve_loop_rip;
+    let not_after_var = layout.num_func_vars;
+    layout.num_func_vars = not_after_var
+        .checked_add(1)
+        .ok_or_else(|| "func_vars overflow for serve_loop not_after_unix".to_string())?;
+    let not_after_node = layout.func_nodes.len() as u16;
+    layout.func_nodes.push(SymNode::Var(not_after_var));
+    write_reg_local(
+        &mut layout.entry_core.regs,
+        uws_ct_dag::dag::REG_R8,
+        Width::W64,
+        true,
+        uws_ct_dag::dag::abs_word_from_node(not_after_node),
+    );
+    Ok((layout, ret_addr_node))
+}
+
 /// Certify `run_network` + all reachable steady-state functions + `uws_irq_eoi_isr` on `BOOTX64.EFI`
 /// and validate the complete bundle through the Verus-verified `check_m2_bundle`.
 #[allow(dead_code)]

@@ -11,14 +11,18 @@ mod common;
 use common::{load_built_kernel, run_on_large_stack};
 use uws_ct_contracts::boundaries::{
     DEFAULT_MODULE_DEADLINE_SECS, verify_safety_compositional_on_pe_opts_with_bundle,
+    verify_serve_loop_safety_compositional_on_pe_with_bundle,
 };
 use uws_ct_contracts::fault_handoff::{
     DF_HANDLER_STACK_FRAME_BYTES, DF_STACK_USABLE_BYTES, SCRUB_EXPECTED_RW_SECRET_BYTES,
-    SCRUB_EXPECTED_RW_SECRET_FIELDS, SCRUB_EXPECTED_ZEROED_BYTES, decode_post_ebs_enter_trampoline,
-    resolve_post_ebs_trampoline_ret_rip, verify_cpu_exception_handler_m2,
-    verify_cpu_exception_handler_m2_on_stack, verify_panic_claim_and_scrub,
-    verify_post_ebs_enter_trampoline_m2, verify_post_ebs_stage_handoff,
-    verify_scrub_live_secrets_zeroization,
+    SCRUB_EXPECTED_RW_SECRET_FIELDS, SCRUB_EXPECTED_ZEROED_BYTES,
+    decode_ap_enter_serve_loop_trampoline, decode_enter_serve_loop_trampoline,
+    decode_post_ebs_enter_trampoline, resolve_ap_enter_serve_loop_trampoline_ret_rip,
+    resolve_enter_serve_loop_trampoline_ret_rip, resolve_post_ebs_trampoline_ret_rip,
+    verify_ap_enter_serve_loop_trampoline_m2, verify_cpu_exception_handler_m2,
+    verify_cpu_exception_handler_m2_on_stack, verify_enter_serve_loop_trampoline_m2,
+    verify_panic_claim_and_scrub, verify_post_ebs_enter_trampoline_m2,
+    verify_post_ebs_stage_handoff, verify_scrub_live_secrets_zeroization,
 };
 use uws_ct_contracts::secrecy_policy::LIVE_TLS_CFG_BYTES;
 use uws_ct_contracts::steady_state::{find_static_symbol_span, find_symbol_vma};
@@ -498,5 +502,49 @@ fn post_ebs_stage_and_trampoline_positive_and_negative() {
             .expect("positive trampoline -> run_network M2 proof failed");
         assert!(tramp.if_true_df_true_verified);
         assert_eq!(tramp.combined_num_funcs, funcs.len() + 1);
+
+        // 4. `uws_enter_serve_loop` and `uws_ap_enter_serve_loop` decode negatives + linked M2 proofs.
+        let (bsp_rip, _, _, _, _, _) =
+            decode_enter_serve_loop_trampoline(&pe, &symbols).expect("decode bsp trampoline");
+        let mut pe_mut = pe.clone();
+        pe_mut.code[(bsp_rip - pe.code_base) as usize] = 0x90; // cli -> nop
+        assert!(decode_enter_serve_loop_trampoline(&pe_mut, &symbols).is_err());
+
+        let (ap_rip, _, _, _, _, _) =
+            decode_ap_enter_serve_loop_trampoline(&pe, &symbols).expect("decode ap trampoline");
+        let mut pe_mut = pe.clone();
+        pe_mut.code[(ap_rip - pe.code_base) as usize] = 0x90; // cli -> nop
+        assert!(decode_ap_enter_serve_loop_trampoline(&pe_mut, &symbols).is_err());
+
+        let bsp_ret =
+            resolve_enter_serve_loop_trampoline_ret_rip(&pe, &symbols).expect("bsp ret_rip");
+        let (_s1, sl_l1, sl_f1, sl_i1) = verify_serve_loop_safety_compositional_on_pe_with_bundle(
+            &pe,
+            &symbols,
+            bsp_ret,
+            DEFAULT_MODULE_DEADLINE_SECS,
+            false,
+        )
+        .expect("bsp serve_loop M2 bundle");
+        let bsp_tramp = verify_enter_serve_loop_trampoline_m2(&pe, &symbols, &sl_l1, &sl_f1, sl_i1)
+            .expect("positive uws_enter_serve_loop -> serve_loop M2 proof failed");
+        assert!(bsp_tramp.if_true_df_true_verified);
+        assert_eq!(bsp_tramp.combined_num_funcs, sl_f1.len() + 1);
+
+        let ap_ret =
+            resolve_ap_enter_serve_loop_trampoline_ret_rip(&pe, &symbols).expect("ap ret_rip");
+        let (_s2, sl_l2, sl_f2, sl_i2) = verify_serve_loop_safety_compositional_on_pe_with_bundle(
+            &pe,
+            &symbols,
+            ap_ret,
+            DEFAULT_MODULE_DEADLINE_SECS,
+            false,
+        )
+        .expect("ap serve_loop M2 bundle");
+        let ap_tramp =
+            verify_ap_enter_serve_loop_trampoline_m2(&pe, &symbols, &sl_l2, &sl_f2, sl_i2)
+                .expect("positive uws_ap_enter_serve_loop -> serve_loop M2 proof failed");
+        assert!(ap_tramp.if_true_df_true_verified);
+        assert_eq!(ap_tramp.combined_num_funcs, sl_f2.len() + 1);
     });
 }
