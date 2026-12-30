@@ -72,7 +72,7 @@ pub const STEADY_STATE_STACK_BYTES: u64 = 512 * 1024;
 /// `0x140000000..` and `MMIO_NOTIFY_BASE`).
 pub const STEADY_STATE_STACK_TOP: u64 = 0x0000_0000_8000_0000;
 pub const NIC_STRUCT_BASE: u64 = 0x0000_0000_7000_0000;
-pub const NIC_STRUCT_LEN: u64 = 376; // `size_of::<VirtioNet>()` = 0x178
+pub const NIC_STRUCT_LEN: u64 = 400; // `size_of::<VirtioNet>()` = 0x190
 pub const CONTENT_REF_BASE: u64 = 0x0000_0000_7000_1000;
 pub const CONTENT_REF_LEN: u64 = 24; // `size_of::<Content<'static>>()` = 0x18 (`blob: &[u8]` + `count: usize`)
 pub const MMIO_NOTIFY_BASE: u64 = 0x1_6000_0000;
@@ -87,6 +87,20 @@ pub const CORE0_CTRL_READ_BASE: u64 = 0x1_6000_5000;
 pub const CORE0_CTRL_READ_LEN: u64 = 4096; // 4 KiB read-only Core0CtrlPage alias (R-- | NX)
 pub const CORE0_CTRL_WRITE_BASE: u64 = 0x1_6000_6000;
 pub const CORE0_CTRL_WRITE_LEN: u64 = 4096; // 4 KiB writable Core0CtrlPage alias (RW- | NX)
+pub const BUDDY_TX_PUB_BASE: u64 = 0x1_6020_0000;
+pub const BUDDY_TX_PUB_LEN: u64 = 16_384; // 4 pages (RW- | NX, sink=true, dma=false)
+pub const BUDDY_TX_SEC_BASE: u64 = 0x1_6020_4000;
+pub const BUDDY_TX_SEC_LEN: u64 = 8_192; // 2 pages (RW- | NX, Secret, sink=false, dma=false)
+pub const BUDDY_TX_CT_BASE: u64 = 0x1_6020_6000;
+pub const BUDDY_TX_CT_LEN: u64 = 262_144; // 64 pages (RW- | NX, sink=true, dma=false)
+pub const BUDDY_RX_PUB_BASE: u64 = 0x1_6040_0000;
+pub const BUDDY_RX_PUB_LEN: u64 = 16_384; // 4 pages (R-- | NX, sink=false, dma=true)
+pub const BUDDY_RX_SEC_BASE: u64 = 0x1_6040_4000;
+pub const BUDDY_RX_SEC_LEN: u64 = 8_192; // 2 pages (R-- | NX, Secret, sink=false, dma=false)
+pub const BUDDY_RX_CT_BASE: u64 = 0x1_6040_6000;
+pub const BUDDY_RX_CT_LEN: u64 = 262_144; // 64 pages (R-- | NX, sink=false, dma=true)
+pub const SG_TX_HDRS_BYTES: u64 = 2_048; // `[[u8; 128]; 16]` (aligned 4096 in `.bss`)
+pub const LIVE_BUDDY_STATE_BYTES: u64 = 2_712; // `size_of::<BuddyRuntimeState>()`
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SteadyStatePlacement {

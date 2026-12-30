@@ -261,6 +261,76 @@ impl BuddyCtZone {
     }
 }
 
+/// Validate an untrusted buddy seal request (`resp.check_wf_exec(content)`),
+/// stream up to `min(max_pt, TLS_APP_RECORD_MAX_PT)` plaintext bytes starting at
+/// `pt_off` directly from `.rdata` `content`, and seal a TLS 1.3 application-data
+/// record into `out_ct` via [`encrypt_tls13_record`] (preserving `RP-1`).
+///
+/// Takes plain scalar/reference parameters (`align <= 8`) so callers never trigger
+/// dynamic 64-byte stack realignment (`and rsp, -64`) in post-link M2/M3 proofs.
+pub fn buddy_seal_app_record_raw<'a>(
+    content: &Content<'a>,
+    req_kind: u32,
+    cipher_suite: u16,
+    max_pt: u32,
+    pt_off: u32,
+    record_seq: u64,
+    resp: &CachedResponse,
+    key: &[u8; 32],
+    iv: &[u8; 12],
+    out_ct: &mut [u8; BUDDY_CT_SLOT_BYTES],
+) -> (res: Option<usize>)
+    requires
+        content.wf(),
+        content.bytes().len() <= 0x0800_0000,
+    ensures
+        res matches Some(rec_len) ==> (23 <= rec_len && rec_len <= TLS_APP_RECORD_MAX_ENC),
+{
+    if req_kind != REQ_KIND_SEAL_APP_RECORD {
+        return None;
+    }
+    if cipher_suite != TLS_AES_128_GCM_SHA256 && cipher_suite != TLS_CHACHA20_POLY1305_SHA256 {
+        return None;
+    }
+    let want = max_pt as usize;
+    if want == 0 || want > TLS_APP_RECORD_MAX_PT {
+        return None;
+    }
+    if !resp.check_wf_exec(content) {
+        return None;
+    }
+    let total = resp.len();
+    let pt_off_u = pt_off as usize;
+    if pt_off_u >= total {
+        return None;
+    }
+    let rem = total - pt_off_u;
+    let take = if rem < want { rem } else { want };
+    let mut pt = [0u8; TLS_APP_RECORD_MAX_PT];
+    // Pass the full fixed-size stack buffer so `copy_range`'s `dst.len()` is a compile-time
+    // constant (`TLS_APP_RECORD_MAX_PT`) in post-link M2/M3 `copy_slice_segment` proofs, then
+    // clamp the encrypted plaintext slice to `take`.
+    let copied = resp.copy_range(content, pt_off_u, &mut pt);
+    let n = if copied < take { copied } else { take };
+    if n == 0 || n > take {
+        return None;
+    }
+    let mut keys = TrafficKeys {
+        cipher_suite,
+        key: *key,
+        iv: *iv,
+    };
+    let rec_len = encrypt_tls13_record(
+        &keys,
+        record_seq,
+        TLS_CONTENT_APPLICATION_DATA,
+        &pt[..n],
+        out_ct,
+    );
+    keys.zeroize();
+    Some(rec_len)
+}
+
 /// Validate an untrusted buddy seal request (`req.resp.check_wf_exec(content)`),
 /// stream up to `min(req.max_pt, TLS_APP_RECORD_MAX_PT)` plaintext bytes starting at
 /// `req.pt_off` directly from `.rdata` `content`, and seal a TLS 1.3 application-data
@@ -277,47 +347,18 @@ pub fn buddy_seal_app_record<'a>(
     ensures
         res matches Some(rec_len) ==> (23 <= rec_len && rec_len <= TLS_APP_RECORD_MAX_ENC),
 {
-    if req.req_kind != REQ_KIND_SEAL_APP_RECORD {
-        return None;
-    }
-    if req.cipher_suite != TLS_AES_128_GCM_SHA256
-        && req.cipher_suite != TLS_CHACHA20_POLY1305_SHA256
-    {
-        return None;
-    }
-    let want = req.max_pt as usize;
-    if want == 0 || want > TLS_APP_RECORD_MAX_PT {
-        return None;
-    }
-    if !req.resp.check_wf_exec(content) {
-        return None;
-    }
-    let total = req.resp.len();
-    let pt_off = req.pt_off as usize;
-    if pt_off >= total {
-        return None;
-    }
-    let rem = total - pt_off;
-    let take = if rem < want { rem } else { want };
-    let mut pt = [0u8; TLS_APP_RECORD_MAX_PT];
-    let n = req.resp.copy_range(content, pt_off, &mut pt[..take]);
-    if n == 0 || n > take {
-        return None;
-    }
-    let mut keys = TrafficKeys {
-        cipher_suite: req.cipher_suite,
-        key: key_iv.key,
-        iv: key_iv.iv,
-    };
-    let rec_len = encrypt_tls13_record(
-        &keys,
+    buddy_seal_app_record_raw(
+        content,
+        req.req_kind,
+        req.cipher_suite,
+        req.max_pt,
+        req.pt_off,
         req.record_seq,
-        TLS_CONTENT_APPLICATION_DATA,
-        &pt[..n],
+        &req.resp,
+        &key_iv.key,
+        &key_iv.iv,
         out_ct,
-    );
-    keys.zeroize();
-    Some(rec_len)
+    )
 }
 
 } // verus!

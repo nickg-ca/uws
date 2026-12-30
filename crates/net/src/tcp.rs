@@ -783,6 +783,208 @@ pub fn write_tcp_ipv6_frame_ex(
     frame_total_len
 }
 
+/// Write ONLY the `54 B` Ethernet + IPv4 + TCP header for a zero-copy `SG-2` scatter-gather
+/// transmission where the TCP payload (`payload_len` bytes) resides in `d1` (`BuddyCtZone`).
+/// Never reads payload bytes; requires `TX_OFFLOAD_CSUM` (and `TX_OFFLOAD_TSO4` when `gso_size > 0`).
+#[inline(always)]
+pub fn write_tcp_ipv4_hdr_sg2(
+    hdr_buf: &mut [u8],
+    dst_mac: &[u8; 6],
+    src_mac: &[u8; 6],
+    src_ip: &[u8; 4],
+    dst_ip: &[u8; 4],
+    ip_id: u16,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    payload_len: usize,
+    gso_size: u16,
+    hw_offloads: u8,
+    meta_out: &mut TxMeta,
+) -> (n: usize)
+    requires
+        old(hdr_buf)@.len() >= ETH_HDR_LEN + IPV4_HDR_LEN + TCP_MIN_HDR_LEN,
+    ensures
+        final(hdr_buf)@.len() == old(hdr_buf)@.len(),
+        n == 0 || n == ETH_HDR_LEN + IPV4_HDR_LEN + TCP_MIN_HDR_LEN,
+{
+    *meta_out = TxMeta::plain();
+    let tcp_hdr_len: usize = TCP_MIN_HDR_LEN;
+    let hdr_end: usize = ETH_HDR_LEN + IPV4_HDR_LEN + tcp_hdr_len;
+    if hdr_buf.len() < hdr_end || payload_len == 0 || payload_len > MAX_TX_FRAME_LEN - hdr_end {
+        return 0;
+    }
+    let hw_csum = (hw_offloads & TX_OFFLOAD_CSUM) != 0;
+    let hw_tso = hw_csum && (hw_offloads & TX_OFFLOAD_TSO4) != 0;
+    if !hw_csum || (gso_size > 0 && !hw_tso) {
+        return 0;
+    }
+    let tcp_total_len: usize = tcp_hdr_len + payload_len;
+    let ip_total_len: usize = IPV4_HDR_LEN + tcp_total_len;
+
+    write_eth_header(hdr_buf, dst_mac, src_mac, ETHERTYPE_IPV4);
+
+    let ip_off: usize = ETH_HDR_LEN;
+    hdr_buf[ip_off] = 0x45;
+    hdr_buf[ip_off + 1] = 0;
+    write_u16_be(hdr_buf, ip_off + 2, ip_total_len as u16);
+    write_u16_be(hdr_buf, ip_off + 4, ip_id);
+    write_u16_be(hdr_buf, ip_off + 6, 0x4000); // DF
+    hdr_buf[ip_off + 8] = 64;
+    hdr_buf[ip_off + 9] = IPV4_PROTO_TCP;
+    write_u16_be(hdr_buf, ip_off + 10, 0);
+    write_ipv4_addr(hdr_buf, ip_off + 12, src_ip);
+    write_ipv4_addr(hdr_buf, ip_off + 16, dst_ip);
+    let ip_csum = internet_checksum(&hdr_buf[ip_off..ip_off + IPV4_HDR_LEN]);
+    write_u16_be(hdr_buf, ip_off + 10, ip_csum);
+
+    let tcp_off: usize = ETH_HDR_LEN + IPV4_HDR_LEN;
+    write_u16_be(hdr_buf, tcp_off, src_port);
+    write_u16_be(hdr_buf, tcp_off + 2, dst_port);
+    write_u32_be(hdr_buf, tcp_off + 4, seq);
+    write_u32_be(hdr_buf, tcp_off + 8, ack);
+    hdr_buf[tcp_off + 12] = 0x50;
+    hdr_buf[tcp_off + 13] = flags;
+    write_u16_be(hdr_buf, tcp_off + 14, window);
+    let tcp_csum = if gso_size > 0 {
+        tcp_ipv4_pseudo_sum(src_ip, dst_ip, 0)
+    } else {
+        tcp_ipv4_pseudo_sum(src_ip, dst_ip, tcp_total_len as u16)
+    };
+    write_u16_be(hdr_buf, tcp_off + 16, tcp_csum);
+    write_u16_be(hdr_buf, tcp_off + 18, 0);
+    *meta_out = TxMeta::tcp_offload(gso_size, tcp_off as u16, false, true);
+    hdr_end
+}
+
+/// Write ONLY the `74 B` Ethernet + IPv6 + TCP header for a zero-copy `SG-2` scatter-gather
+/// transmission where the TCP payload (`payload_len` bytes) resides in `d1` (`BuddyCtZone`).
+/// Never reads payload bytes; requires `TX_OFFLOAD_CSUM` (and `TX_OFFLOAD_TSO6` when `gso_size > 0`).
+#[inline(always)]
+pub fn write_tcp_ipv6_hdr_sg2(
+    hdr_buf: &mut [u8],
+    dst_mac: &[u8; 6],
+    src_mac: &[u8; 6],
+    src_ip: &[u8; 16],
+    dst_ip: &[u8; 16],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    payload_len: usize,
+    gso_size: u16,
+    hw_offloads: u8,
+    meta_out: &mut TxMeta,
+) -> (n: usize)
+    requires
+        old(hdr_buf)@.len() >= ETH_HDR_LEN + IPV6_HDR_LEN + TCP_MIN_HDR_LEN,
+    ensures
+        final(hdr_buf)@.len() == old(hdr_buf)@.len(),
+        n == 0 || n == ETH_HDR_LEN + IPV6_HDR_LEN + TCP_MIN_HDR_LEN,
+{
+    *meta_out = TxMeta::plain();
+    let tcp_hdr_len: usize = TCP_MIN_HDR_LEN;
+    let hdr_end: usize = ETH_HDR_LEN + IPV6_HDR_LEN + tcp_hdr_len;
+    if hdr_buf.len() < hdr_end || payload_len == 0 || payload_len > MAX_TX_FRAME_LEN - hdr_end {
+        return 0;
+    }
+    let hw_csum = (hw_offloads & TX_OFFLOAD_CSUM) != 0;
+    let hw_tso = hw_csum && (hw_offloads & TX_OFFLOAD_TSO6) != 0;
+    if !hw_csum || (gso_size > 0 && !hw_tso) {
+        return 0;
+    }
+    let tcp_total_len: usize = tcp_hdr_len + payload_len;
+
+    write_eth_header(hdr_buf, dst_mac, src_mac, ETHERTYPE_IPV6);
+    write_ipv6_header(
+        hdr_buf,
+        ETH_HDR_LEN,
+        IPV4_PROTO_TCP,
+        64,
+        src_ip,
+        dst_ip,
+        tcp_total_len,
+    );
+
+    let tcp_off: usize = ETH_HDR_LEN + IPV6_HDR_LEN;
+    write_u16_be(hdr_buf, tcp_off, src_port);
+    write_u16_be(hdr_buf, tcp_off + 2, dst_port);
+    write_u32_be(hdr_buf, tcp_off + 4, seq);
+    write_u32_be(hdr_buf, tcp_off + 8, ack);
+    hdr_buf[tcp_off + 12] = 0x50;
+    hdr_buf[tcp_off + 13] = flags;
+    write_u16_be(hdr_buf, tcp_off + 14, window);
+    let tcp_csum = if gso_size > 0 {
+        tcp_ipv6_pseudo_sum(src_ip, dst_ip, 0)
+    } else {
+        tcp_ipv6_pseudo_sum(src_ip, dst_ip, tcp_total_len as u16)
+    };
+    write_u16_be(hdr_buf, tcp_off + 16, tcp_csum);
+    write_u16_be(hdr_buf, tcp_off + 18, 0);
+    *meta_out = TxMeta::tcp_offload(gso_size, tcp_off as u16, true, true);
+    hdr_end
+}
+
+/// Fill in the software RFC 9293 TCP checksum in-place on a framed Ethernet+IP+TCP packet
+/// whose payload was already copied after the `54 B` (IPv4) or `74 B` (IPv6) header.
+pub fn finalize_tcp_sw_csum(frame: &mut [u8], is_ipv6: bool, frame_len: usize)
+    ensures
+        final(frame)@.len() == old(frame)@.len(),
+{
+    if frame_len > frame.len() || frame_len > MAX_TX_FRAME_LEN {
+        return;
+    }
+    if is_ipv6 {
+        let tcp_off: usize = ETH_HDR_LEN + IPV6_HDR_LEN; // 54
+        if frame_len < tcp_off + TCP_MIN_HDR_LEN || frame_len - tcp_off > 0xffff {
+            return;
+        }
+        let mut src_ip = [0u8; 16];
+        let mut dst_ip = [0u8; 16];
+        let mut i: usize = 0;
+        while i < 16
+            invariant
+                0 <= i <= 16,
+                frame_len <= frame@.len(),
+                frame_len >= tcp_off + TCP_MIN_HDR_LEN,
+                tcp_off == ETH_HDR_LEN + IPV6_HDR_LEN,
+            decreases 16 - i,
+        {
+            src_ip[i] = frame[ETH_HDR_LEN + 8 + i];
+            dst_ip[i] = frame[ETH_HDR_LEN + 24 + i];
+            i += 1;
+        }
+        write_u16_be(frame, tcp_off + 16, 0);
+        let csum = tcp_ipv6_checksum(&src_ip, &dst_ip, &frame[tcp_off..frame_len]);
+        write_u16_be(frame, tcp_off + 16, csum);
+    } else {
+        let tcp_off: usize = ETH_HDR_LEN + IPV4_HDR_LEN; // 34
+        if frame_len < tcp_off + TCP_MIN_HDR_LEN || frame_len - tcp_off > 0xffff {
+            return;
+        }
+        let src_ip: [u8; 4] = [
+            frame[ETH_HDR_LEN + 12],
+            frame[ETH_HDR_LEN + 13],
+            frame[ETH_HDR_LEN + 14],
+            frame[ETH_HDR_LEN + 15],
+        ];
+        let dst_ip: [u8; 4] = [
+            frame[ETH_HDR_LEN + 16],
+            frame[ETH_HDR_LEN + 17],
+            frame[ETH_HDR_LEN + 18],
+            frame[ETH_HDR_LEN + 19],
+        ];
+        write_u16_be(frame, tcp_off + 16, 0);
+        let csum = tcp_ipv4_checksum(&src_ip, &dst_ip, &frame[tcp_off..frame_len]);
+        write_u16_be(frame, tcp_off + 16, csum);
+    }
+}
+
 /// Verified software-GSO segment builder: extracts one valid Ethernet+IP+TCP segment from a
 /// TCP super-frame into `dst`, updating `tot_len`/`payload_len`, `ip_id`, `seq`, `FIN`/`PSH`
 /// (kept only when `is_last`), and full RFC 1071 IPv4/TCP checksums.

@@ -442,6 +442,36 @@ impl SessionKeyVault {
         SessionKeyVault(Tls13ResumableSessionKeys::zeroed())
     }
 
+    /// Return the negotiated public cipher suite ID for the server application traffic keys.
+    #[inline(always)]
+    pub fn s_ap_cipher_suite(&self) -> u16 {
+        self.0.s_ap_keys.cipher_suite
+    }
+
+    /// Copy the pure-secret server application traffic key (`32 B`) and IV (`12 B`) for
+    /// Stage 2 Buddy-Pod offload (`BUDDY_TX_SEC`, intentionally excluding `cipher_suite`).
+    #[inline(always)]
+    pub fn copy_s_ap_key_iv(&self, out_key: &mut [u8; 32], out_iv: &mut [u8; 12]) {
+        let mut i: usize = 0;
+        while i < 32
+            invariant
+                0 <= i <= 32,
+            decreases 32 - i,
+        {
+            out_key[i] = self.0.s_ap_keys.key[i];
+            i += 1;
+        }
+        let mut j: usize = 0;
+        while j < 12
+            invariant
+                0 <= j <= 12,
+            decreases 12 - j,
+        {
+            out_iv[j] = self.0.s_ap_keys.iv[j];
+            j += 1;
+        }
+    }
+
     #[inline(always)]
     pub fn seal_app_record(
         &self,

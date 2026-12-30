@@ -727,6 +727,7 @@ pub fn map_core0_buddy_slabs(tx_slab_pa: u64, rx_slab_pa: u64) -> bool {
             uws_mmu::BUDDY_RX_PUB_VMA,
             uws_mmu::BUDDY_RX_PUB_VMA + uws_mmu::BUDDY_SLAB_BYTES,
         );
+        crate::serve::set_buddy_slabs_active(true);
         true
     }
 }

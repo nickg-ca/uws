@@ -6,7 +6,13 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
 
 use uws_content_format::Content;
 use uws_net::{
-    IPV6_PHASE_BOUND, MIN_TX_BUF_LEN, NetState, PHASE_BOUND, TLS_POOL_SIZE, TlsServerConfig,
+    BUDDY_ACK_FREE_SEQ_OFF, BUDDY_CT_SLOT_BYTES, BUDDY_PUB_IN_ACKS_OFF, BUDDY_PUB_OUT_REQS_OFF,
+    BUDDY_PUB_OUT_RESPS_OFF, BUDDY_PUB_TX_IDLE_HINT_OFF, BUDDY_PUB_TX_LOAD_BUSY_OFF,
+    BUDDY_REQ_SEQ_OFF, BUDDY_RESP_DONE_SEQ_OFF, BUDDY_SEC_AEAD_KEYS_OFF, BUDDY_SLOTS,
+    BUDDY_STATUS_ERR_BAD_REQ, BUDDY_STATUS_OK, BuddyAckPub, BuddyAeadKeyIv, BuddyReqPub,
+    BuddyRespPub, IPV6_PHASE_BOUND, MIN_TX_BUF_LEN, NetState, PHASE_BOUND,
+    REQ_KIND_SEAL_APP_RECORD, TLS_APP_RECORD_MAX_ENC, TLS_POOL_SIZE, TX_OFFLOAD_CSUM,
+    TX_OFFLOAD_TSO4, TX_OFFLOAD_TSO6, TlsServerConfig, TxMeta, buddy_seal_app_record_raw,
 };
 
 const fn parse_ipv6_prefix_len() -> u8 {
@@ -53,9 +59,735 @@ pub(crate) static mut LIVE_DRBG: uws_tls::drbg::FastKeyErasureDrbg =
 static LAST_TLS_HANDSHAKES_STARTED: AtomicU64 = AtomicU64::new(0);
 static EPHEMERAL_RNG_COUNTER: AtomicU64 = AtomicU64::new(5);
 static CORE0_CTRL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BUDDY_SLABS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+const BUDDY_SLOT_FREE: u8 = 0;
+const BUDDY_SLOT_IN_FLIGHT: u8 = 1;
+const BUDDY_SLOT_READY: u8 = 2;
+const BUDDY_SLOT_DMA_PINNED: u8 = 3;
+const BUDDY_NO_HINT: u8 = 0xff;
+
+/// Strictly public per-core buddy requester/worker tracking state in `.bss` (**0 secret bytes**).
+/// Keeps `size_of::<TrafficKeys>() == 46` and `size_of::<TlsTcpConn>() == 0xa2e8` unchanged.
+#[repr(C)]
+struct BuddyRuntimeState {
+    tx_slot_state: [u8; BUDDY_SLOTS],
+    tx_slot_conn: [u16; BUDDY_SLOTS],
+    tx_slot_gen: [u16; BUDDY_SLOTS],
+    tx_slot_rec_idx: [u32; BUDDY_SLOTS],
+    tx_slot_seq: [u64; BUDDY_SLOTS],
+    tx_slot_out_len: [u32; BUDDY_SLOTS],
+    tx_slot_status: [u32; BUDDY_SLOTS],
+    rx_last_req_seq: [u64; BUDDY_SLOTS],
+    next_req_seq: u64,
+    conn_gen: [u16; TLS_POOL_SIZE],
+    conn_last_tx_sent: [u32; TLS_POOL_SIZE],
+    conn_last_seq_base: [u64; TLS_POOL_SIZE],
+    conn_last_state: [u8; TLS_POOL_SIZE],
+    conn_next_hint: [u8; TLS_POOL_SIZE],
+    /// Strictly public scratch buffer for framing L2/L3/L4 headers (0 secret bytes).
+    pub_hdr_scratch: [u8; 128],
+}
+
+impl BuddyRuntimeState {
+    const fn zeroed() -> Self {
+        Self {
+            tx_slot_state: [BUDDY_SLOT_FREE; BUDDY_SLOTS],
+            tx_slot_conn: [0u16; BUDDY_SLOTS],
+            tx_slot_gen: [0u16; BUDDY_SLOTS],
+            tx_slot_rec_idx: [0u32; BUDDY_SLOTS],
+            tx_slot_seq: [0u64; BUDDY_SLOTS],
+            tx_slot_out_len: [0u32; BUDDY_SLOTS],
+            tx_slot_status: [0u32; BUDDY_SLOTS],
+            rx_last_req_seq: [0u64; BUDDY_SLOTS],
+            next_req_seq: 1,
+            conn_gen: [0u16; TLS_POOL_SIZE],
+            conn_last_tx_sent: [0u32; TLS_POOL_SIZE],
+            conn_last_seq_base: [0u64; TLS_POOL_SIZE],
+            conn_last_state: [0u8; TLS_POOL_SIZE],
+            conn_next_hint: [BUDDY_NO_HINT; TLS_POOL_SIZE],
+            pub_hdr_scratch: [0u8; 128],
+        }
+    }
+}
+
+static mut LIVE_BUDDY_STATE: BuddyRuntimeState = BuddyRuntimeState::zeroed();
+const _: () = assert!(core::mem::size_of::<BuddyRuntimeState>() == 2_712);
 
 pub(crate) fn set_core0_ctrl_active(active: bool) {
     CORE0_CTRL_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+pub(crate) fn set_buddy_slabs_active(active: bool) {
+    BUDDY_SLABS_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+#[inline(always)]
+fn buddy_slabs_active() -> bool {
+    BUDDY_SLABS_ACTIVE.load(Ordering::Relaxed)
+}
+
+#[inline(always)]
+unsafe fn buddy_atomic_load_acquire(addr: usize) -> u64 {
+    // SAFETY: caller guarantees `addr` is 8-byte aligned inside a mapped `BUDDY_RX_PUB` page.
+    // On x86-64 TSO, `Acquire` emits a plain `mov` (0 `LOCK`, 0 `fence(SeqCst)`).
+    unsafe { (*(addr as *const AtomicU64)).load(Ordering::Acquire) }
+}
+
+#[inline(always)]
+unsafe fn buddy_atomic_store_release(addr: usize, val: u64) {
+    // SAFETY: caller guarantees `addr` is 8-byte aligned inside a mapped `BUDDY_TX_PUB` page.
+    // On x86-64 TSO, `Release` emits a plain `mov` (0 `LOCK`, 0 `fence(SeqCst)`).
+    unsafe { (*(addr as *const AtomicU64)).store(val, Ordering::Release) }
+}
+
+#[inline(never)]
+fn buddy_publish_net_tx_load(net: &NetState, idle_hint: u32) {
+    if !buddy_slabs_active() {
+        return;
+    }
+    let busy = net.count_tx_pending_conns();
+    buddy_publish_tx_load(busy, idle_hint);
+}
+
+#[inline(never)]
+fn buddy_publish_tx_load(busy_conns: u32, idle_hint: u32) {
+    if !buddy_slabs_active() {
+        return;
+    }
+    // SAFETY: `BUDDY_TX_PUB_VMA` is mapped `RW- | NX` on this core.
+    unsafe {
+        core::ptr::write_volatile(
+            (uws_mmu::BUDDY_TX_PUB_VMA + BUDDY_PUB_TX_LOAD_BUSY_OFF) as *mut u32,
+            busy_conns,
+        );
+        core::ptr::write_volatile(
+            (uws_mmu::BUDDY_TX_PUB_VMA + BUDDY_PUB_TX_IDLE_HINT_OFF) as *mut u32,
+            idle_hint,
+        );
+    }
+}
+
+#[inline(always)]
+fn buddy_release_free_seq(slot: usize, gen_seq: u64) {
+    if slot >= BUDDY_SLOTS {
+        return;
+    }
+    let addr = uws_mmu::BUDDY_TX_PUB_VMA
+        + BUDDY_PUB_IN_ACKS_OFF
+        + slot * size_of::<BuddyAckPub>()
+        + BUDDY_ACK_FREE_SEQ_OFF;
+    // SAFETY: `slot < BUDDY_SLOTS` inside mapped `RW- | NX` `BUDDY_TX_PUB`.
+    unsafe { buddy_atomic_store_release(addr, gen_seq) };
+}
+
+#[inline(never)]
+fn buddy_sync_conn_gen(bs: &mut BuddyRuntimeState, net: &NetState, conn_idx: usize) -> u16 {
+    let idx = conn_idx & (TLS_POOL_SIZE - 1);
+    let (state, tx_sent, seq_base) = net.slot_conn_snapshot(idx);
+    if state == uws_net::TCP_CLOSED
+        || state != bs.conn_last_state[idx]
+        || seq_base != bs.conn_last_seq_base[idx]
+        || tx_sent < bs.conn_last_tx_sent[idx]
+    {
+        bs.conn_gen[idx] = bs.conn_gen[idx].wrapping_add(1);
+        bs.conn_next_hint[idx] = BUDDY_NO_HINT;
+    }
+    bs.conn_last_state[idx] = state;
+    bs.conn_last_tx_sent[idx] = tx_sent;
+    bs.conn_last_seq_base[idx] = seq_base;
+    bs.conn_gen[idx]
+}
+
+/// Handle one pending inbound buddy request slot in straight-line code (keeping `content`
+/// out of loop-carried register spills so M2/M3 preserve `&LIVE_CONTENT` into `copy_range`).
+/// @ct_contract(name = "BuddyHandleSlot", m3, layer = L0, content, range(s = 0..=15), globals(BUDDY_SLABS_ACTIVE, LIVE_BUDDY_STATE))
+#[inline(never)]
+fn buddy_handle_inbound_slot(content: &Content<'static>, s: usize, req_seq: u64) {
+    if s >= BUDDY_SLOTS {
+        return;
+    }
+    let req_base =
+        uws_mmu::BUDDY_RX_PUB_VMA + BUDDY_PUB_OUT_REQS_OFF + s * size_of::<BuddyReqPub>();
+    // Copy request fields into 8-byte-aligned stack locals via volatile reads
+    // (avoids `align(64)` stack realignment `and rsp, -64` rejected by M2/M3).
+    // SAFETY: `req_base` is 64-byte aligned inside `R-- | NX` `BUDDY_RX_PUB`.
+    let (req_kind, cipher_suite, max_pt, pt_off, record_seq, resp) = unsafe {
+        let p = req_base as *const BuddyReqPub;
+        (
+            core::ptr::read_volatile(&raw const (*p).req_kind),
+            core::ptr::read_volatile(&raw const (*p).cipher_suite),
+            core::ptr::read_volatile(&raw const (*p).max_pt),
+            core::ptr::read_volatile(&raw const (*p).pt_off),
+            core::ptr::read_volatile(&raw const (*p).record_seq),
+            core::ptr::read_volatile(&raw const (*p).resp),
+        )
+    };
+    let mut status = BUDDY_STATUS_ERR_BAD_REQ;
+    let mut out_len = 0u32;
+    if req_kind == REQ_KIND_SEAL_APP_RECORD {
+        // Read pure-secret AEAD key/IV into plain stack locals from `BUDDY_RX_SEC`.
+        let key_base =
+            uws_mmu::BUDDY_RX_SEC_VMA + BUDDY_SEC_AEAD_KEYS_OFF + s * size_of::<BuddyAeadKeyIv>();
+        let mut key = [0u8; 32];
+        let mut iv = [0u8; 12];
+        // SAFETY: `s < BUDDY_SLOTS` inside `R-- | NX` `BUDDY_RX_SEC`.
+        unsafe {
+            let src = key_base as *const u8;
+            let mut i = 0usize;
+            while i < 32 {
+                key[i] = core::ptr::read_volatile(src.add(i));
+                i += 1;
+            }
+            let mut j = 0usize;
+            while j < 12 {
+                iv[j] = core::ptr::read_volatile(src.add(32 + j));
+                j += 1;
+            }
+        }
+        // Stack-local ciphertext output fires `RP-1` unchanged at `Ret` (zero `RP-1`/`is_sink` collision).
+        let mut rec_out = [0u8; BUDDY_CT_SLOT_BYTES];
+        let res = buddy_seal_app_record_raw(
+            content,
+            req_kind,
+            cipher_suite,
+            max_pt,
+            pt_off,
+            record_seq,
+            &resp,
+            &key,
+            &iv,
+            &mut rec_out,
+        );
+        arch::zeroize_bytes(&mut key);
+        arch::zeroize_bytes(&mut iv);
+        if let Some(rec_n) = res
+            && rec_n >= 23
+            && rec_n <= TLS_APP_RECORD_MAX_ENC
+        {
+            // Copy released public ciphertext into `BUDDY_TX_CT.ct_slots[s]`.
+            let dst_base = uws_mmu::BUDDY_TX_CT_VMA + s * BUDDY_CT_SLOT_BYTES;
+            // SAFETY: `s < BUDDY_SLOTS` and `rec_n <= TLS_APP_RECORD_MAX_ENC < BUDDY_CT_SLOT_BYTES`.
+            unsafe {
+                let dst = dst_base as *mut u8;
+                let mut i = 0usize;
+                while i < rec_n {
+                    let idx = core::hint::black_box(i);
+                    if idx >= rec_n || idx >= BUDDY_CT_SLOT_BYTES {
+                        break;
+                    }
+                    core::ptr::write_volatile(dst.add(idx), rec_out[idx]);
+                    i += 1;
+                }
+            }
+            out_len = rec_n as u32;
+            status = BUDDY_STATUS_OK;
+        }
+    }
+    let resp_base =
+        uws_mmu::BUDDY_TX_PUB_VMA + BUDDY_PUB_OUT_RESPS_OFF + s * size_of::<BuddyRespPub>();
+    // SAFETY: `s < BUDDY_SLOTS` inside `RW- | NX` `BUDDY_TX_PUB`.
+    unsafe {
+        let rp = resp_base as *mut BuddyRespPub;
+        core::ptr::write_volatile(&raw mut (*rp).status, status);
+        core::ptr::write_volatile(&raw mut (*rp).resumed, 0);
+        core::ptr::write_volatile(&raw mut (*rp).cipher_suite, 0);
+        core::ptr::write_volatile(&raw mut (*rp).out_len, out_len);
+        buddy_atomic_store_release(resp_base + BUDDY_RESP_DONE_SEQ_OFF, req_seq);
+        (*addr_of_mut!(LIVE_BUDDY_STATE)).rx_last_req_seq[s] = req_seq;
+    }
+}
+
+/// Buddy worker path: scan `BUDDY_RX_PUB.out_reqs[0..16]` via `Acquire` load of `req_seq`,
+/// seal `REQ_KIND_SEAL_APP_RECORD` into a stack-local buffer via Verus-verified
+/// `buddy_seal_app_record` (firing `RP-1` unchanged before copying public ciphertext into
+/// `BUDDY_TX_CT`), zeroize stack-local key/IV, and publish `done_seq` via `Release` store.
+/// @ct_contract(name = "BuddyPollInbound", m3, layer = L1, content, globals(BUDDY_SLABS_ACTIVE, LIVE_BUDDY_STATE), ret = u64_m3)
+#[inline(never)]
+fn poll_buddy_inbound_reqs(content: &Content<'static>) -> usize {
+    if !buddy_slabs_active() {
+        return 0;
+    }
+    let mut handled = 0usize;
+    let mut s = 0usize;
+    while s < BUDDY_SLOTS {
+        let req_base =
+            uws_mmu::BUDDY_RX_PUB_VMA + BUDDY_PUB_OUT_REQS_OFF + s * size_of::<BuddyReqPub>();
+        // SAFETY: `s < BUDDY_SLOTS` inside `R-- | NX` `BUDDY_RX_PUB`.
+        let req_seq = unsafe { buddy_atomic_load_acquire(req_base + BUDDY_REQ_SEQ_OFF) };
+        let last_seq = unsafe { (*addr_of_mut!(LIVE_BUDDY_STATE)).rx_last_req_seq[s] };
+        if req_seq != 0 && req_seq != last_seq {
+            buddy_handle_inbound_slot(content, s, req_seq);
+            handled += 1;
+        }
+        s += 1;
+    }
+    handled
+}
+
+#[inline(never)]
+fn buddy_harvest_inflight_slot(bs: &mut BuddyRuntimeState, net: &NetState, s: usize) {
+    if s >= BUDDY_SLOTS || bs.tx_slot_state[s] != BUDDY_SLOT_IN_FLIGHT {
+        return;
+    }
+    let resp_base =
+        uws_mmu::BUDDY_RX_PUB_VMA + BUDDY_PUB_OUT_RESPS_OFF + s * size_of::<BuddyRespPub>();
+    // SAFETY: `s < BUDDY_SLOTS` inside `R-- | NX` `BUDDY_RX_PUB`.
+    let done_seq = unsafe { buddy_atomic_load_acquire(resp_base + BUDDY_RESP_DONE_SEQ_OFF) };
+    let want_seq = bs.tx_slot_seq[s];
+    if done_seq != want_seq {
+        return;
+    }
+    // SAFETY: `resp_base` is mapped `R-- | NX` inside `BUDDY_RX_PUB`.
+    let (resp_status, resp_out_len) = unsafe {
+        let rp = resp_base as *const BuddyRespPub;
+        (
+            core::ptr::read_volatile(&raw const (*rp).status),
+            core::ptr::read_volatile(&raw const (*rp).out_len),
+        )
+    };
+    let cidx = (bs.tx_slot_conn[s] as usize) & (TLS_POOL_SIZE - 1);
+    let cur_gen = buddy_sync_conn_gen(bs, net, cidx);
+    if resp_status == BUDDY_STATUS_OK
+        && resp_out_len >= 23
+        && (resp_out_len as usize) <= TLS_APP_RECORD_MAX_ENC
+        && bs.tx_slot_gen[s] == cur_gen
+    {
+        bs.tx_slot_out_len[s] = resp_out_len;
+        bs.tx_slot_status[s] = resp_status;
+        bs.tx_slot_state[s] = BUDDY_SLOT_READY;
+    } else {
+        if bs.conn_next_hint[cidx] == s as u8 {
+            bs.conn_next_hint[cidx] = BUDDY_NO_HINT;
+        }
+        bs.tx_slot_state[s] = BUDDY_SLOT_FREE;
+        buddy_release_free_seq(s, want_seq);
+    }
+}
+
+/// Harvest reclaimed `SG-2` Virtio TX descriptors (`TxDmaPinned -> Free` + `Release free_seq`)
+/// and completed buddy responses (`InFlightOnBuddy -> Ready` or discard stale/`Free`).
+/// @ct_contract(name = "BuddyHarvestTx", m3, layer = L0, nic, dae(net), globals(LIVE_NET, BUDDY_SLABS_ACTIVE, LIVE_BUDDY_STATE))
+#[inline(never)]
+fn harvest_buddy_tx_completions(nic: &mut VirtioNet, net: &NetState) {
+    if !buddy_slabs_active() {
+        return;
+    }
+    let reclaimed = nic.drain_sg2_reclaimed();
+    // SAFETY: per-core private `.bss` `LIVE_BUDDY_STATE`.
+    let bs = unsafe { &mut *addr_of_mut!(LIVE_BUDDY_STATE) };
+    if reclaimed != 0 {
+        let mut s = 0usize;
+        while s < BUDDY_SLOTS {
+            if (reclaimed & (1u16 << (s as u32))) != 0
+                && bs.tx_slot_state[s] == BUDDY_SLOT_DMA_PINNED
+            {
+                let seq = bs.tx_slot_seq[s];
+                let cidx = (bs.tx_slot_conn[s] as usize) & (TLS_POOL_SIZE - 1);
+                if bs.conn_next_hint[cidx] == s as u8 {
+                    bs.conn_next_hint[cidx] = BUDDY_NO_HINT;
+                }
+                bs.tx_slot_state[s] = BUDDY_SLOT_FREE;
+                buddy_release_free_seq(s, seq);
+            }
+            s += 1;
+        }
+    }
+    let mut s = 0usize;
+    while s < BUDDY_SLOTS {
+        buddy_harvest_inflight_slot(bs, net, s);
+        s += 1;
+    }
+}
+
+#[inline(never)]
+fn buddy_write_dispatch_slot(
+    net: &NetState,
+    conn_idx: usize,
+    target_rec_idx: usize,
+    cur_gen: u16,
+    seq: u64,
+    free_slot: usize,
+) -> bool {
+    if conn_idx >= TLS_POOL_SIZE || free_slot >= BUDDY_SLOTS {
+        return false;
+    }
+    // Write public request metadata directly into `BUDDY_TX_PUB` (avoiding `align(64)` stack temp
+    // and `and rsp, -64` dynamic stack realignment), then write pure-secret key/IV into
+    // `BUDDY_TX_SEC`, and finally publish `req_seq` via `Release` store.
+    // Index via `BUDDY_TX_PUB_VMA` + `BUDDY_PUB_OUT_REQS_OFF` + `free_slot * size_of::<BuddyReqPub>()`.
+    let req_off = BUDDY_PUB_OUT_REQS_OFF + free_slot * size_of::<BuddyReqPub>();
+    let key_off = BUDDY_SEC_AEAD_KEYS_OFF + free_slot * size_of::<BuddyAeadKeyIv>();
+    let req_base = (uws_mmu::BUDDY_TX_PUB_VMA as *mut u8).wrapping_add(req_off) as usize;
+    let key_base = (uws_mmu::BUDDY_TX_SEC_VMA as *mut u8).wrapping_add(key_off) as usize;
+    // SAFETY: `free_slot < BUDDY_SLOTS` inside `RW- | NX` `BUDDY_TX_PUB` and `BUDDY_TX_SEC`.
+    let req_ok = unsafe {
+        net.fill_buddy_app_req(
+            conn_idx,
+            target_rec_idx,
+            cur_gen,
+            seq,
+            &mut *(req_base as *mut BuddyReqPub),
+        )
+    };
+    if !req_ok {
+        return false;
+    }
+    let key_ok =
+        unsafe { net.copy_slot_s_ap_key_iv(conn_idx, &mut *(key_base as *mut BuddyAeadKeyIv)) };
+    if !key_ok {
+        return false;
+    }
+    // SAFETY: `free_slot < BUDDY_SLOTS` inside `RW- | NX` `BUDDY_TX_PUB`.
+    unsafe {
+        buddy_atomic_store_release(req_base + BUDDY_REQ_SEQ_OFF, seq);
+    }
+    true
+}
+
+/// @ct_contract(name = "BuddyTryDispatch", m3, layer = L0, dae(net), range(conn_idx = 0..=127), globals(LIVE_NET, BUDDY_SLABS_ACTIVE, LIVE_BUDDY_STATE), ret = bool_u8_m3)
+#[inline(never)]
+fn try_dispatch_next_app_rec(net: &NetState, conn_idx: usize, target_rec_idx: usize) -> bool {
+    if !buddy_slabs_active() || conn_idx >= TLS_POOL_SIZE {
+        return false;
+    }
+    // SAFETY: per-core private `.bss` `LIVE_BUDDY_STATE`.
+    let bs = unsafe { &mut *addr_of_mut!(LIVE_BUDDY_STATE) };
+    let cur_gen = buddy_sync_conn_gen(bs, net, conn_idx);
+    // Avoid duplicating an already queued/ready prefetch for `(conn_idx, cur_gen, target_rec_idx)`.
+    let hint = bs.conn_next_hint[conn_idx];
+    if (hint as usize) < BUDDY_SLOTS {
+        let hs = hint as usize;
+        if bs.tx_slot_conn[hs] == conn_idx as u16
+            && bs.tx_slot_gen[hs] == cur_gen
+            && bs.tx_slot_rec_idx[hs] == target_rec_idx as u32
+            && (bs.tx_slot_state[hs] == BUDDY_SLOT_IN_FLIGHT
+                || bs.tx_slot_state[hs] == BUDDY_SLOT_READY)
+        {
+            return false;
+        }
+    }
+    let mut free_slot = BUDDY_SLOTS;
+    let mut s = 0usize;
+    while s < BUDDY_SLOTS {
+        if bs.tx_slot_state[s] == BUDDY_SLOT_FREE {
+            // Confirm peer consumer acknowledged previous generation if any.
+            let prev_seq = bs.tx_slot_seq[s];
+            if prev_seq == 0 {
+                free_slot = s;
+                break;
+            }
+            let ack_addr = uws_mmu::BUDDY_RX_PUB_VMA
+                + BUDDY_PUB_IN_ACKS_OFF
+                + s * size_of::<BuddyAckPub>()
+                + BUDDY_ACK_FREE_SEQ_OFF;
+            let peer_ack = unsafe { buddy_atomic_load_acquire(ack_addr) };
+            if peer_ack >= prev_seq {
+                free_slot = s;
+                break;
+            }
+        }
+        s += 1;
+    }
+    if free_slot >= BUDDY_SLOTS {
+        return false;
+    }
+    let seq = bs.next_req_seq;
+    if !buddy_write_dispatch_slot(net, conn_idx, target_rec_idx, cur_gen, seq, free_slot) {
+        return false;
+    }
+    bs.next_req_seq = seq.wrapping_add(1).max(1);
+    bs.tx_slot_state[free_slot] = BUDDY_SLOT_IN_FLIGHT;
+    bs.tx_slot_conn[free_slot] = conn_idx as u16;
+    bs.tx_slot_gen[free_slot] = cur_gen;
+    bs.tx_slot_rec_idx[free_slot] = target_rec_idx as u32;
+    bs.tx_slot_seq[free_slot] = seq;
+    bs.tx_slot_out_len[free_slot] = 0;
+    bs.tx_slot_status[free_slot] = 0;
+    bs.conn_next_hint[conn_idx] = free_slot as u8;
+    true
+}
+
+#[inline(never)]
+fn copy_hdr_bytes_volatile(dst: &mut [u8], src: &[u8; 128], hdr_n: usize) {
+    let lim = hdr_n.min(128).min(dst.len());
+    let dst_base = dst.as_mut_ptr();
+    let dst_len = dst.len();
+    let mut h = 0usize;
+    while h < lim {
+        let idx = core::hint::black_box(h);
+        if idx >= 128 || idx >= dst_len {
+            break;
+        }
+        let b = core::hint::black_box(src[idx]);
+        // SAFETY: `idx < dst_len` and `idx < 128`.
+        unsafe { core::ptr::write_volatile(dst_base.add(idx), b) };
+        h += 1;
+    }
+}
+
+/// @ct_contract(name = "BuddyEmitSg2", m3, layer = L0, nic, dae(net), range(conn_idx = 0..=127, ready_slot = 0..=15), globals(LIVE_NET, BUDDY_SLABS_ACTIVE, LIVE_BUDDY_STATE), ret = bool_u8_m3)
+#[inline(never)]
+fn emit_striped_sg2(
+    nic: &mut VirtioNet,
+    net: &mut NetState,
+    conn_idx: usize,
+    ready_slot: usize,
+) -> bool {
+    if conn_idx >= TLS_POOL_SIZE || ready_slot >= BUDDY_SLOTS {
+        return false;
+    }
+    // SAFETY: per-core private `.bss` `LIVE_BUDDY_STATE`.
+    let bs = unsafe { &mut *addr_of_mut!(LIVE_BUDDY_STATE) };
+    let rec_idx = bs.tx_slot_rec_idx[ready_slot] as usize;
+    let rec_n = bs.tx_slot_out_len[ready_slot] as usize;
+    let hw_offloads = nic.tx_offload_flags();
+    let mut tx_meta = TxMeta::plain();
+    let mut hdr_local = [0u8; 128];
+    let hdr_n_opt = net.commit_presealed_app_record_hdr(
+        conn_idx,
+        rec_idx,
+        rec_n,
+        hw_offloads,
+        &mut hdr_local,
+        &mut tx_meta,
+    );
+    let Some(net_hdr_len) = hdr_n_opt else {
+        return false;
+    };
+    if net_hdr_len > 128 {
+        return false;
+    }
+    // SAFETY: `ready_slot < BUDDY_SLOTS` is `Ready` (not `TxDmaPinned`).
+    unsafe {
+        let hdr_slice = nic.sg2_hdr_payload_mut(ready_slot);
+        copy_hdr_bytes_volatile(hdr_slice, &hdr_local, net_hdr_len);
+    }
+    if !nic.submit_tx_sg2(ready_slot, net_hdr_len, rec_n, tx_meta, hw_offloads) {
+        return false;
+    }
+    bs.tx_slot_state[ready_slot] = BUDDY_SLOT_DMA_PINNED;
+    if bs.conn_next_hint[conn_idx] == ready_slot as u8 {
+        bs.conn_next_hint[conn_idx] = BUDDY_NO_HINT;
+    }
+    let (_, new_tx_sent, new_seq_base) = net.slot_conn_snapshot(conn_idx);
+    bs.conn_last_tx_sent[conn_idx] = new_tx_sent;
+    bs.conn_last_seq_base[conn_idx] = new_seq_base;
+    true
+}
+
+#[inline(never)]
+fn buddy_free_and_release_slot(conn_idx: usize, ready_slot: usize) {
+    if conn_idx >= TLS_POOL_SIZE || ready_slot >= BUDDY_SLOTS {
+        return;
+    }
+    // SAFETY: per-core private `.bss` `LIVE_BUDDY_STATE`.
+    let bs = unsafe { &mut *addr_of_mut!(LIVE_BUDDY_STATE) };
+    let seq = bs.tx_slot_seq[ready_slot];
+    bs.tx_slot_state[ready_slot] = BUDDY_SLOT_FREE;
+    if bs.conn_next_hint[conn_idx] == ready_slot as u8 {
+        bs.conn_next_hint[conn_idx] = BUDDY_NO_HINT;
+    }
+    buddy_release_free_seq(ready_slot, seq);
+}
+
+/// @ct_contract(name = "BuddyEmitSw", m3, layer = L0, nic, dae(net), range(conn_idx = 0..=127, ready_slot = 0..=15), globals(LIVE_NET, BUDDY_SLABS_ACTIVE, LIVE_BUDDY_STATE), ret = bool_u8_m3)
+#[inline(never)]
+fn emit_striped_sw_fallback(
+    nic: &mut VirtioNet,
+    net: &mut NetState,
+    conn_idx: usize,
+    ready_slot: usize,
+) -> bool {
+    if conn_idx >= TLS_POOL_SIZE || ready_slot >= BUDDY_SLOTS {
+        return false;
+    }
+    let Some(meta_info) = net.peek_app_tx_meta(conn_idx) else {
+        return false;
+    };
+    let is_ipv6 = meta_info.is_ipv6;
+    let hw_offloads = nic.tx_offload_flags();
+    let hw_csum = (hw_offloads & TX_OFFLOAD_CSUM) != 0;
+    let hw_tso = hw_csum
+        && if is_ipv6 {
+            (hw_offloads & TX_OFFLOAD_TSO6) != 0
+        } else {
+            (hw_offloads & TX_OFFLOAD_TSO4) != 0
+        };
+    // SAFETY: per-core private `.bss` `LIVE_BUDDY_STATE`.
+    let bs = unsafe { &mut *addr_of_mut!(LIVE_BUDDY_STATE) };
+    let rec_idx = bs.tx_slot_rec_idx[ready_slot] as usize;
+    let rec_n = bs.tx_slot_out_len[ready_slot] as usize;
+    if !nic.ensure_free_tx_slots(MIN_TX_SLOTS_FOR_OP) {
+        return false;
+    }
+    let mut tx_meta = TxMeta::plain();
+    // Write header into `bs.pub_hdr_scratch` (per-core public `.bss`, 0 secret bytes) so
+    // `commit_presealed_app_record_copy` gets a `Const(128)` `BufferRw(PubUnknown)` region and
+    // `stage_buddy_ct_to_tx_slot` does not see an IPv4/IPv6-merged `StackFrame` slot widened to
+    // `Secret`.
+    let hdr_info = net.commit_presealed_app_record_copy(
+        conn_idx,
+        rec_idx,
+        rec_n.min(TLS_APP_RECORD_MAX_ENC),
+        &mut bs.pub_hdr_scratch,
+        uws_net::MAX_TX_FRAME_LEN,
+        &mut tx_meta,
+    );
+    let mut committed = false;
+    if let Some((hdr_n, in_rec, send_len)) = hdr_info
+        && hdr_n <= 128
+        && hdr_n + send_len <= uws_net::MAX_TX_FRAME_LEN
+        && in_rec + send_len <= TLS_APP_RECORD_MAX_ENC
+        && let Some(tx_slot) = nic.acquire_tx_slot()
+    {
+        // SAFETY: `ready_slot < BUDDY_SLOTS` is `Ready`; `tx_slot` is free from `acquire_tx_slot()`.
+        let tcp_off = if is_ipv6 { 54usize } else { 34usize };
+        let (ok_h, acc_h) =
+            unsafe { nic.stage_buddy_hdr_to_tx_slot(tx_slot, &bs.pub_hdr_scratch, hdr_n, tcp_off) };
+        let ok = if ok_h {
+            let (ok_c, acc_c) = unsafe {
+                nic.stage_buddy_ct_bytes_to_tx_slot(
+                    tx_slot, hdr_n, ready_slot, in_rec, send_len, tcp_off, acc_h,
+                )
+            };
+            if ok_c {
+                unsafe {
+                    nic.finalize_buddy_tx_slot_csum(
+                        tx_slot,
+                        &bs.pub_hdr_scratch,
+                        hdr_n + send_len,
+                        is_ipv6,
+                        hw_csum,
+                        hw_tso,
+                        acc_c,
+                        &mut tx_meta,
+                    );
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if ok {
+            let frame_len = hdr_n + send_len;
+            nic.commit_tx_slot(tx_slot, frame_len, tx_meta);
+            committed = true;
+        }
+    }
+    buddy_free_and_release_slot(conn_idx, ready_slot);
+    if committed {
+        let (_, new_tx_sent, new_seq_base) = net.slot_conn_snapshot(conn_idx);
+        bs.conn_last_tx_sent[conn_idx] = new_tx_sent;
+        bs.conn_last_seq_base[conn_idx] = new_seq_base;
+        return true;
+    }
+    false
+}
+
+#[inline(never)]
+fn buddy_peek_next_tx_slot(net: &NetState) -> Option<usize> {
+    net.peek_next_tx_slot()
+}
+
+/// Pipelined `c=1` `2×` record striping helper:
+/// - Harvests completed buddy slots and reclaimed `SG-2` descriptors.
+/// - If the next TX-ready connection already has `rec_idx` pre-sealed in a buddy slot,
+///   dispatches `rec_idx + 1` first, then emits `rec_idx` via zero-copy `SG-2` (or SW-GSO fallback).
+/// - Otherwise, if the connection has `>= 2` records remaining (`in_rec == 0`), dispatches
+///   `rec_idx + 1` to buddy *before* returning `false` so local `poll_tcp_tx` seals `rec_idx` in parallel!
+/// @ct_contract(name = "BuddyEmitStriped", m3, layer = L1, nic, dae(net), globals(LIVE_NET, BUDDY_SLABS_ACTIVE, LIVE_BUDDY_STATE), ret = bool_u8_m3)
+#[inline(never)]
+fn try_emit_striped_app_record(nic: &mut VirtioNet, net: &mut NetState) -> bool {
+    if !buddy_slabs_active() {
+        return false;
+    }
+    harvest_buddy_tx_completions(nic, net);
+    let Some(conn_idx) = buddy_peek_next_tx_slot(net) else {
+        return false;
+    };
+    let conn_idx = core::hint::black_box(conn_idx);
+    if conn_idx >= TLS_POOL_SIZE {
+        return false;
+    }
+    let Some(meta_info) = net.peek_app_tx_meta(conn_idx) else {
+        return false;
+    };
+    // SAFETY: per-core private `.bss` `LIVE_BUDDY_STATE`.
+    let bs = unsafe { &mut *addr_of_mut!(LIVE_BUDDY_STATE) };
+    let cur_gen = buddy_sync_conn_gen(bs, net, conn_idx);
+    let mut ready_slot = BUDDY_SLOTS;
+    let hint = bs.conn_next_hint[conn_idx];
+    if (hint as usize) < BUDDY_SLOTS {
+        let hs = hint as usize;
+        if bs.tx_slot_state[hs] == BUDDY_SLOT_READY
+            && bs.tx_slot_conn[hs] == conn_idx as u16
+            && bs.tx_slot_gen[hs] == cur_gen
+            && bs.tx_slot_rec_idx[hs] == meta_info.rec_idx as u32
+        {
+            ready_slot = hs;
+        }
+    }
+    let is_ready = ready_slot < BUDDY_SLOTS;
+    if meta_info.has_next_rec && (is_ready || meta_info.in_rec == 0) {
+        let _ = try_dispatch_next_app_rec(net, conn_idx, meta_info.rec_idx + 1);
+    }
+    if !is_ready {
+        return false;
+    }
+    let rec_n = bs.tx_slot_out_len[ready_slot] as usize;
+    let hw_offloads = nic.tx_offload_flags();
+    let hw_csum = (hw_offloads & TX_OFFLOAD_CSUM) != 0;
+    let hw_tso = hw_csum
+        && if meta_info.is_ipv6 {
+            (hw_offloads & TX_OFFLOAD_TSO6) != 0
+        } else {
+            (hw_offloads & TX_OFFLOAD_TSO4) != 0
+        };
+    let can_sg2 = nic.sg_tx_enabled()
+        && meta_info.in_rec == 0
+        && rec_n >= 23
+        && rec_n <= TLS_APP_RECORD_MAX_ENC
+        && rec_n <= meta_info.max_send
+        && hw_csum
+        && (rec_n <= meta_info.eff_mss || hw_tso);
+    if can_sg2 && emit_striped_sg2(nic, net, conn_idx, ready_slot) {
+        return true;
+    }
+    let ok = emit_striped_sw_fallback(nic, net, conn_idx, ready_slot);
+    // Prevent tail-call `jmp emit_striped_sw_fallback` so M2/M3 compositional boundary
+    // resolution sees `call` and matches the `BuddyEmitSw` contract.
+    // SAFETY: empty `asm!` emits zero instructions and has no side effects.
+    unsafe {
+        core::arch::asm!(
+            "/* keep-call-frame */",
+            options(nomem, nostack, preserves_flags)
+        )
+    };
+    ok
+}
+
+/// Low-latency buddy helper loop for `P == 1` idle APs (no hardware MQ pair).
+#[inline(never)]
+fn poll_idle_ap_buddy(content: &Content<'static>) -> u64 {
+    if !buddy_slabs_active() {
+        return 0;
+    }
+    let mut worked = 0usize;
+    let mut spin = 0usize;
+    while spin < 2048 {
+        let n = poll_buddy_inbound_reqs(content);
+        if n > 0 {
+            worked += n;
+            break;
+        }
+        arch::pause();
+        spin += 1;
+    }
+    buddy_publish_tx_load(0, if worked == 0 { 1 } else { 0 });
+    (worked > 0) as u64
 }
 
 #[inline(never)]
@@ -249,6 +981,25 @@ pub fn scrub_live_secrets() {
         while d < size_of::<uws_tls::drbg::FastKeyErasureDrbg>() {
             core::ptr::write_volatile(drbg_ptr.add(d), 0);
             d += 1;
+        }
+    }
+    if BUDDY_SLABS_ACTIVE.load(Ordering::Relaxed) {
+        scrub_buddy_tx_sec();
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Volatile-zeroize the `8,192 B` pure-secret buddy TX zone at `BUDDY_TX_SEC_VMA` (`0x1_6020_4000`).
+#[inline(never)]
+fn scrub_buddy_tx_sec() {
+    // SAFETY: called only when `BUDDY_SLABS_ACTIVE` is true (so `BUDDY_TX_SEC_VMA` is mapped
+    // `RW- | NX`) from diverging fault/panic paths with interrupts disabled.
+    unsafe {
+        let ptr = uws_mmu::BUDDY_TX_SEC_VMA as *mut u8;
+        let mut i = 0usize;
+        while i < uws_net::BUDDY_SEC_ZONE_MAX_BYTES {
+            core::ptr::write_volatile(ptr.add(i), 0);
+            i += 1;
         }
     }
     compiler_fence(Ordering::SeqCst);
@@ -508,6 +1259,14 @@ fn drain_tx_after_rx(
     mut staged_since_flush: usize,
 ) {
     for _ in 0..32usize {
+        if try_emit_striped_app_record(nic, net) {
+            staged_since_flush += 1;
+            if staged_since_flush >= 16 {
+                nic.flush_tx();
+                staged_since_flush = 0;
+            }
+            continue;
+        }
         if !nic.ensure_free_tx_slots(MIN_TX_SLOTS_FOR_OP) {
             break;
         }
@@ -937,17 +1696,17 @@ fn serve_loop_step_dhcp(
     now_unix: u64,
     last_dhcp_bound_unix: &mut u64,
     last_dhcp_renew_tx_unix: &mut u64,
-    last_dhcp_lease_gen: &mut u8,
-) {
-    if net.dhcp_lease_gen != *last_dhcp_lease_gen {
-        *last_dhcp_lease_gen = net.dhcp_lease_gen;
+    last_dhcp_lease_gen: u64,
+) -> u64 {
+    let cur_gen = net.dhcp_lease_gen as u64;
+    if cur_gen != last_dhcp_lease_gen {
         *last_dhcp_bound_unix = now_unix;
         *last_dhcp_renew_tx_unix = 0;
-        return;
+        return cur_gen;
     }
     let lease_secs = net.dhcp_lease_secs;
     if lease_secs == 0 || lease_secs == u32::MAX {
-        return;
+        return last_dhcp_lease_gen;
     }
     let t1 = (lease_secs / 2) as u64;
     let t2 = (lease_secs - lease_secs / 8) as u64;
@@ -961,6 +1720,7 @@ fn serve_loop_step_dhcp(
             *last_dhcp_renew_tx_unix = now_unix;
         }
     }
+    last_dhcp_lease_gen
 }
 
 #[inline(never)]
@@ -971,27 +1731,27 @@ fn serve_loop_step_dhcpv6(
     now_unix: u64,
     last_dhcpv6_bound_unix: &mut u64,
     last_dhcpv6_renew_tx_unix: &mut u64,
-    last_dhcpv6_lease_gen: &mut u8,
-) {
-    if net.ipv6.lease_gen != *last_dhcpv6_lease_gen {
-        *last_dhcpv6_lease_gen = net.ipv6.lease_gen;
+    last_dhcpv6_lease_gen: u64,
+) -> u64 {
+    let cur_gen = net.ipv6.lease_gen as u64;
+    if cur_gen != last_dhcpv6_lease_gen {
         *last_dhcpv6_bound_unix = now_unix;
         *last_dhcpv6_renew_tx_unix = 0;
-        return;
+        return cur_gen;
     }
     if net.ipv6.phase != IPV6_PHASE_BOUND || !net.ipv6.addr_valid {
-        return;
+        return last_dhcpv6_lease_gen;
     }
     let valid_secs = net.ipv6.valid_secs;
     let age = now_unix.saturating_sub(*last_dhcpv6_bound_unix);
     if valid_secs != 0 && valid_secs != u32::MAX && age >= valid_secs as u64 {
         net.expire_ipv6_lease();
         *last_dhcpv6_renew_tx_unix = 0;
-        return;
+        return last_dhcpv6_lease_gen;
     }
     let t1 = net.ipv6.t1_secs;
     if t1 == 0 || t1 == u32::MAX {
-        return;
+        return last_dhcpv6_lease_gen;
     }
     let t2 = net.ipv6.t2_secs;
     if age >= t1 as u64 && now_unix.saturating_sub(*last_dhcpv6_renew_tx_unix) >= 60 {
@@ -1013,6 +1773,7 @@ fn serve_loop_step_dhcpv6(
             options(nomem, nostack, preserves_flags)
         )
     };
+    last_dhcpv6_lease_gen
 }
 
 #[cfg(any(feature = "qemu-exit", feature = "verbose-serial"))]
@@ -1168,14 +1929,21 @@ pub(crate) extern "C" fn serve_loop(
     let mut last_retransmit_unix: u64 = now_u;
     let mut last_dhcp_bound_unix: u64 = now_u;
     let mut last_dhcp_renew_tx_unix: u64 = 0;
-    let mut last_dhcp_lease_gen: u8 = net.dhcp_lease_gen;
+    let mut last_dhcp_lease_gen: u64 = net.dhcp_lease_gen as u64;
     let mut last_dhcpv6_bound_unix: u64 = now_u;
     let mut last_dhcpv6_renew_tx_unix: u64 = 0;
-    let mut last_dhcpv6_lease_gen: u8 = net.ipv6.lease_gen;
+    let mut last_dhcpv6_lease_gen: u64 = net.ipv6.lease_gen as u64;
 
     loop {
         outer_iters = outer_iters.wrapping_add(1);
-        let got_any = drain_rx_and_tx(nic, net, content, tls_cfg) != 0;
+        let got_any: u64 = if nic.is_idle_ap() {
+            poll_idle_ap_buddy(content)
+        } else {
+            let _ = poll_buddy_inbound_reqs(content);
+            let worked = drain_rx_and_tx(nic, net, content, tls_cfg);
+            buddy_publish_net_tx_load(net, (worked == 0) as u32);
+            worked
+        };
 
         if net.core_id == 0 {
             flags = serve_loop_step_ping(nic, net, &mut tx_frame, flags);
@@ -1184,7 +1952,8 @@ pub(crate) extern "C" fn serve_loop(
         #[cfg(any(feature = "qemu-exit", feature = "verbose-serial"))]
         serve_loop_log_verbose(net, &mut verbose_last_counts);
 
-        if !got_any {
+        let is_idle = got_any == 0;
+        if is_idle {
             nic.idle_wait();
             ticks = ticks.wrapping_add(1);
             if net.core_id == 0 {
@@ -1195,39 +1964,39 @@ pub(crate) extern "C" fn serve_loop(
         }
 
         if net.core_id > 0 {
-            if (!got_any && ticks.is_multiple_of(100)) || outer_iters.is_multiple_of(1024) {
+            if (is_idle && ticks.is_multiple_of(100)) || outer_iters.is_multiple_of(1024) {
                 poll_core0_ctrl_ap(net, tls_cfg);
             }
             continue;
         }
 
-        if (!got_any && ticks.is_multiple_of(1000)) || outer_iters.is_multiple_of(4096) {
+        if (is_idle && ticks.is_multiple_of(1000)) || outer_iters.is_multiple_of(4096) {
             let now_unix = read_utc_and_update_syn_epoch(net);
             if now_unix > 0 {
-                if (got_any || !ticks.is_multiple_of(500)) && now_unix != last_retransmit_unix {
+                if (!is_idle || !ticks.is_multiple_of(500)) && now_unix != last_retransmit_unix {
                     poll_retransmit_and_tx(nic, net, content);
                     last_retransmit_unix = now_unix;
-                } else if !got_any && ticks.is_multiple_of(500) {
+                } else if is_idle && ticks.is_multiple_of(500) {
                     last_retransmit_unix = now_unix;
                 }
                 serve_loop_step_stek(tls_cfg, now_unix);
-                serve_loop_step_dhcp(
+                last_dhcp_lease_gen = serve_loop_step_dhcp(
                     nic,
                     net,
                     &mut tx_frame,
                     now_unix,
                     &mut last_dhcp_bound_unix,
                     &mut last_dhcp_renew_tx_unix,
-                    &mut last_dhcp_lease_gen,
+                    last_dhcp_lease_gen,
                 );
-                serve_loop_step_dhcpv6(
+                last_dhcpv6_lease_gen = serve_loop_step_dhcpv6(
                     nic,
                     net,
                     &mut tx_frame,
                     now_unix,
                     &mut last_dhcpv6_bound_unix,
                     &mut last_dhcpv6_renew_tx_unix,
-                    &mut last_dhcpv6_lease_gen,
+                    last_dhcpv6_lease_gen,
                 );
                 publish_core0_ctrl(net, tls_cfg, now_unix, ticks);
                 last_hb_unix = serve_loop_step_heartbeat(
@@ -1239,7 +2008,7 @@ pub(crate) extern "C" fn serve_loop(
                     now_unix,
                     last_hb_unix,
                 );
-            } else if got_any && outer_iters.is_multiple_of(65_536) {
+            } else if !is_idle && outer_iters.is_multiple_of(65_536) {
                 poll_retransmit_and_tx(nic, net, content);
             }
         }

@@ -27,10 +27,13 @@ use uws_ct_explorer::explorer::{
 
 /// Concrete fallback layout constants re-exported from `uws_ct_dag::pe` (single source of truth).
 pub use uws_ct_dag::pe::{
-    BOOT_SEED_BASE, BOOT_SEED_LEN, CONTENT_REF_BASE, CONTENT_REF_LEN, CORE0_CTRL_READ_BASE,
-    CORE0_CTRL_READ_LEN, CORE0_CTRL_WRITE_BASE, CORE0_CTRL_WRITE_LEN, MMIO_ISR_BASE, MMIO_ISR_LEN,
-    MMIO_LAPIC_BASE, MMIO_LAPIC_LEN, MMIO_NOTIFY_BASE, MMIO_NOTIFY_LEN, NIC_STRUCT_BASE,
-    NIC_STRUCT_LEN, STEADY_STATE_STACK_BYTES, STEADY_STATE_STACK_TOP, SteadyStatePlacement,
+    BOOT_SEED_BASE, BOOT_SEED_LEN, BUDDY_RX_CT_BASE, BUDDY_RX_CT_LEN, BUDDY_RX_PUB_BASE,
+    BUDDY_RX_PUB_LEN, BUDDY_RX_SEC_BASE, BUDDY_RX_SEC_LEN, BUDDY_TX_CT_BASE, BUDDY_TX_CT_LEN,
+    BUDDY_TX_PUB_BASE, BUDDY_TX_PUB_LEN, BUDDY_TX_SEC_BASE, BUDDY_TX_SEC_LEN, CONTENT_REF_BASE,
+    CONTENT_REF_LEN, CORE0_CTRL_READ_BASE, CORE0_CTRL_READ_LEN, CORE0_CTRL_WRITE_BASE,
+    CORE0_CTRL_WRITE_LEN, LIVE_BUDDY_STATE_BYTES, MMIO_ISR_BASE, MMIO_ISR_LEN, MMIO_LAPIC_BASE,
+    MMIO_LAPIC_LEN, MMIO_NOTIFY_BASE, MMIO_NOTIFY_LEN, NIC_STRUCT_BASE, NIC_STRUCT_LEN,
+    SG_TX_HDRS_BYTES, STEADY_STATE_STACK_BYTES, STEADY_STATE_STACK_TOP, SteadyStatePlacement,
     is_dead_panic_symbol,
 };
 pub const STEADY_STATE_MIN_STACK_HEADROOM_BYTES: u64 = 16 * 1024;
@@ -580,6 +583,10 @@ pub fn collect_steady_state_globals(
     let tls_simd_caps_opt = find_static_symbol_span(symbols, "TLS_SIMD_CAPS", 8).ok();
     let lapic_active_opt = find_static_symbol_span(symbols, "LAPIC_ACTIVE", 1).ok();
     let core0_ctrl_active_opt = find_static_symbol_span(symbols, "CORE0_CTRL_ACTIVE", 1).ok();
+    let buddy_slabs_active_opt = find_static_symbol_span(symbols, "BUDDY_SLABS_ACTIVE", 1).ok();
+    let sg_tx_hdrs_opt = find_module_static_vma(symbols, "virtio_net", "SG_TX_HDRS").ok();
+    let live_buddy_state_opt =
+        find_static_symbol_span(symbols, "LIVE_BUDDY_STATE", LIVE_BUDDY_STATE_BYTES).ok();
 
     let mut globals = vec![
         StaticGlobalRegion {
@@ -717,6 +724,33 @@ pub fn collect_steady_state_globals(
             is_sink: false,
         });
     }
+    if let Some((buddy_slabs_active_base, _)) = buddy_slabs_active_opt {
+        globals.push(StaticGlobalRegion {
+            name: "BUDDY_SLABS_ACTIVE",
+            base: buddy_slabs_active_base,
+            len: 1,
+            is_dma: false,
+            is_sink: false,
+        });
+    }
+    if let Some(sg_tx_hdrs_base) = sg_tx_hdrs_opt {
+        globals.push(StaticGlobalRegion {
+            name: "SG_TX_HDRS",
+            base: sg_tx_hdrs_base,
+            len: SG_TX_HDRS_BYTES,
+            is_dma: false,
+            is_sink: false,
+        });
+    }
+    if let Some((live_buddy_state_base, live_buddy_state_len)) = live_buddy_state_opt {
+        globals.push(StaticGlobalRegion {
+            name: "LIVE_BUDDY_STATE",
+            base: live_buddy_state_base,
+            len: live_buddy_state_len.min(LIVE_BUDDY_STATE_BYTES),
+            is_dma: false,
+            is_sink: false,
+        });
+    }
     Ok(globals)
 }
 
@@ -819,6 +853,23 @@ pub fn compute_transitive_static_refs(
         ] {
             if imm >= base && imm < base + len {
                 refs.insert(base);
+            }
+        }
+        let buddy_bases = [
+            (BUDDY_TX_PUB_BASE, BUDDY_TX_PUB_LEN),
+            (BUDDY_TX_SEC_BASE, BUDDY_TX_SEC_LEN),
+            (BUDDY_TX_CT_BASE, BUDDY_TX_CT_LEN),
+            (BUDDY_RX_PUB_BASE, BUDDY_RX_PUB_LEN),
+            (BUDDY_RX_SEC_BASE, BUDDY_RX_SEC_LEN),
+            (BUDDY_RX_CT_BASE, BUDDY_RX_CT_LEN),
+        ];
+        for (base, len) in buddy_bases {
+            if imm >= base && imm < base + len {
+                // LLVM may derive sibling buddy slab pointers via `lea`/`add` offsets from a
+                // single base immediate (e.g., `BUDDY_TX_PUB`), so include all 6 slab bases.
+                for (bb, _) in buddy_bases {
+                    refs.insert(bb);
+                }
             }
         }
     };
@@ -1144,6 +1195,57 @@ pub fn build_steady_state_layout(
         is_sink: false,
         is_dma: false,
     });
+
+    // Stage 2 Buddy-Pod fixed-VMA regions (`PD[257]` TX = `RW- | NX`, `PD[258]` RX = `R-- | NX`).
+    for (base, len, kind, is_dma) in [
+        (
+            BUDDY_TX_PUB_BASE,
+            BUDDY_TX_PUB_LEN,
+            RegionKind::BufferRw,
+            false,
+        ),
+        (
+            BUDDY_TX_SEC_BASE,
+            BUDDY_TX_SEC_LEN,
+            RegionKind::BufferRw,
+            false,
+        ),
+        (
+            BUDDY_TX_CT_BASE,
+            BUDDY_TX_CT_LEN,
+            RegionKind::BufferRw,
+            false,
+        ),
+        (
+            BUDDY_RX_PUB_BASE,
+            BUDDY_RX_PUB_LEN,
+            RegionKind::StackArgRo,
+            true,
+        ),
+        (
+            BUDDY_RX_SEC_BASE,
+            BUDDY_RX_SEC_LEN,
+            RegionKind::StackArgRo,
+            false,
+        ),
+        (
+            BUDDY_RX_CT_BASE,
+            BUDDY_RX_CT_LEN,
+            RegionKind::StackArgRo,
+            true,
+        ),
+    ] {
+        let bn = dag.const_u64(base);
+        let ln = dag.const_u64(len);
+        regions.push(MemRegionSpec {
+            kind,
+            base_node: bn,
+            len_node: ln,
+            default_class: RegionDefault::PubUnknown,
+            is_sink: false,
+            is_dma,
+        });
+    }
 
     // `nic: &mut VirtioNet` (`RCX`) partitioned into immutable descriptor/pointer `StackArgRo`
     // regions (`[+0x00..+0x58)` and `[+0x60..+0x80)`) and mutable ring-index `BufferRw` regions

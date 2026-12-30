@@ -52,8 +52,12 @@ pub const LIVE_NET_TLS_BYTES: u64 =
 pub const LIVE_DRBG_BYTES: u64 = 48;
 /// Exact `size_of::<NetState>()` (`LIVE_NET`) pinned by kernel `const _: ()` asserts.
 pub const LIVE_NET_BYTES: u64 = 0x520978;
-/// Expected total initial static Secret byte count (`64 + 272 + 32 + 32 + 2_142_720`).
-pub const EXPECTED_TOTAL_SECRET_BYTES: u64 = 2_143_120;
+/// Exact byte length of `BUDDY_TX_SEC` (`0x1_6020_4000`, `RW- | NX`).
+pub const BUDDY_TX_SEC_BYTES: u64 = 8_192;
+/// Exact byte length of `BUDDY_RX_SEC` (`0x1_6040_4000`, `R-- | NX`).
+pub const BUDDY_RX_SEC_BYTES: u64 = 8_192;
+/// Expected total initial static Secret byte count (`64 + 272 + 32 + 32 + 2_142_720 + 8_192 + 8_192`).
+pub const EXPECTED_TOTAL_SECRET_BYTES: u64 = 2_159_504;
 
 // ============================================================================
 // Table 1: Static Initial Secret Field Inventory (`docs/hardware-contract.md` §5)
@@ -260,6 +264,26 @@ pub const M3_SECRET_FIELDS: &[SecretFieldPolicy] = &[
         offset: 0x00,
         len: 32,
     },
+    SecretFieldPolicy {
+        contract_ref: "§5.2 #10",
+        parent_region: "BUDDY_TX_SEC",
+        field_name: "[0..8192]",
+        kind: RegionKind::BufferRw,
+        stride: BUDDY_TX_SEC_BYTES as u32,
+        instances: 1,
+        offset: 0x00,
+        len: BUDDY_TX_SEC_BYTES as u32,
+    },
+    SecretFieldPolicy {
+        contract_ref: "§5.2 #11",
+        parent_region: "BUDDY_RX_SEC",
+        field_name: "[0..8192]",
+        kind: RegionKind::StackArgRo,
+        stride: BUDDY_RX_SEC_BYTES as u32,
+        instances: 1,
+        offset: 0x00,
+        len: BUDDY_RX_SEC_BYTES as u32,
+    },
 ];
 
 // ============================================================================
@@ -324,6 +348,33 @@ pub const M3_SINK_REGIONS: &[SinkRegionPolicy] = &[
         len: crate::steady_state::CORE0_CTRL_WRITE_LEN,
         is_dma: false,
         notes: "Core 0 writable wait-free seqlock broadcast control page (public metadata only)",
+    },
+    SinkRegionPolicy {
+        contract_ref: "§4.1",
+        name: "BUDDY_TX_PUB",
+        base_symbol: "BUDDY_TX_PUB",
+        offset: 0,
+        len: crate::steady_state::BUDDY_TX_PUB_LEN,
+        is_dma: false,
+        notes: "Stage 2 Buddy-Pod writable public metadata/request zone (16 KiB)",
+    },
+    SinkRegionPolicy {
+        contract_ref: "§4.1",
+        name: "BUDDY_TX_CT",
+        base_symbol: "BUDDY_TX_CT",
+        offset: 0,
+        len: crate::steady_state::BUDDY_TX_CT_LEN,
+        is_dma: false,
+        notes: "Stage 2 Buddy-Pod writable ciphertext output zone (16 x 16384 B, peer SG-2 DMA)",
+    },
+    SinkRegionPolicy {
+        contract_ref: "§4.1",
+        name: "SG_TX_HDRS",
+        base_symbol: "virtio_net::SG_TX_HDRS",
+        offset: 0,
+        len: crate::steady_state::SG_TX_HDRS_BYTES,
+        is_dma: false,
+        notes: "Stage 2 SG-2 Virtio+L2-L4 TX header staging slots (16 x 128 B = 2048 B)",
     },
 ];
 
@@ -833,6 +884,12 @@ fn resolve_sink_base_len(
             sink.len,
         ));
     }
+    if sink.base_symbol == "BUDDY_TX_PUB" {
+        return Ok((uws_ct_dag::pe::BUDDY_TX_PUB_BASE + sink.offset, sink.len));
+    }
+    if sink.base_symbol == "BUDDY_TX_CT" {
+        return Ok((uws_ct_dag::pe::BUDDY_TX_CT_BASE + sink.offset, sink.len));
+    }
     let sym_vma = if let Some((module, sym_name)) = sink.base_symbol.split_once("::") {
         find_module_static_vma(symbols, module, sym_name)?
     } else {
@@ -889,6 +946,8 @@ fn resolve_secret_parent_span(
             }
             Ok((live_net_base.0 + LIVE_NET_HEAD_BYTES, LIVE_NET_TLS_BYTES))
         }
+        "BUDDY_TX_SEC" => Ok((uws_ct_dag::pe::BUDDY_TX_SEC_BASE, BUDDY_TX_SEC_BYTES)),
+        "BUDDY_RX_SEC" => Ok((uws_ct_dag::pe::BUDDY_RX_SEC_BASE, BUDDY_RX_SEC_BYTES)),
         other => Err(format!("unknown M3 secret parent `{other}`")),
     }
 }
@@ -1354,6 +1413,13 @@ pub fn secrecy_global_region_specs(
             false,
         )]),
         "TX_QUEUE_MEM" => Ok(vec![(g.base, g.len, RegionDefault::PubUnknown, true, true)]),
+        "SG_TX_HDRS" => Ok(vec![(
+            g.base,
+            g.len,
+            RegionDefault::PubUnknown,
+            true,
+            false,
+        )]),
         _ => Ok(vec![(
             g.base,
             g.len,
@@ -1621,6 +1687,62 @@ pub fn build_secrecy_steady_state_layout_with_ret(
     )?;
     layout.regions[ctrl_w_idx].is_sink = true;
     layout.regions[ctrl_w_idx].is_dma = false;
+
+    if let Ok(sg_hdrs_g) = find_global("SG_TX_HDRS") {
+        let sg_idx = find_region_idx_by_base_len(&layout, sg_hdrs_g.base, sg_hdrs_g.len)?;
+        layout.regions[sg_idx].is_sink = true;
+        layout.regions[sg_idx].is_dma = false;
+    }
+
+    for (base, len, def, is_sink, is_dma) in [
+        (
+            uws_ct_dag::pe::BUDDY_TX_PUB_BASE,
+            crate::steady_state::BUDDY_TX_PUB_LEN,
+            RegionDefault::PubUnknown,
+            true,
+            false,
+        ),
+        (
+            uws_ct_dag::pe::BUDDY_TX_SEC_BASE,
+            crate::steady_state::BUDDY_TX_SEC_LEN,
+            RegionDefault::Secret,
+            false,
+            false,
+        ),
+        (
+            uws_ct_dag::pe::BUDDY_TX_CT_BASE,
+            crate::steady_state::BUDDY_TX_CT_LEN,
+            RegionDefault::PubUnknown,
+            true,
+            false,
+        ),
+        (
+            uws_ct_dag::pe::BUDDY_RX_PUB_BASE,
+            crate::steady_state::BUDDY_RX_PUB_LEN,
+            RegionDefault::PubUnknown,
+            false,
+            true,
+        ),
+        (
+            uws_ct_dag::pe::BUDDY_RX_SEC_BASE,
+            crate::steady_state::BUDDY_RX_SEC_LEN,
+            RegionDefault::Secret,
+            false,
+            false,
+        ),
+        (
+            uws_ct_dag::pe::BUDDY_RX_CT_BASE,
+            crate::steady_state::BUDDY_RX_CT_LEN,
+            RegionDefault::PubUnknown,
+            false,
+            true,
+        ),
+    ] {
+        let r_idx = find_region_idx_by_base_len(&layout, base, len)?;
+        layout.regions[r_idx].default_class = def;
+        layout.regions[r_idx].is_sink = is_sink;
+        layout.regions[r_idx].is_dma = is_dma;
+    }
 
     // Switch M3 root to `serve_loop(nic, content, not_after_unix)` (`R8` = public `u64`),
     // matching `run_network`'s exact hardware `RSP` delta and pushed return RIP at `call serve_loop`.
@@ -3106,6 +3228,21 @@ pub const BOOT_HANDOFF_GLOBALS: &[BootHandoffGlobalPolicy] = &[
         symbol_name: "CORE0_CTRL_ACTIVE",
         class: BootGlobalHandoffClass::PublicByDesign,
         justification: "Public boolean indicating Core0CtrlPage fixed VMAs are mapped.",
+    },
+    BootHandoffGlobalPolicy {
+        symbol_name: "BUDDY_SLABS_ACTIVE",
+        class: BootGlobalHandoffClass::PublicByDesign,
+        justification: "Public boolean indicating Stage 2 Buddy-Pod fixed VMAs are mapped.",
+    },
+    BootHandoffGlobalPolicy {
+        symbol_name: "SG_TX_HDRS",
+        class: BootGlobalHandoffClass::PublicByDesign,
+        justification: "Stage 2 SG-2 Virtio+L2-L4 TX header staging slots (public metadata, M3 sink).",
+    },
+    BootHandoffGlobalPolicy {
+        symbol_name: "LIVE_BUDDY_STATE",
+        class: BootGlobalHandoffClass::PublicByDesign,
+        justification: "Per-core strictly public buddy slot/generation tracking metadata (0 secret bytes).",
     },
     BootHandoffGlobalPolicy {
         symbol_name: "OUTBOUND_RNG_SEQ",

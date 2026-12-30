@@ -3,6 +3,7 @@ use uws_tls::aead::{ct_barrier_u64, zeroize_32};
 use uws_tls::sha256::sha256;
 use vstd::prelude::*;
 
+use crate::buddy::{BuddyAeadKeyIv, BuddyReqPub};
 use crate::ipv6::*;
 use crate::l2_l3::*;
 use crate::tcp::*;
@@ -3595,6 +3596,248 @@ impl NetState {
         }
         *remaining = 0;
         None
+    }
+
+    /// Peek the next TLS connection slot index that `poll_tcp_tx` would select, without mutating state.
+    pub fn peek_next_tx_slot(&self) -> (res: Option<usize>)
+        requires
+            self.wf(),
+        ensures
+            res matches Some(idx) ==> idx < TLS_POOL_SIZE,
+    {
+        if self.tx_pending_lo == 0 && self.tx_pending_hi == 0 {
+            return None;
+        }
+        let hint = self.active_tx_slot % TLS_POOL_SIZE;
+        if self.tx_rr_quantum > 0 && self.is_tx_pending_mask(hint) {
+            return Some(hint);
+        }
+        let rr = self.tls_rr % TLS_POOL_SIZE;
+        let start_half = rr / 64;
+        let start_bit = rr % 64;
+        let mut slice: usize = 0;
+        while slice < 3
+            invariant
+                0 <= slice <= 3,
+                start_half < 2,
+                start_bit < 64,
+                rr < TLS_POOL_SIZE,
+                self.wf(),
+            decreases 3 - slice,
+        {
+            let half = if slice == 1 {
+                1 - start_half
+            } else {
+                start_half
+            };
+            let mask = if half == 0 {
+                self.tx_pending_lo
+            } else {
+                self.tx_pending_hi
+            };
+            if mask != 0 {
+                let base = half * 64;
+                let lo_bit = if slice == 0 { start_bit } else { 0 };
+                let hi_bit = if slice == 2 { start_bit } else { 64 };
+                let mut bit = lo_bit;
+                while bit < hi_bit
+                    invariant
+                        lo_bit <= bit <= hi_bit,
+                        hi_bit <= 64,
+                        half < 2,
+                        base == half * 64,
+                        self.wf(),
+                    decreases hi_bit - bit,
+                {
+                    if test_bit_u64(mask, bit) {
+                        return Some((base + bit) % TLS_POOL_SIZE);
+                    }
+                    bit += 1;
+                }
+            }
+            slice += 1;
+        }
+        None
+    }
+
+    /// Count TLS connection slots currently pending TX (strictly public popcount).
+    pub fn count_tx_pending_conns(&self) -> (cnt: u32) {
+        let mut c: u32 = 0;
+        let mut b: usize = 0;
+        while b < 64
+            invariant
+                0 <= b <= 64,
+                c <= (2 * b) as u32,
+            decreases 64 - b,
+        {
+            if test_bit_u64(self.tx_pending_lo, b) {
+                c = c + 1;
+            }
+            if test_bit_u64(self.tx_pending_hi, b) {
+                c = c + 1;
+            }
+            b += 1;
+        }
+        c
+    }
+
+    /// Inspect strictly public `(state, tx_sent_u32, s_ap_seq_base)` for slot `idx` so the
+    /// buddy requester can detect close, reuse, keep-alive transitions, and Go-Back-N rewinds.
+    pub fn slot_conn_snapshot(&self, idx: usize) -> (snap: (u8, u32, u64))
+        requires
+            self.wf(),
+            idx < TLS_POOL_SIZE,
+    {
+        let c = &self.tls[idx];
+        (c.state, c.tx_sent as u32, c.s_ap_seq_base)
+    }
+
+    /// Inspect strictly public app-record TX metadata for slot `idx`.
+    pub fn peek_app_tx_meta(&self, idx: usize) -> (res: Option<AppTxMeta>)
+        requires
+            self.wf(),
+            idx < TLS_POOL_SIZE,
+    {
+        self.tls[idx].peek_app_tx_meta()
+    }
+
+    /// Fill strictly public [`BuddyReqPub`] for `(idx, rec_idx)`.
+    pub fn fill_buddy_app_req(
+        &self,
+        idx: usize,
+        rec_idx: usize,
+        conn_gen: u16,
+        req_seq: u64,
+        out_req: &mut BuddyReqPub,
+    ) -> (ok: bool)
+        requires
+            self.wf(),
+            idx < TLS_POOL_SIZE,
+    {
+        self.tls[idx].fill_buddy_app_req(rec_idx, idx as u16, conn_gen, req_seq, out_req)
+    }
+
+    /// Copy strictly secret `s_ap_keys.{key, iv}` for slot `idx` into `out_key_iv`.
+    pub fn copy_slot_s_ap_key_iv(&self, idx: usize, out_key_iv: &mut BuddyAeadKeyIv) -> (ok: bool)
+        requires
+            self.wf(),
+            idx < TLS_POOL_SIZE,
+    {
+        if self.tls[idx].state == TCP_CLOSED || !self.tls[idx].resp_ready {
+            return false;
+        }
+        self.tls[idx].copy_s_ap_key_iv(out_key_iv);
+        true
+    }
+
+    /// Build ONLY the L2+L3+L4 header (`54 B` / `74 B`) for zero-copy `SG-2` emission of
+    /// pre-sealed record `(idx, rec_idx, rec_n)` and advance `tx_sent` + `conn_meta` + RR cursor.
+    pub fn commit_presealed_app_record_hdr(
+        &mut self,
+        idx: usize,
+        rec_idx: usize,
+        rec_n: usize,
+        hw_offloads: u8,
+        hdr_buf: &mut [u8; 128],
+        meta_out: &mut TxMeta,
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            idx < TLS_POOL_SIZE,
+        ensures
+            final(self).wf(),
+    {
+        let idx = (ct_barrier_u64(idx as u64) as usize) % TLS_POOL_SIZE;
+        let my_mac = self.mac;
+        let my_ip = self.ip;
+        let ip_id = self.next_ip_id();
+        assert((self.tls@[idx as int]).wf());
+        let r = self.tls[idx].commit_presealed_app_record_hdr(
+            rec_idx,
+            rec_n,
+            &my_mac,
+            &my_ip,
+            ip_id,
+            hw_offloads,
+            hdr_buf,
+            meta_out,
+        );
+        self.last_tx_meta = *meta_out;
+        proof {
+            assert forall|j: int| 0 <= j < TLS_POOL_SIZE implies (#[trigger] self.tls@[j]).wf() by {
+                if j != idx as int {
+                    assert((old(self).tls@[j]).wf());
+                }
+            }
+        }
+        self.sync_conn_meta(idx);
+        if r.is_some() {
+            self.active_tx_slot = idx;
+            self.tls_rr = (idx + 1) % TLS_POOL_SIZE;
+            self.tx_rr_quantum = 0;
+        }
+        r
+    }
+
+    /// Write header for a pre-sealed record `(idx, rec_idx)` into `tx` (SW-GSO / non-SG2 fallback)
+    /// and advance `tx_sent` + `conn_meta` + RR cursor, returning `Some((hdr_n, in_rec, send_len))`.
+    pub fn commit_presealed_app_record_copy(
+        &mut self,
+        idx: usize,
+        rec_idx: usize,
+        rec_n: usize,
+        hdr_buf: &mut [u8; 128],
+        tx_cap: usize,
+        meta_out: &mut TxMeta,
+    ) -> (r: Option<(usize, usize, usize)>)
+        requires
+            old(self).wf(),
+            idx < TLS_POOL_SIZE,
+        ensures
+            final(self).wf(),
+            r matches Some((hdr_n, in_rec, send_len)) ==> (
+                hdr_n <= 128
+                    && send_len <= MAX_TX_FRAME_LEN
+                    && hdr_n + send_len <= tx_cap
+                    && in_rec + send_len <= rec_n
+            ),
+    {
+        let idx = (ct_barrier_u64(idx as u64) as usize) % TLS_POOL_SIZE;
+        let my_mac = self.mac;
+        let my_ip = self.ip;
+        let ip_id = self.next_ip_id();
+        let hw_offloads = self.tx_offload_flags;
+        assert((self.tls@[idx as int]).wf());
+        let r = self.tls[idx].commit_presealed_app_record_copy(
+            rec_idx,
+            rec_n,
+            &my_mac,
+            &my_ip,
+            ip_id,
+            hw_offloads,
+            hdr_buf,
+            tx_cap,
+            meta_out,
+        );
+        self.last_tx_meta = *meta_out;
+        proof {
+            assert forall|j: int| 0 <= j < TLS_POOL_SIZE implies (#[trigger] self.tls@[j]).wf() by {
+                if j != idx as int {
+                    assert((old(self).tls@[j]).wf());
+                }
+            }
+        }
+        self.sync_conn_meta(idx);
+        if r.is_some() {
+            self.active_tx_slot = idx;
+            self.tls_rr = (idx + 1) % TLS_POOL_SIZE;
+            self.tx_rr_quantum = if meta_out.is_gso() || !self.is_tx_pending_mask(idx) {
+                0
+            } else {
+                TX_RR_QUANTUM_MAX - 1
+            };
+        }
+        r
     }
 }
 

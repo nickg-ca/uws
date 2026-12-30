@@ -76,7 +76,7 @@ pub use buddy::{
     BUDDY_STATUS_ERR_BAD_KEY, BUDDY_STATUS_ERR_BAD_REQ, BUDDY_STATUS_ERR_BAD_RESP,
     BUDDY_STATUS_ERR_HS, BUDDY_STATUS_OK, BuddyAckPub, BuddyAeadKeyIv, BuddyCtZone, BuddyHsSecrets,
     BuddyPubZone, BuddyReqPub, BuddyRespPub, BuddySecZone, REQ_KIND_NONE, REQ_KIND_SEAL_APP_RECORD,
-    REQ_KIND_SEAL_NST, REQ_KIND_TLS13_HS, buddy_seal_app_record,
+    REQ_KIND_SEAL_NST, REQ_KIND_TLS13_HS, buddy_seal_app_record, buddy_seal_app_record_raw,
 };
 pub use virtio::{
     MODERN_QUEUE_CAP, SG2_CT_STRIDE, SG2_DESC_BASE, SG2_DESC_END, SG2_HDR_STRIDE, SG2_SLOT_COUNT,
@@ -141,21 +141,22 @@ pub use tcp::{
     MAX_TX_FRAME_LEN, OooSlot, SYN_COOKIE_WSCALE_NONE, TCP_ADV_WND, TCP_INIT_CWND, TCP_MAX_WSCALE,
     TCP_MIN_MSS, TCP_RCV_WND, TCP_SEND_WND, TLS_POOL_SIZE, TcpConn, TcpSegment,
     build_gso_segment_from_superframe, clamp_peer_mss, compute_syn_cookie, compute_syn_cookie_v6,
-    decode_syn_cookie_data6, encode_syn_cookie_data6, is_valid_unicast_ipv4, seq_add,
-    seq_in_rcv_window, seq_sub, tcp_ipv4_checksum, tcp_ipv4_checksum_valid, tcp_ipv4_pseudo_sum,
-    tcp_ipv6_checksum, tcp_ipv6_checksum_valid, tcp_ipv6_pseudo_sum, verify_syn_cookie,
-    verify_syn_cookie_v6, write_closed_rst_reply, write_closed_rst_reply_v6, write_tcp_ipv4_frame,
-    write_tcp_ipv4_frame_ex, write_tcp_ipv4_frame_syn_opts, write_tcp_ipv6_frame,
-    write_tcp_ipv6_frame_ex, write_tcp_ipv6_frame_syn_opts,
+    decode_syn_cookie_data6, encode_syn_cookie_data6, finalize_tcp_sw_csum, is_valid_unicast_ipv4,
+    seq_add, seq_in_rcv_window, seq_sub, tcp_ipv4_checksum, tcp_ipv4_checksum_valid,
+    tcp_ipv4_pseudo_sum, tcp_ipv6_checksum, tcp_ipv6_checksum_valid, tcp_ipv6_pseudo_sum,
+    verify_syn_cookie, verify_syn_cookie_v6, write_closed_rst_reply, write_closed_rst_reply_v6,
+    write_tcp_ipv4_frame, write_tcp_ipv4_frame_ex, write_tcp_ipv4_frame_syn_opts,
+    write_tcp_ipv4_hdr_sg2, write_tcp_ipv6_frame, write_tcp_ipv6_frame_ex,
+    write_tcp_ipv6_frame_syn_opts, write_tcp_ipv6_hdr_sg2,
 };
 #[cfg(verus_only)]
 pub use tcp::{spec_seq_add, spec_seq_sub};
 
 pub use tls_conn::{
-    MAX_CYCLE_AGE_TICKS, TLS_APP_RECORD_MAX_ENC, TLS_APP_RECORD_MAX_PT, TLS_CFG_PUB_PAD_LEN,
-    TLS_CFG_SEC_PAD_LEN, TLS_CH_MAX_RECORD, TLS_HS_CAP, TLS_RX_CAP, TLS_STAGE_APP_DATA,
-    TLS_STAGE_FATAL_ALERT, TLS_STAGE_WAIT_CLIENT_FINISHED, TLS_STAGE_WAIT_CLIENT_HELLO, TcpSegHdr,
-    TlsServerConfig, TlsTcpConn,
+    AppTxMeta, MAX_CYCLE_AGE_TICKS, TLS_APP_RECORD_MAX_ENC, TLS_APP_RECORD_MAX_PT,
+    TLS_CFG_PUB_PAD_LEN, TLS_CFG_SEC_PAD_LEN, TLS_CH_MAX_RECORD, TLS_HS_CAP, TLS_RX_CAP,
+    TLS_STAGE_APP_DATA, TLS_STAGE_FATAL_ALERT, TLS_STAGE_WAIT_CLIENT_FINISHED,
+    TLS_STAGE_WAIT_CLIENT_HELLO, TcpSegHdr, TlsServerConfig, TlsTcpConn,
 };
 
 pub use sm_install::{

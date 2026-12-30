@@ -37,8 +37,8 @@ use uws_x86_ct::symbolic::step::{StepBlockCtx, SymCoreState, step_sym_inst};
 
 use crate::boundaries::{ensure_safety_func_stack_steps, ensure_safety_rsp_bounds_in_func};
 use crate::secrecy_policy::{
-    EXPECTED_TOTAL_SECRET_BYTES, LIVE_DRBG_BYTES, LIVE_NET_BYTES, LIVE_NET_TLS_BYTES,
-    LIVE_TLS_CFG_BYTES, M3_SECRET_FIELDS,
+    BUDDY_TX_SEC_BYTES, EXPECTED_TOTAL_SECRET_BYTES, LIVE_DRBG_BYTES, LIVE_NET_BYTES,
+    LIVE_NET_TLS_BYTES, LIVE_TLS_CFG_BYTES, M3_SECRET_FIELDS,
 };
 use crate::steady_state::{
     build_uws_irq_eoi_isr_cert, compute_transitive_static_refs, find_symbol_vma,
@@ -49,10 +49,13 @@ pub const LIVE_NET_ISN_SECRET_OFFSET: u64 = 0x00;
 pub const LIVE_NET_ISN_SECRET_LEN: u64 = 32;
 pub const LIVE_NET_TLS_OFFSET: u64 = 0x68;
 pub const SCRUB_DEFAULT_MAX_STEPS: usize = 12_000_000;
-pub const SCRUB_EXPECTED_ZEROED_BYTES: usize =
-    (LIVE_NET_ISN_SECRET_LEN + LIVE_NET_TLS_BYTES + LIVE_TLS_CFG_BYTES + LIVE_DRBG_BYTES) as usize;
-pub const SCRUB_EXPECTED_RW_SECRET_FIELDS: usize = 17;
-pub const SCRUB_EXPECTED_RW_SECRET_BYTES: u64 = 2_143_056;
+pub const SCRUB_EXPECTED_ZEROED_BYTES: usize = (LIVE_NET_ISN_SECRET_LEN
+    + LIVE_NET_TLS_BYTES
+    + LIVE_TLS_CFG_BYTES
+    + LIVE_DRBG_BYTES
+    + BUDDY_TX_SEC_BYTES) as usize;
+pub const SCRUB_EXPECTED_RW_SECRET_FIELDS: usize = 18;
+pub const SCRUB_EXPECTED_RW_SECRET_BYTES: u64 = 2_143_056 + BUDDY_TX_SEC_BYTES;
 
 pub const DF_GUARD_BYTES: u64 = 4096;
 pub const DF_STACK_USABLE_BYTES: u64 = 16_384;
@@ -598,6 +601,10 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
         find_static_exact_or_contains(symbols, "LIVE_TLS_CFG", "LIVE_TLS_CFG", LIVE_TLS_CFG_BYTES)?;
     let (live_drbg_base, _) =
         find_static_exact_or_contains(symbols, "LIVE_DRBG", "LIVE_DRBG", LIVE_DRBG_BYTES)?;
+    let (buddy_slabs_active_base, _) =
+        find_static_exact_or_contains(symbols, "BUDDY_SLABS_ACTIVE", "BUDDY_SLABS_ACTIVE", 1)?;
+    let scrub_buddy_rip =
+        find_symbol_exact_or_contains(symbols, "scrub_buddy_tx_sec", "scrub_buddy_tx_sec")?;
 
     let (span_lo, span_hi, code_span_len) = trace_reachable_code_span(pe, scrub_rip)?;
     check_code_range_reloc_free(pe, "scrub_live_secrets", span_lo, span_hi)?;
@@ -611,8 +618,14 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
     let live_drbg_end = live_drbg_base
         .checked_add(LIVE_DRBG_BYTES)
         .ok_or("LIVE_DRBG end overflow")?;
-    let arena_base = live_net_base.min(live_tls_cfg_base).min(live_drbg_base);
-    let arena_end = live_net_end.max(live_tls_cfg_end).max(live_drbg_end);
+    let arena_base = live_net_base
+        .min(live_tls_cfg_base)
+        .min(live_drbg_base)
+        .min(buddy_slabs_active_base);
+    let arena_end = live_net_end
+        .max(live_tls_cfg_end)
+        .max(live_drbg_end)
+        .max(buddy_slabs_active_base.saturating_add(1));
     let arena_len_u64 = arena_end - arena_base;
     if arena_len_u64 > 0x4000_0000 {
         return Err(format!(
@@ -645,7 +658,10 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
         let end = off + (len as usize);
         arena_perm[off..end].fill(3u8);
     }
+    let active_flag_off = (buddy_slabs_active_base - arena_base) as usize;
+    arena_perm[active_flag_off] = 1u8;
     let mut arena = vec![SecByte::Secret; arena_len];
+    arena[active_flag_off] = SecByte::Public(0);
 
     let stack_len: usize = 65_536;
     let stack_base = pick_disjoint_stack_base(
@@ -752,7 +768,7 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
         }
     }
 
-    // Verify zero bytes outside the 3 RW spans were modified (defensive cross-check).
+    // Verify zero bytes outside the 4 RW spans (and read-only `BUDDY_SLABS_ACTIVE`) were modified.
     let mut mapped_cursor = 0usize;
     let mut sorted_spans: Vec<(usize, usize)> = rw_spans
         .iter()
@@ -761,25 +777,156 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
             (s, s + (l as usize))
         })
         .collect();
+    sorted_spans.push((active_flag_off, active_flag_off + 1));
     sorted_spans.sort_unstable();
     for (s, e) in sorted_spans {
-        if arena[mapped_cursor..s]
-            .iter()
-            .any(|&b| b != SecByte::Secret)
+        if s > mapped_cursor
+            && arena[mapped_cursor..s]
+                .iter()
+                .any(|&b| b != SecByte::Secret)
         {
             return Err("scrub_live_secrets modified unmapped arena gap bytes".to_string());
         }
-        mapped_cursor = e;
+        mapped_cursor = mapped_cursor.max(e);
     }
     if arena[mapped_cursor..].iter().any(|&b| b != SecByte::Secret) {
         return Err("scrub_live_secrets modified unmapped arena tail bytes".to_string());
     }
 
-    // Cross-check ALL 17 entries of `M3_SECRET_FIELDS`.
+    // Also verify `scrub_live_secrets` directly calls `scrub_buddy_tx_sec`, and run
+    // `verify_function_ct_direct` on `scrub_buddy_tx_sec` proving ALL `8,192 B` of
+    // `BUDDY_TX_SEC_VMA` (`0x1_6020_4000..0x1_6020_6000`) equal `SecByte::Public(0)`.
+    let mut saw_buddy_scrub_call = false;
+    {
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut work = vec![scrub_rip];
+        while let Some(mut rip) = work.pop() {
+            while seen.insert(rip) {
+                let (inst, len) = decode_at_rip(pe.code_base, &pe.code, rip)?;
+                let next = rip.wrapping_add(len as u64);
+                match inst {
+                    X86Inst::Call { target } if target == scrub_buddy_rip => {
+                        saw_buddy_scrub_call = true;
+                        rip = next;
+                    }
+                    X86Inst::Jmp { target } if target == scrub_buddy_rip => {
+                        saw_buddy_scrub_call = true;
+                        break;
+                    }
+                    X86Inst::Jmp { target } => {
+                        if !seen.contains(&target) {
+                            work.push(target);
+                        }
+                        break;
+                    }
+                    X86Inst::Jcc { target, .. } => {
+                        if !seen.contains(&target) {
+                            work.push(target);
+                        }
+                        rip = next;
+                    }
+                    X86Inst::Ret | X86Inst::Iretq | X86Inst::Ud2 => break,
+                    _ => {
+                        rip = next;
+                    }
+                }
+            }
+        }
+    }
+    if !saw_buddy_scrub_call {
+        return Err("scrub_live_secrets does not call scrub_buddy_tx_sec".to_string());
+    }
+    let (b_lo, b_hi, _) = trace_reachable_code_span(pe, scrub_buddy_rip)?;
+    check_code_range_reloc_free(pe, "scrub_buddy_tx_sec", b_lo, b_hi)?;
+    let b_arena_base = uws_ct_dag::pe::BUDDY_TX_SEC_BASE;
+    let b_arena_len = BUDDY_TX_SEC_BYTES as usize;
+    let b_arena_perm = vec![3u8; b_arena_len];
+    let mut b_arena = vec![SecByte::Secret; b_arena_len];
+    let b_stack_len: usize = 65_536;
+    let b_stack_base = pick_disjoint_stack_base(
+        pe.rdata_base,
+        pe.rdata.len() as u64,
+        b_arena_base,
+        BUDDY_TX_SEC_BYTES,
+        b_stack_len as u64,
+    );
+    let b_stack_perm = vec![3u8; b_stack_len];
+    let mut b_stack = vec![SecByte::Secret; b_stack_len];
+    let b_entry_rsp = b_stack_base + (b_stack_len as u64) - 0x68;
+    let b_ret_off = b_stack_len - 0x68;
+    for b in 0..8usize {
+        b_stack[b_ret_off + b] = SecByte::Public(((FAULT_SENTINEL_RIP >> (8 * b)) & 0xff) as u8);
+    }
+    let mut b_regs = [SecByte::Secret; 128];
+    for (r_idx, &reg) in nv_regs.iter().enumerate() {
+        for b in 0..8usize {
+            b_regs[(reg as usize) * 8 + b] = SecByte::Param((r_idx * 8 + b) as u8);
+        }
+    }
+    for b in 0..8usize {
+        b_regs[32 + b] = SecByte::Public(((b_entry_rsp >> (8 * b)) & 0xff) as u8);
+    }
+    let mut b_cpu = RelCpu {
+        regs: b_regs,
+        ymm: uws_x86_ct::concrete::verifier::init_ms_x64_ymm(),
+        flags: RelFlags {
+            cf: SecBit::Secret,
+            pf: SecBit::Secret,
+            af: SecBit::Secret,
+            zf: SecBit::Secret,
+            sf: SecBit::Secret,
+            of: SecBit::Secret,
+            df: SecBit::Public(false),
+        },
+        rip: scrub_buddy_rip,
+    };
+    let b_cfg = MemLayout {
+        rdata: &pe.rdata,
+        rdata_base: pe.rdata_base,
+        extra_pub: &[],
+        extra_pub_base: 0,
+        stack_perm: &b_stack_perm,
+        stack_base: b_stack_base,
+        arena_perm: &b_arena_perm,
+        arena_base: b_arena_base,
+    };
+    if !b_cfg.check_wf(b_stack.len(), b_arena.len()) {
+        return Err("scrub_buddy_tx_sec MemLayout::check_wf failed".to_string());
+    }
+    verify_function_ct_direct(
+        &mut b_cpu,
+        &b_cfg,
+        &mut b_stack,
+        &mut b_arena,
+        &pe.code,
+        pe.code_base,
+        b_entry_rsp,
+        FAULT_SENTINEL_RIP,
+        max_steps,
+    )
+    .map_err(|e| {
+        format!(
+            "verify_function_ct_direct REJECTED `scrub_buddy_tx_sec` @ {scrub_buddy_rip:#x}: {:?} at rip={:#x}",
+            e.kind, e.rip
+        )
+    })?;
+    if b_cpu.rip != FAULT_SENTINEL_RIP || b_cpu.flags.df != SecBit::Public(false) {
+        return Err("scrub_buddy_tx_sec exit state invalid".to_string());
+    }
+    for (i, &byte) in b_arena.iter().enumerate() {
+        if byte != SecByte::Public(0) {
+            return Err(format!(
+                "scrub_buddy_tx_sec failed zeroization at +{i:#x}: {byte:?}"
+            ));
+        }
+    }
+
+    // Cross-check ALL 20 entries of `M3_SECRET_FIELDS`.
     let mut rw_fields = 0usize;
     let mut rw_bytes = 0u64;
     let mut ro_fields = 0usize;
     let mut ro_bytes = 0u64;
+    let mut rx_sec_alias_bytes = 0u64;
     for field in M3_SECRET_FIELDS {
         match field.kind {
             RegionKind::SecretRo => {
@@ -792,7 +939,24 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
                 ro_fields += 1;
                 ro_bytes += field.total_bytes();
             }
+            RegionKind::StackArgRo => {
+                if field.parent_region != "BUDDY_RX_SEC" {
+                    return Err(format!(
+                        "unexpected StackArgRo field `{}` in M3_SECRET_FIELDS",
+                        field.parent_region
+                    ));
+                }
+                rx_sec_alias_bytes += field.total_bytes();
+            }
             RegionKind::BufferRw => {
+                if field.parent_region == "BUDDY_TX_SEC" {
+                    if field.offset != 0 || field.len as u64 != BUDDY_TX_SEC_BYTES {
+                        return Err("BUDDY_TX_SEC field span mismatch".to_string());
+                    }
+                    rw_fields += 1;
+                    rw_bytes += field.total_bytes();
+                    continue;
+                }
                 let parent_base = match field.parent_region {
                     "LIVE_TLS_CFG" => live_tls_cfg_base,
                     "LIVE_DRBG" => live_drbg_base,
@@ -839,11 +1003,12 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
             }
         }
     }
-    if rw_fields + ro_fields != M3_SECRET_FIELDS.len()
-        || rw_bytes + ro_bytes != EXPECTED_TOTAL_SECRET_BYTES
+    let rx_sec_fields = if rx_sec_alias_bytes > 0 { 1 } else { 0 };
+    if rw_fields + ro_fields + rx_sec_fields != M3_SECRET_FIELDS.len()
+        || rw_bytes + ro_bytes + rx_sec_alias_bytes != EXPECTED_TOTAL_SECRET_BYTES
     {
         return Err(format!(
-            "M3_SECRET_FIELDS accounting mismatch: rw={rw_fields}/{rw_bytes}B, ro={ro_fields}/{ro_bytes}B"
+            "M3_SECRET_FIELDS accounting mismatch: rw={rw_fields}/{rw_bytes}B, ro={ro_fields}/{ro_bytes}B, rx_alias={rx_sec_alias_bytes}B"
         ));
     }
     if rw_fields != SCRUB_EXPECTED_RW_SECRET_FIELDS || rw_bytes != SCRUB_EXPECTED_RW_SECRET_BYTES {
@@ -852,7 +1017,8 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
         ));
     }
 
-    let total_zeroed_bytes = (isn_span.1 + tls_span.1 + cfg_span.1 + drbg_span.1) as usize;
+    let total_zeroed_bytes =
+        (isn_span.1 + tls_span.1 + cfg_span.1 + drbg_span.1 + BUDDY_TX_SEC_BYTES) as usize;
     if total_zeroed_bytes != SCRUB_EXPECTED_ZEROED_BYTES {
         return Err(format!(
             "scrub zeroed byte count mismatch: got {total_zeroed_bytes}, expected {SCRUB_EXPECTED_ZEROED_BYTES}"
@@ -946,6 +1112,24 @@ fn collect_fault_globals(symbols: &[(u64, String)]) -> Result<Vec<StaticGlobalRe
             is_sink: false,
         });
     }
+    if let Ok((buddy_active_base, _)) =
+        find_static_exact_or_contains(symbols, "BUDDY_SLABS_ACTIVE", "BUDDY_SLABS_ACTIVE", 1)
+    {
+        globals.push(StaticGlobalRegion {
+            name: "BUDDY_SLABS_ACTIVE",
+            base: buddy_active_base,
+            len: 1,
+            is_dma: false,
+            is_sink: false,
+        });
+    }
+    globals.push(StaticGlobalRegion {
+        name: "BUDDY_TX_SEC",
+        base: uws_ct_dag::pe::BUDDY_TX_SEC_BASE,
+        len: BUDDY_TX_SEC_BYTES,
+        is_dma: false,
+        is_sink: false,
+    });
     Ok(globals)
 }
 
@@ -1807,7 +1991,7 @@ pub fn verify_post_ebs_stage_handoff(
     let (live_drbg_base, _) =
         find_static_exact_or_contains(symbols, "LIVE_DRBG", "LIVE_DRBG", LIVE_DRBG_BYTES)?;
 
-    let globals = vec![
+    let mut globals = vec![
         StaticGlobalRegion {
             name: "LIVE_NIC",
             base: live_nic_base,
@@ -1843,7 +2027,25 @@ pub fn verify_post_ebs_stage_handoff(
             is_dma: false,
             is_sink: false,
         },
+        StaticGlobalRegion {
+            name: "BUDDY_TX_SEC",
+            base: uws_ct_dag::pe::BUDDY_TX_SEC_BASE,
+            len: BUDDY_TX_SEC_BYTES,
+            is_dma: false,
+            is_sink: false,
+        },
     ];
+    if let Ok((buddy_active_base, _)) =
+        find_static_exact_or_contains(symbols, "BUDDY_SLABS_ACTIVE", "BUDDY_SLABS_ACTIVE", 1)
+    {
+        globals.push(StaticGlobalRegion {
+            name: "BUDDY_SLABS_ACTIVE",
+            base: buddy_active_base,
+            len: 1,
+            is_dma: false,
+            is_sink: false,
+        });
+    }
 
     let placement = SteadyStatePlacement::from_kernel_map(symbols)?;
     let frame_base = placement.non_isr_stack_floor();

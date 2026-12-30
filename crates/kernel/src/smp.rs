@@ -491,6 +491,7 @@ extern "sysv64" fn ap_rust_init(core_id: u64) -> ! {
     //    ephemeral TLS 1.3 X25519/ML-KEM/server_random secrets.
     // SAFETY: AP owns private `.bss` frames for `LIVE_NIC`, `LIVE_DRBG`, `LIVE_TLS_CFG`, `LIVE_NET`.
     unsafe {
+        crate::serve::set_buddy_slabs_active(true);
         let nic = (*addr_of_mut!(crate::LIVE_NIC)).0.assume_init_mut();
         let mac = nic.mac;
         crate::serve::reseed_ap_drbg_and_ephemerals(core_id, &mac);
@@ -854,14 +855,17 @@ pub fn bring_up_aps(
     let mmap_pages = crate::mmap_buf_pages();
     let mmap_end = mmap_va + (mmap_pages * PAGE_SIZE) as u64;
     let (rxq_va, txq_va, buf_rx_va, buf_tx_va) = VirtioNet::dma_vmas();
+    let sg_hdrs_va = VirtioNet::sg_tx_hdrs_vma();
     let rxq_pages = VIRTIO_QUEUE_MEM_BYTES / PAGE_SIZE;
     let txq_pages = VIRTIO_QUEUE_MEM_BYTES / PAGE_SIZE;
     let buf_rx_pages = VIRTIO_RX_POOL_BYTES / PAGE_SIZE;
     let buf_tx_pages = VIRTIO_TX_POOL_BYTES / PAGE_SIZE;
+    let sg_hdrs_pages = 1usize;
     let rxq_end = rxq_va + VIRTIO_QUEUE_MEM_BYTES as u64;
     let txq_end = txq_va + VIRTIO_QUEUE_MEM_BYTES as u64;
     let buf_rx_end = buf_rx_va + VIRTIO_RX_POOL_BYTES as u64;
     let buf_tx_end = buf_tx_va + VIRTIO_TX_POOL_BYTES as u64;
+    let sg_hdrs_end = sg_hdrs_va + PAGE_SIZE as u64;
 
     let kstack_va = boot_mmu.layout.k_guard as u64;
     let kstack_end = (boot_mmu.layout.k_top_guard + PAGE_SIZE) as u64;
@@ -887,15 +891,20 @@ pub fn bring_up_aps(
                 || (va >= rxq_va && va < rxq_end)
                 || (va >= txq_va && va < txq_end)
                 || (va >= buf_rx_va && va < buf_rx_end)
-                || (va >= buf_tx_va && va < buf_tx_end);
+                || (va >= buf_tx_va && va < buf_tx_end)
+                || (va >= sg_hdrs_va && va < sg_hdrs_end);
             if !skip {
                 writable_non_dma_pages += 1;
             }
             va += PAGE_SIZE as u64;
         }
     }
-    let total_remaps_per_ap =
-        writable_non_dma_pages + rxq_pages + txq_pages + buf_rx_pages + buf_tx_pages;
+    let total_remaps_per_ap = writable_non_dma_pages
+        + rxq_pages
+        + txq_pages
+        + buf_rx_pages
+        + buf_tx_pages
+        + sg_hdrs_pages;
     if total_remaps_per_ap > MAX_AP_REMAPS {
         println!(
             "uws: SMP: per-AP writable page count ",
@@ -1033,6 +1042,9 @@ pub fn bring_up_aps(
         let Some(ap_buf_tx_pa) = alloc.alloc_contiguous_below_4g(buf_tx_pages) else {
             break;
         };
+        let Some(ap_sg_hdrs_pa) = alloc.alloc_contiguous_below_4g(sg_hdrs_pages) else {
+            break;
+        };
         let Some(ap_arena_pa) = alloc.alloc_contiguous_below_4g(ARENA_PAGES) else {
             break;
         };
@@ -1043,6 +1055,7 @@ pub fn bring_up_aps(
             || !zero_phys_pages_via_scratch(ap_txq_pa, txq_pages)
             || !zero_phys_pages_via_scratch(ap_buf_rx_pa, buf_rx_pages)
             || !zero_phys_pages_via_scratch(ap_buf_tx_pa, buf_tx_pages)
+            || !zero_phys_pages_via_scratch(ap_sg_hdrs_pa, sg_hdrs_pages)
             || !zero_phys_pages_via_scratch(ap_arena_pa, ARENA_PAGES)
             || !zero_phys_pages_via_scratch(ap_dummy_ctrl_pa, 1)
         {
@@ -1079,6 +1092,8 @@ pub fn bring_up_aps(
                     ap_buf_rx_pa + (va - buf_rx_va)
                 } else if va >= buf_tx_va && va < buf_tx_end {
                     ap_buf_tx_pa + (va - buf_tx_va)
+                } else if va >= sg_hdrs_va && va < sg_hdrs_end {
+                    ap_sg_hdrs_pa + (va - sg_hdrs_va)
                 } else {
                     let Some(frame_pa) = alloc.alloc_contiguous_below_4g(1) else {
                         alloc_ok = false;
@@ -1219,6 +1234,17 @@ pub fn bring_up_aps(
                 )
             };
 
+        let ap_buddy_rx_pa = if (c ^ 1) < target_cores {
+            slab_phys[c ^ 1]
+        } else {
+            extra_dummy_slab_pa
+        };
+        if ap_buddy_rx_pa != 0 {
+            ap_nic.enable_buddy_sg2(
+                ap_sg_hdrs_pa,
+                ap_buddy_rx_pa + uws_net::BUDDY_CT_OFFSET as u64,
+            );
+        }
         if !write_ap_vma_bytes(&remaps[..rlen], live_nic_va, &ap_nic_bytes) {
             break;
         }
@@ -1229,11 +1255,6 @@ pub fn bring_up_aps(
         }
         let ap_pml4_pa = ap_arena_pa + (offset_of!(PageTableArena, pml4) as u64);
         let ap_pool_pa = ap_arena_pa + (offset_of!(PageTableArena, pool) as u64);
-        let ap_buddy_rx_pa = if (c ^ 1) < target_cores {
-            slab_phys[c ^ 1]
-        } else {
-            extra_dummy_slab_pa
-        };
         let fixed = ApFixedMappings {
             boot_seed_pa: acpi_info.boot_seed_pa,
             core0_ctrl_read_pa: acpi_info.core0_ctrl_pa,
@@ -1323,6 +1344,12 @@ pub fn bring_up_aps(
         mmu::map_core0_buddy_slabs(slab_phys[0], slab_phys[1]),
         "failed to map Core 0 buddy slabs"
     );
+    if slab_phys[1] != 0 {
+        nic.enable_buddy_sg2(
+            VirtioNet::sg_tx_hdrs_vma(),
+            slab_phys[1] + uws_net::BUDDY_CT_OFFSET as u64,
+        );
+    }
     finalize_and_lock_boot_seed(seed_rw_mapped, built_cores, &slab_phys);
 
     // 5. Boot each prepared AP `c in 1..built_cores` sequentially via INIT -> 10 ms -> SIPI -> 200 us -> SIPI.

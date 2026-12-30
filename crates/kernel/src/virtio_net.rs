@@ -9,21 +9,22 @@ use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, fence};
 
 use uws_net::{
-    MAX_TX_FRAME_LEN, TCP_MIN_HDR_LEN, TX_OFFLOAD_CSUM, TX_OFFLOAD_TSO4, TX_OFFLOAD_TSO6, TxMeta,
-    VIRTIO_BUF_CAPACITY, VIRTIO_MAX_HDR_LEN, VIRTIO_MAX_QUEUE_PAIRS, VIRTIO_MAX_QUEUE_SIZE,
-    VIRTIO_MIN_HDR_LEN, VIRTIO_MSI_NO_VECTOR, VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET,
-    VIRTIO_NET_F_CSUM, VIRTIO_NET_F_CTRL_VQ, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_HOST_TSO6,
-    VIRTIO_NET_F_MQ, VIRTIO_NET_OK, VIRTIO_NOTIFY_MAP_BYTES, VIRTIO_NUM_RX_BUFFERS,
-    VIRTIO_NUM_TX_BUFFERS, VIRTIO_QUEUE_MEM_BYTES, VIRTIO_RING_F_EVENT_IDX, VIRTIO_RX_POOL_BYTES,
-    VIRTIO_TX_BUF_CAPACITY, VIRTIO_TX_POOL_BYTES, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
-    VerifiedVirtqDesc, build_gso_segment_from_superframe, build_rx_desc_plan,
-    build_tx_desc_plan_slot, compute_virtio_queue_offsets, msix_table_entry_offset,
-    negotiate_tx_offloads, validate_virtio_hdr_len, validate_virtio_pci_mmio_cap,
-    validate_virtio_pci_notify_cap_mq, validate_virtio_queue_layout, virtio_avail_ring_offsets,
-    virtio_avail_used_event_offset, virtio_desc_byte_offset, virtio_legacy_dev_cfg_offset,
-    virtio_modern_notify_page_and_offset, virtio_need_event, virtio_net_ctrlq_idx,
-    virtio_net_pair_queue_indices, virtio_used_avail_event_offset, virtio_used_ring_offsets,
-    write_virtio_tx_hdr,
+    MAX_TX_FRAME_LEN, SG2_CT_STRIDE, SG2_DESC_END, SG2_HDR_STRIDE, SG2_SLOT_COUNT, TCP_MIN_HDR_LEN,
+    TX_OFFLOAD_CSUM, TX_OFFLOAD_TSO4, TX_OFFLOAD_TSO6, TxMeta, TxUsedKind, VIRTIO_BUF_CAPACITY,
+    VIRTIO_MAX_HDR_LEN, VIRTIO_MAX_QUEUE_PAIRS, VIRTIO_MAX_QUEUE_SIZE, VIRTIO_MIN_HDR_LEN,
+    VIRTIO_MSI_NO_VECTOR, VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, VIRTIO_NET_F_CSUM,
+    VIRTIO_NET_F_CTRL_VQ, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_HOST_TSO6, VIRTIO_NET_F_MQ,
+    VIRTIO_NET_OK, VIRTIO_NOTIFY_MAP_BYTES, VIRTIO_NUM_RX_BUFFERS, VIRTIO_NUM_TX_BUFFERS,
+    VIRTIO_QUEUE_MEM_BYTES, VIRTIO_RING_F_EVENT_IDX, VIRTIO_RX_POOL_BYTES, VIRTIO_TX_BUF_CAPACITY,
+    VIRTIO_TX_POOL_BYTES, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VerifiedVirtqDesc,
+    build_gso_segment_from_superframe, build_rx_desc_plan, build_tx_desc_plan_sg2,
+    build_tx_desc_plan_slot, classify_tx_used_id, compute_virtio_queue_offsets,
+    msix_table_entry_offset, negotiate_tx_offloads, validate_virtio_hdr_len,
+    validate_virtio_pci_mmio_cap, validate_virtio_pci_notify_cap_mq, validate_virtio_queue_layout,
+    virtio_avail_ring_offsets, virtio_avail_used_event_offset, virtio_desc_byte_offset,
+    virtio_legacy_dev_cfg_offset, virtio_modern_notify_page_and_offset, virtio_need_event,
+    virtio_net_ctrlq_idx, virtio_net_pair_queue_indices, virtio_used_avail_event_offset,
+    virtio_used_ring_offsets, write_virtio_tx_hdr,
 };
 
 use crate::arch::{inb, inl, inw, outb, outl, outw};
@@ -99,6 +100,11 @@ static mut CTRL_CMD_BUF: CtrlCmdBuf = CtrlCmdBuf {
     status: 0xff,
     _pad: [0; 11],
 };
+#[repr(C, align(4096))]
+struct SgTxHdrs([[u8; SG2_HDR_STRIDE]; SG2_SLOT_COUNT]);
+
+static mut SG_TX_HDRS: SgTxHdrs = SgTxHdrs([[0; SG2_HDR_STRIDE]; SG2_SLOT_COUNT]);
+
 static mut BUFFERS: PacketBuffers = PacketBuffers {
     rx: [[0; BUF_CAPACITY]; NUM_RX_BUFFERS],
     tx: [[0; TX_BUF_CAPACITY]; NUM_TX_BUFFERS],
@@ -125,6 +131,9 @@ const _: () = {
     assert!(size_of::<[[u8; BUF_CAPACITY]; NUM_RX_BUFFERS]>() == VIRTIO_RX_POOL_BYTES);
     assert!(size_of::<[[u8; TX_BUF_CAPACITY]; NUM_TX_BUFFERS]>() == VIRTIO_TX_POOL_BYTES);
     assert!(size_of::<VirtqDesc>() == 16);
+    assert!(size_of::<SgTxHdrs>() == 4096);
+    assert!(SG2_SLOT_COUNT * SG2_HDR_STRIDE == 2048);
+    assert!(SG2_SLOT_COUNT * SG2_CT_STRIDE == 262_144);
 };
 
 #[repr(C)]
@@ -194,9 +203,9 @@ impl QueueState {
         unsafe { write_volatile(ptr, desc) };
     }
 
-    fn push_avail(&mut self, desc_head: u16) {
+    fn push_avail_nofence(&mut self, desc_head: u16) -> bool {
         if !validate_virtio_queue_layout(self.size, self.avail_off, self.used_off, 1) {
-            return;
+            return false;
         }
         let (idx_off, ring_off) = virtio_avail_ring_offsets(
             self.size,
@@ -212,6 +221,12 @@ impl QueueState {
             fence(Ordering::Release);
             self.next_avail_idx = self.next_avail_idx.wrapping_add(1);
             write_volatile(idx_ptr, self.next_avail_idx);
+        }
+        true
+    }
+
+    fn push_avail(&mut self, desc_head: u16) {
+        if self.push_avail_nofence(desc_head) {
             fence(Ordering::SeqCst);
         }
     }
@@ -355,6 +370,14 @@ pub struct VirtioNet {
     pci_func: u8,
     msix_cap_ptr: u8,
     _pad_end: [u8; 4],
+    // --- Stage 2 SG-2 zero-copy buddy TX state (offset 0x178..0x190) ---
+    sg_hdrs_dma_phys: u64,
+    buddy_rx_ct_dma_phys: u64,
+    sg_tx_enabled: u8,
+    _sg_pad0: u8,
+    sg2_in_flight: u16,
+    sg2_reclaimed_pending: u16,
+    _sg_pad1: [u8; 2],
 }
 
 // M2/M3 `LIVE_NIC` layout pins — MUST match `crates/ct-contracts/src/steady_state.rs` (`NIC_STRUCT_LEN`
@@ -379,7 +402,7 @@ const _: () = {
     assert!(offset_of!(QueueState, used_off) == 0x18);
     assert!(offset_of!(QueueState, last_used_idx) == 0x20);
     assert!(offset_of!(QueueState, next_avail_idx) == 0x22);
-    assert!(size_of::<VirtioNet>() == 0x178);
+    assert!(size_of::<VirtioNet>() == 0x190);
     assert!(offset_of!(VirtioNet, transport) == 0x00);
     assert!(offset_of!(VirtioNet, hdr_len) == 0x30);
     assert!(offset_of!(VirtioNet, rxq) == 0x38);
@@ -393,6 +416,11 @@ const _: () = {
     assert!(offset_of!(VirtioNet, tx_last_notified) == 0x94);
     assert!(offset_of!(VirtioNet, tx_in_use) == 0x98);
     assert!(offset_of!(VirtioNet, ctrlq) == 0x118);
+    assert!(offset_of!(VirtioNet, sg_hdrs_dma_phys) == 0x178);
+    assert!(offset_of!(VirtioNet, buddy_rx_ct_dma_phys) == 0x180);
+    assert!(offset_of!(VirtioNet, sg_tx_enabled) == 0x188);
+    assert!(offset_of!(VirtioNet, sg2_in_flight) == 0x18a);
+    assert!(offset_of!(VirtioNet, sg2_reclaimed_pending) == 0x18c);
 };
 
 /// Unaligned volatile 64-bit load from DMA-shared memory (`mov {out}, qword ptr [{ptr}]`).
@@ -509,6 +537,41 @@ impl VirtioNet {
         addr_of!(LEGACY_DUMMY_ISR) as u64
     }
 
+    /// Return the fixed VMA of the 4 KiB `SG_TX_HDRS` DMA buffer page in `.bss`.
+    #[inline]
+    pub fn sg_tx_hdrs_vma() -> u64 {
+        addr_of!(SG_TX_HDRS) as u64
+    }
+
+    /// Return `true` iff `SG-2` zero-copy buddy TX is enabled on this handle.
+    #[inline]
+    pub fn sg_tx_enabled(&self) -> bool {
+        self.sg_tx_enabled != 0
+    }
+
+    /// Return `true` iff this AP handle has no hardware Virtio-MQ queue pair (idle/helper AP).
+    #[inline]
+    pub fn is_idle_ap(&self) -> bool {
+        self.queue_pair_idx == 0 && self.active_pairs == 0
+    }
+
+    /// Enable Stage 2 `SG-2` zero-copy TX when the Modern TX ring has `>= SG2_DESC_END` (`160`)
+    /// descriptors and both guest-physical DMA bases are non-zero.
+    pub fn enable_buddy_sg2(&mut self, sg_hdrs_dma_phys: u64, buddy_rx_ct_dma_phys: u64) {
+        self.sg_hdrs_dma_phys = sg_hdrs_dma_phys;
+        self.buddy_rx_ct_dma_phys = buddy_rx_ct_dma_phys;
+        let ok = self.transport.is_modern
+            && !self.transport.chain_hdr
+            && self.txq.size >= SG2_DESC_END
+            && sg_hdrs_dma_phys != 0
+            && buddy_rx_ct_dma_phys != 0
+            && sg_hdrs_dma_phys <= u64::MAX - (SG2_SLOT_COUNT * SG2_HDR_STRIDE) as u64
+            && buddy_rx_ct_dma_phys <= u64::MAX - (SG2_SLOT_COUNT * SG2_CT_STRIDE) as u64;
+        self.sg_tx_enabled = ok as u8;
+        self.sg2_in_flight = 0;
+        self.sg2_reclaimed_pending = 0;
+    }
+
     /// Return the fixed VMAs of the 4 DMA buffer regions in `.bss`.
     #[inline]
     pub fn dma_vmas() -> (u64, u64, u64, u64) {
@@ -558,6 +621,11 @@ impl VirtioNet {
         self.ctrlq = QueueState::empty();
         self.ctrlq_ready = false;
         self.active_pairs = 1; // signals AP owns a live hardware MQ pair
+        self.sg_hdrs_dma_phys = 0;
+        self.buddy_rx_ct_dma_phys = 0;
+        self.sg_tx_enabled = 0;
+        self.sg2_in_flight = 0;
+        self.sg2_reclaimed_pending = 0;
     }
 
     /// Boot-only helper for S1.6: configure a cloned `VirtioNet` handle for an online AP
@@ -593,6 +661,11 @@ impl VirtioNet {
         self.ctrlq = QueueState::empty();
         self.ctrlq_ready = false;
         self.active_pairs = 0; // signals AP has no hardware MQ pair (idle/helper AP)
+        self.sg_hdrs_dma_phys = 0;
+        self.buddy_rx_ct_dma_phys = 0;
+        self.sg_tx_enabled = 0;
+        self.sg2_in_flight = 0;
+        self.sg2_reclaimed_pending = 0;
     }
 
     /// Return `true` iff this AP's `VirtioNet` owns an active hardware Virtio-MQ queue pair.
@@ -883,6 +956,13 @@ impl VirtioNet {
             pci_func: pci.func,
             msix_cap_ptr,
             _pad_end: [0; 4],
+            sg_hdrs_dma_phys: 0,
+            buddy_rx_ct_dma_phys: 0,
+            sg_tx_enabled: 0,
+            _sg_pad0: 0,
+            sg2_in_flight: 0,
+            sg2_reclaimed_pending: 0,
+            _sg_pad1: [0; 2],
         };
         nic.ack_isr();
         nic.populate_rx_ring();
@@ -1235,6 +1315,13 @@ impl VirtioNet {
             pci_func: pci.func,
             msix_cap_ptr,
             _pad_end: [0; 4],
+            sg_hdrs_dma_phys: 0,
+            buddy_rx_ct_dma_phys: 0,
+            sg_tx_enabled: 0,
+            _sg_pad0: 0,
+            sg2_in_flight: 0,
+            sg2_reclaimed_pending: 0,
+            _sg_pad1: [0; 2],
         };
         nic.ack_isr();
         nic.populate_rx_ring();
@@ -1700,26 +1787,149 @@ impl VirtioNet {
         if !validate_virtio_queue_layout(q_size, q_avail, q_used, 2) {
             return;
         }
-        for _ in 0..NUM_TX_BUFFERS {
+        let is_modern = self.transport.is_modern;
+        for _ in 0..(NUM_TX_BUFFERS + SG2_SLOT_COUNT) {
             let Some(used) = self
                 .txq
                 .pop_used_prechecked(q_base, q_size, q_avail, q_used)
             else {
                 break;
             };
-            let slot = if chain_hdr {
-                if (used.id & 1) != 0 {
-                    continue;
+            if is_modern && !chain_hdr {
+                match classify_tx_used_id(used.id) {
+                    TxUsedKind::Inline(slot) => {
+                        if slot < tx_cap && slot < NUM_TX_BUFFERS && self.tx_in_use[slot] != 0 {
+                            self.tx_in_use[slot] = 0;
+                            self.tx_in_flight = self.tx_in_flight.saturating_sub(1);
+                        }
+                    }
+                    TxUsedKind::Sg2(slot) => {
+                        if slot < SG2_SLOT_COUNT {
+                            let bit = 1u16 << (slot as u32);
+                            if (self.sg2_in_flight & bit) != 0 {
+                                self.sg2_in_flight &= !bit;
+                                self.sg2_reclaimed_pending |= bit;
+                                self.tx_in_flight = self.tx_in_flight.saturating_sub(1);
+                            }
+                        }
+                    }
+                    TxUsedKind::Invalid => {}
                 }
-                (used.id as usize) / 2
             } else {
-                used.id as usize
-            };
-            if slot < tx_cap && slot < NUM_TX_BUFFERS && self.tx_in_use[slot] != 0 {
-                self.tx_in_use[slot] = 0;
-                self.tx_in_flight = self.tx_in_flight.saturating_sub(1);
+                let slot = if chain_hdr {
+                    if (used.id & 1) != 0 {
+                        continue;
+                    }
+                    (used.id as usize) / 2
+                } else {
+                    used.id as usize
+                };
+                if slot < tx_cap && slot < NUM_TX_BUFFERS && self.tx_in_use[slot] != 0 {
+                    self.tx_in_use[slot] = 0;
+                    self.tx_in_flight = self.tx_in_flight.saturating_sub(1);
+                }
             }
         }
+    }
+
+    /// Reclaim completed TX descriptors and return the accumulated bitmask of reclaimed `SG-2`
+    /// buddy slots (`0..16`), clearing `sg2_reclaimed_pending`.
+    #[inline(never)]
+    pub fn drain_sg2_reclaimed(&mut self) -> u16 {
+        let q_size = self.txq.size;
+        let q_avail = self.txq.avail_off;
+        let q_used = self.txq.used_off;
+        if validate_virtio_queue_layout(q_size, q_avail, q_used, 2) {
+            let chain_hdr = !self.transport.is_modern && self.transport.chain_hdr;
+            let tx_cap = self.tx_ring_cap();
+            self.reclaim_tx_used(tx_cap, chain_hdr);
+        }
+        let mask = self.sg2_reclaimed_pending;
+        self.sg2_reclaimed_pending = 0;
+        mask
+    }
+
+    /// Borrow the writable header slice after the `virtio_net_hdr` inside `SG_TX_HDRS[slot]`
+    /// so the caller can write ONLY the `54 B` (IPv4) or `74 B` (IPv6) L2+L3+L4 header.
+    ///
+    /// # Safety
+    /// Caller must own buddy slot `slot < 16` with `sg2_in_flight` bit `slot == 0`.
+    #[inline(always)]
+    pub unsafe fn sg2_hdr_payload_mut(&mut self, slot: usize) -> &mut [u8] {
+        let s = slot & (SG2_SLOT_COUNT - 1);
+        let hdr_len = self.hdr_len.clamp(VIRTIO_MIN_HDR_LEN, VIRTIO_MAX_HDR_LEN);
+        // SAFETY: `s < SG2_SLOT_COUNT`, `hdr_len <= 12 < SG2_HDR_STRIDE (128)`.
+        unsafe {
+            let ptr = (addr_of_mut!(SG_TX_HDRS) as *mut u8).add(s * SG2_HDR_STRIDE + hdr_len);
+            core::slice::from_raw_parts_mut(ptr, SG2_HDR_STRIDE - hdr_len)
+        }
+    }
+
+    /// Submit a zero-copy `SG-2` scatter-gather TX pair (`d0 = 128 + 2*slot` -> `SG_TX_HDRS[slot]`,
+    /// `d1 = 129 + 2*slot` -> `buddy_rx_ct_dma_phys + slot * 16_384`).
+    /// Never reads `d1` payload bytes on the CPU.
+    #[inline(never)]
+    pub fn submit_tx_sg2(
+        &mut self,
+        slot: usize,
+        net_hdr_len: usize,
+        ct_len: usize,
+        meta: TxMeta,
+        hw_offloads: u8,
+    ) -> bool {
+        if self.sg_tx_enabled == 0 || !self.transport.is_modern || self.transport.chain_hdr {
+            return false;
+        }
+        if slot >= SG2_SLOT_COUNT {
+            return false;
+        }
+        let bit = 1u16 << (slot as u32);
+        if (self.sg2_in_flight & bit) != 0 {
+            return false;
+        }
+        let hdr_len = self.hdr_len;
+        if !validate_virtio_hdr_len(hdr_len)
+            || net_hdr_len == 0
+            || hdr_len + net_hdr_len > SG2_HDR_STRIDE
+        {
+            return false;
+        }
+        let q_size = self.txq.size;
+        let q_avail = self.txq.avail_off;
+        let q_used = self.txq.used_off;
+        if q_size < SG2_DESC_END || !validate_virtio_queue_layout(q_size, q_avail, q_used, 2) {
+            return false;
+        }
+        let hdr_total = hdr_len + net_hdr_len;
+        let Some(plan) = build_tx_desc_plan_sg2(
+            slot,
+            self.sg_hdrs_dma_phys,
+            self.buddy_rx_ct_dma_phys,
+            hdr_total as u32,
+            ct_len as u32,
+        ) else {
+            return false;
+        };
+        // SAFETY: `slot < 16` is unsubmitted (`sg2_in_flight` bit `slot` == 0).
+        unsafe {
+            let hdr_ptr = (addr_of_mut!(SG_TX_HDRS) as *mut u8).add(slot * SG2_HDR_STRIDE);
+            let hdr_buf = core::slice::from_raw_parts_mut(hdr_ptr, hdr_len);
+            write_virtio_tx_hdr(hdr_buf, hdr_len, meta, hw_offloads);
+        }
+        self.txq.write_desc(plan.d0_idx, plan.d0);
+        self.txq.write_desc(plan.d1_idx, plan.d1);
+        if !self.txq.push_avail_nofence(plan.d0_idx as u16) {
+            return false;
+        }
+        fence(Ordering::SeqCst);
+        self.sg2_in_flight |= bit;
+        self.tx_in_flight = self.tx_in_flight.saturating_add(1);
+        self.tx_notify_pending = 1;
+        let tx_cap = self.tx_ring_cap();
+        if (self.tx_in_flight as usize) >= tx_cap {
+            self.flush_tx();
+        }
+        true
     }
 
     #[inline(never)]
@@ -1842,6 +2052,192 @@ impl VirtioNet {
         }
     }
 
+    /// Copy the public header `[..hdr_n]` into `BUFFERS.tx[slot][hdr_len..]` and accumulate the
+    /// RFC 1071 ones'-complement sum for the TCP header bytes (excluding checksum field `[16..18]`).
+    ///
+    /// # Safety
+    /// Caller must own `slot` from `acquire_tx_slot()`. `hdr_local` must contain only public bytes.
+    #[inline(never)]
+    pub unsafe fn stage_buddy_hdr_to_tx_slot(
+        &mut self,
+        slot: usize,
+        hdr_local: &[u8; 128],
+        hdr_n: usize,
+        tcp_off: usize,
+    ) -> (bool, u32) {
+        const TX_TOTAL: usize = NUM_TX_BUFFERS * TX_BUF_CAPACITY;
+        let s = core::hint::black_box(slot);
+        let hdr_len = self.hdr_len;
+        if s >= NUM_TX_BUFFERS
+            || !validate_virtio_hdr_len(hdr_len)
+            || hdr_n > 128
+            || hdr_len + hdr_n > TX_BUF_CAPACITY
+        {
+            return (false, 0);
+        }
+        // SAFETY: taking the base pointer of `BUFFERS.tx` does not create a reference.
+        let tx_base = unsafe { addr_of_mut!(BUFFERS.tx) as *mut u8 };
+        let slot_off = s * TX_BUF_CAPACITY + hdr_len;
+        if slot_off >= TX_TOTAL || hdr_n > TX_TOTAL - slot_off {
+            return (false, 0);
+        }
+        let mut csum_acc: u32 = 0;
+        let mut h = 0usize;
+        while h < hdr_n {
+            let hi = core::hint::black_box(h);
+            let di = core::hint::black_box(slot_off.wrapping_add(h));
+            if hi >= 128 || di >= TX_TOTAL {
+                return (false, 0);
+            }
+            let b = hdr_local[hi];
+            // SAFETY: `hi < 128` and `di < TX_TOTAL`.
+            unsafe { core::ptr::write_volatile(tx_base.add(di), b) };
+            if hi >= tcp_off {
+                let pos = hi - tcp_off;
+                if pos != 16 && pos != 17 {
+                    let shift = if (pos & 1) == 0 { 8u32 } else { 0u32 };
+                    csum_acc = csum_acc.wrapping_add((b as u32) << shift);
+                }
+            }
+            h += 1;
+        }
+        (true, csum_acc)
+    }
+
+    /// Copy `send_len` post-`RP-1` ciphertext bytes from `BUDDY_RX_CT.ct_slots[ready_slot][in_rec..]`
+    /// into `BUFFERS.tx[slot][hdr_len + hdr_n..]` and fold them into `csum_acc`.
+    ///
+    /// # Safety
+    /// Caller must own `slot` from `acquire_tx_slot()`, and `ready_slot < 16` must be `Ready`.
+    #[inline(never)]
+    pub unsafe fn stage_buddy_ct_bytes_to_tx_slot(
+        &mut self,
+        slot: usize,
+        hdr_n: usize,
+        ready_slot: usize,
+        in_rec: usize,
+        send_len: usize,
+        tcp_off: usize,
+        mut csum_acc: u32,
+    ) -> (bool, u32) {
+        const TX_TOTAL: usize = NUM_TX_BUFFERS * TX_BUF_CAPACITY;
+        const CT_SLOT_BYTES: usize = 16_384;
+        const CT_SLOTS: usize = 16;
+        const CT_TOTAL: usize = CT_SLOTS * CT_SLOT_BYTES;
+        let s = core::hint::black_box(slot);
+        let hdr_len = self.hdr_len;
+        if s >= NUM_TX_BUFFERS
+            || !validate_virtio_hdr_len(hdr_len)
+            || hdr_n > 128
+            || send_len > MAX_TX_FRAME_LEN
+            || hdr_n > MAX_TX_FRAME_LEN - send_len
+            || hdr_len + hdr_n + send_len > TX_BUF_CAPACITY
+            || ready_slot >= CT_SLOTS
+            || in_rec >= CT_SLOT_BYTES
+            || send_len > CT_SLOT_BYTES - in_rec
+        {
+            return (false, 0);
+        }
+        let ct_start = (ready_slot * CT_SLOT_BYTES) + in_rec;
+        if ct_start >= CT_TOTAL || send_len > CT_TOTAL - ct_start {
+            return (false, 0);
+        }
+        // SAFETY: taking the base pointer of `BUFFERS.tx` does not create a reference.
+        let tx_base = unsafe { addr_of_mut!(BUFFERS.tx) as *mut u8 };
+        let dst_start = s * TX_BUF_CAPACITY + hdr_len + hdr_n;
+        if dst_start >= TX_TOTAL || send_len > TX_TOTAL - dst_start {
+            return (false, 0);
+        }
+        let ct_base = uws_mmu::BUDDY_RX_CT_VMA as *const u8;
+        let mut off = ct_start;
+        let mut dst_off = dst_start;
+        let mut pos = hdr_n.saturating_sub(tcp_off);
+        let mut i = 0usize;
+        while i < send_len {
+            let cur = core::hint::black_box(off);
+            let di = core::hint::black_box(dst_off);
+            if cur >= CT_TOTAL || di >= TX_TOTAL {
+                return (false, 0);
+            }
+            // SAFETY: `cur < CT_TOTAL` is inside `BUDDY_RX_CT` and `di < TX_TOTAL` is inside `BUFFERS.tx`.
+            let b = unsafe { core::ptr::read_volatile(ct_base.add(cur)) };
+            unsafe { core::ptr::write_volatile(tx_base.add(di), b) };
+            let shift = if (pos & 1) == 0 { 8u32 } else { 0u32 };
+            csum_acc = csum_acc.wrapping_add((b as u32) << shift);
+            off = off.wrapping_add(1);
+            dst_off = dst_off.wrapping_add(1);
+            pos = pos.wrapping_add(1);
+            i += 1;
+        }
+        (true, csum_acc)
+    }
+
+    /// Finish TCP checksum (zero for SW-GSO, RFC 1071 ones'-complement when `!hw_csum`)
+    /// directly in `BUFFERS.tx[slot][hdr_len + tcp_off + 16..18]` with zero loops.
+    ///
+    /// # Safety
+    /// Caller must own `slot` from `acquire_tx_slot()`. `hdr_local` must contain only public bytes.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn finalize_buddy_tx_slot_csum(
+        &mut self,
+        slot: usize,
+        hdr_local: &[u8; 128],
+        frame_len: usize,
+        is_ipv6: bool,
+        hw_csum: bool,
+        hw_tso: bool,
+        csum_acc: u32,
+        tx_meta: &mut TxMeta,
+    ) {
+        const TX_TOTAL: usize = NUM_TX_BUFFERS * TX_BUF_CAPACITY;
+        let s = core::hint::black_box(slot);
+        let hdr_len = self.hdr_len;
+        if s >= NUM_TX_BUFFERS || !validate_virtio_hdr_len(hdr_len) {
+            return;
+        }
+        // SAFETY: taking the base pointer of `BUFFERS.tx` does not create a reference.
+        let tx_base = unsafe { addr_of_mut!(BUFFERS.tx) as *mut u8 };
+        let tcp_off = if is_ipv6 { 54usize } else { 34usize };
+        let p16 = core::hint::black_box(s * TX_BUF_CAPACITY + hdr_len + tcp_off + 16);
+        let p17 = core::hint::black_box(s * TX_BUF_CAPACITY + hdr_len + tcp_off + 17);
+        if p16 >= TX_TOTAL || p17 >= TX_TOTAL {
+            return;
+        }
+        if tx_meta.is_gso() && !hw_tso {
+            // SAFETY: `p16, p17 < TX_TOTAL`.
+            unsafe {
+                core::ptr::write_volatile(tx_base.add(p16), 0);
+                core::ptr::write_volatile(tx_base.add(p17), 0);
+            }
+        } else if !hw_csum && frame_len >= tcp_off + 20 && frame_len - tcp_off <= 0xffff {
+            let tcp_len = (frame_len - tcp_off) as u32;
+            let mut sum = csum_acc.wrapping_add(6u32).wrapping_add(tcp_len);
+            let pseudo_start = if is_ipv6 { 22usize } else { 26usize };
+            let pseudo_words = if is_ipv6 { 16usize } else { 4usize };
+            let mut k = 0usize;
+            while k < pseudo_words {
+                let hi_idx = core::hint::black_box(pseudo_start + (k << 1));
+                let lo_idx = core::hint::black_box(pseudo_start + (k << 1) + 1);
+                if hi_idx >= 128 || lo_idx >= 128 {
+                    break;
+                }
+                sum = sum
+                    .wrapping_add(((hdr_local[hi_idx] as u32) << 8) | (hdr_local[lo_idx] as u32));
+                k += 1;
+            }
+            let s1 = (sum & 0xffff).wrapping_add(sum >> 16);
+            let s2 = (s1 & 0xffff).wrapping_add(s1 >> 16);
+            let csum = (!s2) as u16;
+            // SAFETY: `p16, p17 < TX_TOTAL`.
+            unsafe {
+                core::ptr::write_volatile(tx_base.add(p16), (csum >> 8) as u8);
+                core::ptr::write_volatile(tx_base.add(p17), (csum & 0xff) as u8);
+            }
+            *tx_meta = TxMeta::plain();
+        }
+    }
+
     #[inline(never)]
     fn submit_tx_slot(&mut self, slot: usize, frame_len: usize, meta: TxMeta, hw_offloads: u8) {
         let s = slot & (NUM_TX_BUFFERS - 1);
@@ -1892,7 +2288,10 @@ impl VirtioNet {
 
     #[inline(never)]
     fn commit_tx_slot_sw_gso(&mut self, slot: usize, frame_len: usize, meta: TxMeta) {
-        let s = slot & (NUM_TX_BUFFERS - 1);
+        let s = core::hint::black_box(slot);
+        if s >= NUM_TX_BUFFERS {
+            return;
+        }
         let hdr_len = self.hdr_len;
         if !validate_virtio_hdr_len(hdr_len) || frame_len == 0 || frame_len > MAX_TX_FRAME_LEN {
             return;

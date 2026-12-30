@@ -17,8 +17,9 @@ use vstd::prelude::*;
 
 #[cfg(verus_only)]
 use crate::MIN_TX_BUF_LEN;
+use crate::buddy::{BuddyAeadKeyIv, BuddyReqPub, REQ_KIND_SEAL_APP_RECORD};
 use crate::tcp::*;
-use crate::virtio::TxMeta;
+use crate::virtio::{TX_OFFLOAD_CSUM, TX_OFFLOAD_TSO4, TX_OFFLOAD_TSO6, TxMeta};
 use crate::wire::*;
 
 verus! {
@@ -363,6 +364,21 @@ pub struct TlsTcpConn {
     pub cwnd: u32,
     pub ssthresh: u32,
     pub cwnd_cnt: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AppTxMeta {
+    pub rec_idx: usize,
+    pub in_rec: usize,
+    pub max_send: usize,
+    pub eff_mss: usize,
+    pub tx_sent: usize,
+    pub tx_len: usize,
+    pub http_enc_len: usize,
+    pub num_http_recs: usize,
+    pub is_ipv6: bool,
+    pub has_next_rec: bool,
 }
 
 #[repr(C)]
@@ -3844,6 +3860,373 @@ impl TlsTcpConn {
             return Some(n);
         }
         self.emit_last_ack_fin(my_mac, my_ip, ip_id, tx)
+    }
+
+    /// Inspect strictly public app-record TX scheduling metadata without touching secret keys.
+    pub fn peek_app_tx_meta(&self) -> (res: Option<AppTxMeta>)
+        requires
+            self.wf(),
+    {
+        if !self.can_emit_tx() || !self.resp_ready {
+            return None;
+        }
+        let hs_len = if self.hs_len <= TLS_HS_CAP {
+            self.hs_len
+        } else {
+            TLS_HS_CAP
+        };
+        if self.tx_sent < hs_len || self.tx_sent >= self.tx_len {
+            return None;
+        }
+        let app_off = self.tx_sent - hs_len;
+        if app_off >= self.http_enc_len {
+            return None;
+        }
+        let rec_idx = app_off / TLS_APP_RECORD_MAX_ENC;
+        let in_rec = app_off % TLS_APP_RECORD_MAX_ENC;
+        if rec_idx > 0x0010_0000 {
+            return None;
+        }
+        let eff_mss = self.effective_mss();
+        let max_send = self.compute_wnd_cap(false, TLS_APP_RECORD_MAX_ENC);
+        if max_send == 0 {
+            return None;
+        }
+        let has_next_rec = rec_idx + 1 < self.num_http_recs
+            && (rec_idx + 1) * TLS_APP_RECORD_MAX_PT < self.cached_resp.len();
+        Some(AppTxMeta {
+            rec_idx,
+            in_rec,
+            max_send,
+            eff_mss,
+            tx_sent: self.tx_sent,
+            tx_len: self.tx_len,
+            http_enc_len: self.http_enc_len,
+            num_http_recs: self.num_http_recs,
+            is_ipv6: self.peer_is_ipv6,
+            has_next_rec,
+        })
+    }
+
+    /// Fill a strictly PUBLIC [`BuddyReqPub`] request for app record `rec_idx` without reading
+    /// any secret key/IV bytes.
+    pub fn fill_buddy_app_req(
+        &self,
+        rec_idx: usize,
+        conn_slot: u16,
+        conn_gen: u16,
+        req_seq: u64,
+        out_req: &mut BuddyReqPub,
+    ) -> (ok: bool)
+        requires
+            self.wf(),
+    {
+        if !self.resp_ready || self.state == TCP_CLOSED || self.fin_sent || rec_idx > 0x0010_0000 {
+            return false;
+        }
+        if rec_idx >= self.num_http_recs {
+            return false;
+        }
+        let pt_off = rec_idx * TLS_APP_RECORD_MAX_PT;
+        let total_http = self.cached_resp.len();
+        if pt_off >= total_http {
+            return false;
+        }
+        let rem_http = total_http - pt_off;
+        let max_pt = if rem_http < TLS_APP_RECORD_MAX_PT {
+            rem_http
+        } else {
+            TLS_APP_RECORD_MAX_PT
+        };
+        out_req.req_kind = REQ_KIND_SEAL_APP_RECORD;
+        out_req.cipher_suite = self.keys.s_ap_cipher_suite();
+        out_req.hs_slot = 0;
+        out_req._pad0 = 0;
+        out_req.max_pt = max_pt as u32;
+        out_req.pt_off = pt_off as u32;
+        out_req.record_seq = self.s_ap_seq_base + (rec_idx as u64);
+        out_req.now_unix = 0;
+        out_req.conn_slot = conn_slot;
+        out_req.conn_gen = conn_gen;
+        out_req.ch_len = 0;
+        out_req._pad1 = 0;
+        out_req.resp = self.cached_resp;
+        let _ = req_seq;
+        true
+    }
+
+    /// Copy ONLY the pure-secret server application traffic key and IV into `out_key_iv`
+    /// (`BUDDY_TX_SEC`, intentionally excluding `cipher_suite`).
+    pub fn copy_s_ap_key_iv(&self, out_key_iv: &mut BuddyAeadKeyIv) {
+        self.keys
+            .copy_s_ap_key_iv(&mut out_key_iv.key, &mut out_key_iv.iv);
+    }
+
+    /// Build ONLY the L2+L3+L4 header (`54 B` IPv4 / `74 B` IPv6) for a pre-sealed full
+    /// TLS app record `rec_idx` of length `rec_n` in `BuddyCtZone`, advancing `tx_sent`.
+    /// Never reads ciphertext payload bytes.
+    #[allow(clippy::manual_is_multiple_of)]
+    pub fn commit_presealed_app_record_hdr(
+        &mut self,
+        rec_idx: usize,
+        rec_n: usize,
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        hw_offloads: u8,
+        hdr_buf: &mut [u8; 128],
+        meta_out: &mut TxMeta,
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        *meta_out = TxMeta::plain();
+        if !self.can_emit_tx() || !self.resp_ready || rec_n < 23 || rec_n > TLS_APP_RECORD_MAX_ENC {
+            return None;
+        }
+        let hs_len = if self.hs_len <= TLS_HS_CAP {
+            self.hs_len
+        } else {
+            TLS_HS_CAP
+        };
+        if self.tx_sent < hs_len || self.tx_sent >= self.tx_len {
+            return None;
+        }
+        let app_off = self.tx_sent - hs_len;
+        if app_off >= self.http_enc_len {
+            return None;
+        }
+        if app_off / TLS_APP_RECORD_MAX_ENC != rec_idx || (app_off % TLS_APP_RECORD_MAX_ENC) != 0 {
+            return None;
+        }
+        let eff_mss = self.effective_mss();
+        let max_send = self.compute_wnd_cap(false, TLS_APP_RECORD_MAX_ENC);
+        let rem_tx = self.tx_len - self.tx_sent;
+        if rec_n > max_send || rec_n > rem_tx || rec_n > self.http_enc_len - app_off {
+            return None;
+        }
+        let hw_csum = (hw_offloads & TX_OFFLOAD_CSUM) != 0;
+        let hw_tso = hw_csum
+            && if self.peer_is_ipv6 {
+                (hw_offloads & TX_OFFLOAD_TSO6) != 0
+            } else {
+                (hw_offloads & TX_OFFLOAD_TSO4) != 0
+            };
+        if !hw_csum || (rec_n > eff_mss && !hw_tso) {
+            return None;
+        }
+        let gso_size: u16 = if rec_n > eff_mss {
+            eff_mss as u16
+        } else {
+            0u16
+        };
+        let seq = seq_add(self.tx_base_seq, self.tx_sent as u32);
+        let new_tx_sent = self.tx_sent + rec_n;
+        let is_last_close = !self.resp_keep_alive && new_tx_sent >= self.tx_len;
+        let flags = if is_last_close {
+            TCP_FIN | TCP_PSH | TCP_ACK
+        } else {
+            TCP_PSH | TCP_ACK
+        };
+        let hdr_n = if self.peer_is_ipv6 {
+            write_tcp_ipv6_hdr_sg2(
+                hdr_buf,
+                &self.peer_mac,
+                my_mac,
+                &self.local_ip6,
+                &self.peer_ip6,
+                self.local_port,
+                self.peer_port,
+                seq,
+                self.rcv_nxt,
+                flags,
+                TCP_ADV_WND,
+                rec_n,
+                gso_size,
+                hw_offloads,
+                meta_out,
+            )
+        } else {
+            write_tcp_ipv4_hdr_sg2(
+                hdr_buf,
+                &self.peer_mac,
+                my_mac,
+                my_ip,
+                &self.peer_ip,
+                ip_id,
+                self.local_port,
+                self.peer_port,
+                seq,
+                self.rcv_nxt,
+                flags,
+                TCP_ADV_WND,
+                rec_n,
+                gso_size,
+                hw_offloads,
+                meta_out,
+            )
+        };
+        if hdr_n == 0 {
+            return None;
+        }
+        self.tx_sent = new_tx_sent;
+        if self.tx_sent > self.tx_max_sent as usize {
+            self.tx_max_sent = self.tx_sent as u32;
+        }
+        if is_last_close {
+            self.fin_sent = true;
+            self.state = if self.peer_fin_rcvd {
+                TCP_LAST_ACK
+            } else {
+                TCP_FIN_WAIT_1
+            };
+        }
+        Some(hdr_n)
+    }
+
+    /// Frame a pre-sealed TLS app record `rec_idx` by copying from `ct_slice` into `tx`
+    /// (SW-GSO / non-SG2 fallback path), advancing `tx_sent`.
+    /// Write the L2/L3/L4 header for a pre-sealed application record `(rec_idx, rec_n)`
+    /// into `tx` for the SW copy/GSO fallback (without copying payload bytes via `memcpy`),
+    /// returning `Some((hdr_len, in_rec, send_len))` and advancing `tx_sent`.
+    #[allow(clippy::manual_is_multiple_of)]
+    pub fn commit_presealed_app_record_copy(
+        &mut self,
+        rec_idx: usize,
+        rec_n: usize,
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        hw_offloads: u8,
+        hdr_buf: &mut [u8; 128],
+        tx_cap: usize,
+        meta_out: &mut TxMeta,
+    ) -> (r: Option<(usize, usize, usize)>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            r matches Some((hdr_n, in_rec, send_len)) ==> (
+                hdr_n <= 128
+                    && send_len <= MAX_TX_FRAME_LEN
+                    && hdr_n + send_len <= tx_cap
+                    && in_rec + send_len <= rec_n
+            ),
+    {
+        *meta_out = TxMeta::plain();
+        if !self.can_emit_tx() || !self.resp_ready {
+            return None;
+        }
+        if rec_n < 23 || rec_n > TLS_APP_RECORD_MAX_ENC {
+            return None;
+        }
+        let hs_len = if self.hs_len <= TLS_HS_CAP {
+            self.hs_len
+        } else {
+            TLS_HS_CAP
+        };
+        if self.tx_sent < hs_len || self.tx_sent >= self.tx_len {
+            return None;
+        }
+        let app_off = self.tx_sent - hs_len;
+        if app_off >= self.http_enc_len {
+            return None;
+        }
+        let in_rec = app_off % TLS_APP_RECORD_MAX_ENC;
+        if app_off / TLS_APP_RECORD_MAX_ENC != rec_idx || in_rec >= rec_n {
+            return None;
+        }
+        let eff_mss = self.effective_mss();
+        let max_send = self.compute_wnd_cap(false, TLS_APP_RECORD_MAX_ENC);
+        let avail = rec_n - in_rec;
+        let rem_tx = self.tx_len - self.tx_sent;
+        let limit = if rem_tx < max_send { rem_tx } else { max_send };
+        let send_len = if avail < limit { avail } else { limit };
+        let hdr_need: usize = if self.peer_is_ipv6 {
+            ETH_HDR_LEN + IPV6_HDR_LEN + TCP_MIN_HDR_LEN
+        } else {
+            ETH_HDR_LEN + IPV4_HDR_LEN + TCP_MIN_HDR_LEN
+        };
+        if send_len == 0
+            || hdr_buf.len() < hdr_need
+            || tx_cap < hdr_need
+            || send_len > tx_cap - hdr_need
+        {
+            return None;
+        }
+        if send_len > MAX_TX_FRAME_LEN - hdr_need {
+            return None;
+        }
+        let gso_size: u16 = if send_len > eff_mss {
+            eff_mss as u16
+        } else {
+            0u16
+        };
+        let seq = seq_add(self.tx_base_seq, self.tx_sent as u32);
+        let new_tx_sent = self.tx_sent + send_len;
+        let is_last_close = !self.resp_keep_alive && new_tx_sent >= self.tx_len;
+        let flags = if is_last_close {
+            TCP_FIN | TCP_PSH | TCP_ACK
+        } else {
+            TCP_PSH | TCP_ACK
+        };
+        let hdr_offloads = hw_offloads | TX_OFFLOAD_CSUM | TX_OFFLOAD_TSO4 | TX_OFFLOAD_TSO6;
+        let hdr_n = if self.peer_is_ipv6 {
+            write_tcp_ipv6_hdr_sg2(
+                hdr_buf,
+                &self.peer_mac,
+                my_mac,
+                &self.local_ip6,
+                &self.peer_ip6,
+                self.local_port,
+                self.peer_port,
+                seq,
+                self.rcv_nxt,
+                flags,
+                TCP_ADV_WND,
+                send_len,
+                gso_size,
+                hdr_offloads,
+                meta_out,
+            )
+        } else {
+            write_tcp_ipv4_hdr_sg2(
+                hdr_buf,
+                &self.peer_mac,
+                my_mac,
+                my_ip,
+                &self.peer_ip,
+                ip_id,
+                self.local_port,
+                self.peer_port,
+                seq,
+                self.rcv_nxt,
+                flags,
+                TCP_ADV_WND,
+                send_len,
+                gso_size,
+                hdr_offloads,
+                meta_out,
+            )
+        };
+        if hdr_n != hdr_need {
+            return None;
+        }
+        self.tx_sent = new_tx_sent;
+        if self.tx_sent > self.tx_max_sent as usize {
+            self.tx_max_sent = self.tx_sent as u32;
+        }
+        if is_last_close {
+            self.fin_sent = true;
+            self.state = if self.peer_fin_rcvd {
+                TCP_LAST_ACK
+            } else {
+                TCP_FIN_WAIT_1
+            };
+        }
+        Some((hdr_n, in_rec, send_len))
     }
 }
 

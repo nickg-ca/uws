@@ -7,10 +7,13 @@ use uws_x86_ct::symbolic::domain::{RegionDefault, RegionKind, RegionValInv, Regi
 
 use super::super::secrecy_policy::{secrecy_global_region_specs, secrecy_rdata_region_specs};
 use super::super::steady_state::{
-    BOOT_SEED_BASE, BOOT_SEED_LEN, BUFFERS_RX_BYTES, BUFFERS_TX_BYTES, CONTENT_REF_LEN,
-    CORE0_CTRL_READ_BASE, CORE0_CTRL_READ_LEN, CORE0_CTRL_WRITE_BASE, CORE0_CTRL_WRITE_LEN,
-    MMIO_ISR_LEN, MMIO_LAPIC_BASE, MMIO_LAPIC_LEN, MMIO_NOTIFY_LEN, NIC_STRUCT_LEN,
-    QUEUE_MEM_BYTES, StaticGlobalRegion, SteadyStatePlacement, find_content_blob_slice,
+    BOOT_SEED_BASE, BOOT_SEED_LEN, BUDDY_RX_CT_BASE, BUDDY_RX_CT_LEN, BUDDY_RX_PUB_BASE,
+    BUDDY_RX_PUB_LEN, BUDDY_RX_SEC_BASE, BUDDY_RX_SEC_LEN, BUDDY_TX_CT_BASE, BUDDY_TX_CT_LEN,
+    BUDDY_TX_PUB_BASE, BUDDY_TX_PUB_LEN, BUDDY_TX_SEC_BASE, BUDDY_TX_SEC_LEN, BUFFERS_RX_BYTES,
+    BUFFERS_TX_BYTES, CONTENT_REF_LEN, CORE0_CTRL_READ_BASE, CORE0_CTRL_READ_LEN,
+    CORE0_CTRL_WRITE_BASE, CORE0_CTRL_WRITE_LEN, MMIO_ISR_LEN, MMIO_LAPIC_BASE, MMIO_LAPIC_LEN,
+    MMIO_NOTIFY_LEN, NIC_STRUCT_LEN, QUEUE_MEM_BYTES, StaticGlobalRegion, SteadyStatePlacement,
+    find_content_blob_slice,
 };
 use uws_ct_dag::pe::PeSections;
 use uws_ct_explorer::contracts::layout::ContractSpecBuilder;
@@ -320,6 +323,70 @@ impl<'a> KernelContractEnv<'a> {
                 self.m3_mode,
                 false,
             );
+        }
+        for (base, len, kind, is_sink, is_dma, is_secret) in [
+            (
+                BUDDY_TX_PUB_BASE,
+                BUDDY_TX_PUB_LEN,
+                RegionKind::BufferRw,
+                true,
+                false,
+                false,
+            ),
+            (
+                BUDDY_TX_SEC_BASE,
+                BUDDY_TX_SEC_LEN,
+                RegionKind::BufferRw,
+                false,
+                false,
+                true,
+            ),
+            (
+                BUDDY_TX_CT_BASE,
+                BUDDY_TX_CT_LEN,
+                RegionKind::BufferRw,
+                true,
+                false,
+                false,
+            ),
+            (
+                BUDDY_RX_PUB_BASE,
+                BUDDY_RX_PUB_LEN,
+                RegionKind::StackArgRo,
+                false,
+                true,
+                false,
+            ),
+            (
+                BUDDY_RX_SEC_BASE,
+                BUDDY_RX_SEC_LEN,
+                RegionKind::StackArgRo,
+                false,
+                false,
+                true,
+            ),
+            (
+                BUDDY_RX_CT_BASE,
+                BUDDY_RX_CT_LEN,
+                RegionKind::StackArgRo,
+                false,
+                true,
+                false,
+            ),
+        ] {
+            if exclude_secrets && is_secret {
+                continue;
+            }
+            if trans.is_some_and(|s| s.contains(&base)) {
+                b.add_static_region(
+                    kind,
+                    base,
+                    len,
+                    self.buf_default(is_secret),
+                    self.m3_mode && is_sink,
+                    is_dma,
+                );
+            }
         }
 
         if needs_nic {
