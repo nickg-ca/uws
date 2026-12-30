@@ -37,7 +37,7 @@ pub const STEADY_STATE_NON_ISR_STACK_FLOOR: u64 =
     (STEADY_STATE_STACK_TOP - STEADY_STATE_STACK_BYTES) + 128;
 pub const QUEUE_MEM_BYTES: u64 = 131_072;
 pub const BUFFERS_RX_BYTES: u64 = 256 * 2048; // 524,288
-pub const BUFFERS_TX_BYTES: u64 = 64 * 16_384; // 1,048,576
+pub const BUFFERS_TX_BYTES: u64 = 128 * 16_384; // 2,097,152
 
 /// Total wall-clock budget for the M2 `run_network` steady-state certification
 /// (M1's per-entry budget `DEFAULT_PER_ENTRY_TIMEOUT_SECS` is unchanged).

@@ -12,12 +12,13 @@ use uws_net::{
     MAX_TX_FRAME_LEN, TCP_MIN_HDR_LEN, TX_OFFLOAD_CSUM, TX_OFFLOAD_TSO4, TX_OFFLOAD_TSO6, TxMeta,
     VIRTIO_BUF_CAPACITY, VIRTIO_MAX_HDR_LEN, VIRTIO_MAX_QUEUE_SIZE, VIRTIO_MIN_HDR_LEN,
     VIRTIO_NET_F_CSUM, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_HOST_TSO6, VIRTIO_NOTIFY_MAP_BYTES,
-    VIRTIO_NUM_RX_BUFFERS, VIRTIO_NUM_TX_BUFFERS, VIRTIO_QUEUE_MEM_BYTES, VIRTIO_RX_POOL_BYTES,
-    VIRTIO_TX_BUF_CAPACITY, VIRTIO_TX_POOL_BYTES, VerifiedVirtqDesc,
+    VIRTIO_NUM_RX_BUFFERS, VIRTIO_NUM_TX_BUFFERS, VIRTIO_QUEUE_MEM_BYTES, VIRTIO_RING_F_EVENT_IDX,
+    VIRTIO_RX_POOL_BYTES, VIRTIO_TX_BUF_CAPACITY, VIRTIO_TX_POOL_BYTES, VerifiedVirtqDesc,
     build_gso_segment_from_superframe, build_rx_desc_plan, build_tx_desc_plan_slot,
     compute_virtio_queue_offsets, negotiate_tx_offloads, validate_virtio_hdr_len,
     validate_virtio_modern_notify, validate_virtio_pci_mmio_cap, validate_virtio_queue_layout,
-    virtio_avail_ring_offsets, virtio_desc_byte_offset, virtio_used_ring_offsets,
+    virtio_avail_ring_offsets, virtio_avail_used_event_offset, virtio_desc_byte_offset,
+    virtio_need_event, virtio_used_avail_event_offset, virtio_used_ring_offsets,
     write_virtio_tx_hdr,
 };
 
@@ -90,7 +91,7 @@ static LEGACY_DUMMY_ISR: DummyNotifyPage = DummyNotifyPage([0; VIRTIO_NOTIFY_MAP
 const _: () = {
     use core::mem::{offset_of, size_of};
     assert!(size_of::<QueueMem>() == 131_072);
-    assert!(size_of::<PacketBuffers>() == 1_572_864);
+    assert!(size_of::<PacketBuffers>() == 2_621_440);
     assert!(offset_of!(PacketBuffers, rx) == 0);
     assert!(offset_of!(PacketBuffers, tx) == 524_288);
     assert!(size_of::<[u8; BUF_CAPACITY]>() == 2_048);
@@ -205,6 +206,28 @@ impl QueueState {
     }
 
     #[inline(always)]
+    fn write_used_event(&self, event_idx: u16) {
+        if !validate_virtio_queue_layout(self.size, self.avail_off, self.used_off, 1) {
+            return;
+        }
+        let off = virtio_avail_used_event_offset(self.size, self.avail_off, self.used_off);
+        let ptr = (self.base + off) as *mut u16;
+        // SAFETY: verified `off + 2 <= used_off <= VIRTIO_QUEUE_MEM_BYTES`, within `QueueMem`.
+        unsafe { write_volatile(ptr, event_idx) };
+    }
+
+    #[inline(always)]
+    fn read_avail_event(&self) -> Option<u16> {
+        if !validate_virtio_queue_layout(self.size, self.avail_off, self.used_off, 1) {
+            return None;
+        }
+        let off = virtio_used_avail_event_offset(self.size, self.avail_off, self.used_off);
+        let ptr = (self.base + off) as *const u16;
+        // SAFETY: verified `off + 2 <= VIRTIO_QUEUE_MEM_BYTES`, within `QueueMem`.
+        Some(unsafe { read_volatile(ptr) })
+    }
+
+    #[inline(always)]
     fn pop_used_prechecked(
         &mut self,
         q_base: usize,
@@ -241,7 +264,10 @@ pub struct VirtioNet {
     tx_in_flight: u8,
     rx_notify_pending: u8,
     tx_notify_pending: u8,
-    _pad_tail: [u8; 6],
+    event_idx_enabled: u8,
+    _pad_83: u8,
+    tx_last_notified: u16,
+    _pad_tail: [u8; 2],
     tx_in_use: [u8; NUM_TX_BUFFERS],
 }
 
@@ -263,7 +289,7 @@ const _: () = {
     assert!(offset_of!(QueueState, used_off) == 0x18);
     assert!(offset_of!(QueueState, last_used_idx) == 0x20);
     assert!(offset_of!(QueueState, next_avail_idx) == 0x22);
-    assert!(size_of::<VirtioNet>() == 0xc8);
+    assert!(size_of::<VirtioNet>() == 0x108);
     assert!(offset_of!(VirtioNet, transport) == 0x00);
     assert!(offset_of!(VirtioNet, hdr_len) == 0x20);
     assert!(offset_of!(VirtioNet, rxq) == 0x28);
@@ -273,6 +299,8 @@ const _: () = {
     assert!(offset_of!(VirtioNet, tx_in_flight) == 0x7f);
     assert!(offset_of!(VirtioNet, rx_notify_pending) == 0x80);
     assert!(offset_of!(VirtioNet, tx_notify_pending) == 0x81);
+    assert!(offset_of!(VirtioNet, event_idx_enabled) == 0x82);
+    assert!(offset_of!(VirtioNet, tx_last_notified) == 0x84);
     assert!(offset_of!(VirtioNet, tx_in_use) == 0x88);
 };
 
@@ -418,10 +446,14 @@ impl VirtioNet {
                 offload_feature_bits |= VIRTIO_NET_F_HOST_TSO6;
             }
         }
-        let guest_features =
-            dev_features & (VIRTIO_NET_F_MAC | VIRTIO_F_ANY_LAYOUT | offload_feature_bits);
+        let guest_features = dev_features
+            & (VIRTIO_NET_F_MAC
+                | VIRTIO_F_ANY_LAYOUT
+                | VIRTIO_RING_F_EVENT_IDX
+                | offload_feature_bits);
         outl(io_base + 0x04, guest_features);
         let chain_hdr = (guest_features & VIRTIO_F_ANY_LAYOUT) == 0;
+        let event_idx_enabled = ((guest_features & VIRTIO_RING_F_EVENT_IDX) != 0) as u8;
 
         let mut mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
         if (dev_features & VIRTIO_NET_F_MAC) != 0 {
@@ -510,7 +542,10 @@ impl VirtioNet {
             tx_in_flight: 0,
             rx_notify_pending: 0,
             tx_notify_pending: 0,
-            _pad_tail: [0; 6],
+            event_idx_enabled,
+            _pad_83: 0,
+            tx_last_notified: 0,
+            _pad_tail: [0; 2],
             tx_in_use: [0; NUM_TX_BUFFERS],
         };
         nic.ack_isr();
@@ -575,11 +610,10 @@ impl VirtioNet {
                 offload_feature_bits |= VIRTIO_NET_F_HOST_TSO6;
             }
         }
+        let guest_f0 = dev_f0 & (VIRTIO_NET_F_MAC | VIRTIO_RING_F_EVENT_IDX | offload_feature_bits);
+        let event_idx_enabled = ((guest_f0 & VIRTIO_RING_F_EVENT_IDX) != 0) as u8;
         mmio_write_u32(common + 0x08, 0);
-        mmio_write_u32(
-            common + 0x0c,
-            dev_f0 & (VIRTIO_NET_F_MAC | offload_feature_bits),
-        );
+        mmio_write_u32(common + 0x0c, guest_f0);
         mmio_write_u32(common + 0x08, 1);
         mmio_write_u32(common + 0x0c, VIRTIO_F_VERSION_1_HI);
 
@@ -674,7 +708,10 @@ impl VirtioNet {
             tx_in_flight: 0,
             rx_notify_pending: 0,
             tx_notify_pending: 0,
-            _pad_tail: [0; 6],
+            event_idx_enabled,
+            _pad_83: 0,
+            tx_last_notified: 0,
+            _pad_tail: [0; 2],
             tx_in_use: [0; NUM_TX_BUFFERS],
         };
         nic.ack_isr();
@@ -771,7 +808,26 @@ impl VirtioNet {
     pub fn flush_tx(&mut self) {
         if self.tx_notify_pending != 0 {
             self.tx_notify_pending = 0;
-            self.notify_queue(1);
+            let new_idx = self.txq.next_avail_idx;
+            let should_notify = if self.event_idx_enabled != 0 {
+                // `push_avail()` already executed `fence(Ordering::SeqCst)` after updating
+                // `avail.idx`; avoid emitting a second `lock or [rsp], 0` in zero-frame leaf
+                // `flush_tx()` (which would touch the saved return address slot under M2).
+                core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                crate::arch::lfence();
+                match self.txq.read_avail_event() {
+                    Some(avail_event) => {
+                        virtio_need_event(avail_event, new_idx, self.tx_last_notified)
+                    }
+                    None => true,
+                }
+            } else {
+                true
+            };
+            self.tx_last_notified = new_idx;
+            if should_notify {
+                self.notify_queue(1);
+            }
         }
     }
 
@@ -782,6 +838,10 @@ impl VirtioNet {
     pub fn idle_wait(&mut self) {
         self.flush_rx_notify();
         self.flush_tx();
+        if self.event_idx_enabled != 0 {
+            self.rxq.write_used_event(self.rxq.last_used_idx);
+            fence(Ordering::SeqCst);
+        }
         if self.rxq.has_used() {
             return;
         }
@@ -938,12 +998,62 @@ impl VirtioNet {
             if slot < tx_cap && self.tx_in_use[slot] == 0 {
                 return Some(slot);
             }
-            // Prevent LLVM from unrolling the 64-slot scan into nested blocks in `ct-explorer`.
+            // Prevent LLVM from unrolling the 128-slot scan into nested blocks in `ct-explorer`.
             unsafe {
                 core::arch::asm!("/* tx-slot */", options(nomem, nostack, preserves_flags));
             }
         }
         None
+    }
+
+    /// Count currently free TX buffer slots (`0..tx_ring_cap()`).
+    #[inline(never)]
+    pub fn free_tx_slots(&self) -> usize {
+        let tx_cap = self.tx_ring_cap();
+        let mut free = 0usize;
+        for k in 0..NUM_TX_BUFFERS {
+            if k >= tx_cap {
+                break;
+            }
+            if self.tx_in_use[k] == 0 {
+                free += 1;
+            }
+            // Prevent LLVM from unrolling the 128-slot scan into nested blocks in `ct-explorer`.
+            unsafe {
+                core::arch::asm!("/* tx-free */", options(nomem, nostack, preserves_flags));
+            }
+        }
+        free
+    }
+
+    /// Ensure at least `min_free` TX buffer slots are free, reclaiming completed descriptors
+    /// and flushing any deferred TX doorbell if needed. Returns `true` iff
+    /// `free_tx_slots() >= min_free`.
+    #[inline(never)]
+    pub fn ensure_free_tx_slots(&mut self, min_free: usize) -> bool {
+        let q_size = self.txq.size;
+        let q_avail = self.txq.avail_off;
+        let q_used = self.txq.used_off;
+        if !validate_virtio_queue_layout(q_size, q_avail, q_used, 2) {
+            return false;
+        }
+        let chain_hdr = !self.transport.is_modern && self.transport.chain_hdr;
+        let tx_cap = self.tx_ring_cap();
+        if tx_cap < min_free {
+            return false;
+        }
+        if self.free_tx_slots() >= min_free {
+            return true;
+        }
+        self.reclaim_tx_used(tx_cap, chain_hdr);
+        if self.free_tx_slots() >= min_free {
+            return true;
+        }
+        if self.tx_notify_pending != 0 {
+            self.flush_tx();
+        }
+        self.reclaim_tx_used(tx_cap, chain_hdr);
+        self.free_tx_slots() >= min_free
     }
 
     /// Acquire a free TX slot index (`0..NUM_TX_BUFFERS`), reclaiming used descriptors and
@@ -966,7 +1076,9 @@ impl VirtioNet {
         if let Some(s) = self.alloc_free_tx_slot(tx_cap) {
             return Some(s);
         }
-        self.flush_tx();
+        if self.tx_notify_pending != 0 {
+            self.flush_tx();
+        }
         for _ in 0..100_000u32 {
             self.reclaim_tx_used(tx_cap, chain_hdr);
             if let Some(s) = self.alloc_free_tx_slot(tx_cap) {
@@ -1128,6 +1240,9 @@ impl VirtioNet {
             };
             if let Some(out_len) = built_len {
                 self.submit_tx_slot(c, out_len, TxMeta::plain(), 0);
+                if (seg_idx & 15) == 15 {
+                    self.flush_tx();
+                }
             }
             payload_off += seg_len;
             if is_last {
@@ -1165,7 +1280,7 @@ impl VirtioNet {
         }
     }
 
-    /// Queue a single Ethernet frame into the 64-slot async TX ring without ringing
+    /// Queue a single Ethernet frame into the 128-slot async TX ring without ringing
     /// the doorbell unless the TX ring is full (auto-flush).
     #[inline(never)]
     pub fn send_queued(&mut self, frame: &[u8]) {

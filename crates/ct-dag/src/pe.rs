@@ -72,7 +72,7 @@ pub const STEADY_STATE_STACK_BYTES: u64 = 512 * 1024;
 /// `0x140000000..` and `MMIO_NOTIFY_BASE`).
 pub const STEADY_STATE_STACK_TOP: u64 = 0x0000_0000_8000_0000;
 pub const NIC_STRUCT_BASE: u64 = 0x0000_0000_7000_0000;
-pub const NIC_STRUCT_LEN: u64 = 200; // `size_of::<VirtioNet>()` = 0xc8
+pub const NIC_STRUCT_LEN: u64 = 264; // `size_of::<VirtioNet>()` = 0x108
 pub const CONTENT_REF_BASE: u64 = 0x0000_0000_7000_1000;
 pub const CONTENT_REF_LEN: u64 = 24; // `size_of::<Content<'static>>()` = 0x18 (`blob: &[u8]` + `count: usize`)
 pub const MMIO_NOTIFY_BASE: u64 = 0x1_6000_0000;

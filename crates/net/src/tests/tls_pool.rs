@@ -3575,8 +3575,8 @@ fn per_ip_incomplete_handshake_cap_prevents_pool_starvation_while_established_un
         let mut rx = [0u8; 1514];
         let mut tx = [0u8; 1514];
 
-        // 1. Single attacker IP completes 40 bare TCP 3WHS handshakes (no TLS bytes).
-        for p in 0u16..40 {
+        // 1. Single attacker IP completes 80 bare TCP 3WHS handshakes (no TLS bytes).
+        for p in 0u16..80 {
             let port = 40000 + p;
             let client_isn = 0x1000_0000u32 + p as u32 * 100;
             let syn_len = write_tcp_ipv4_frame(

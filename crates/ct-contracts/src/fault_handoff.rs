@@ -1831,7 +1831,7 @@ pub fn verify_post_ebs_stage_handoff(
     let frame_len = DEFAULT_HANDOFF_MAX_STACK_BYTES;
     let entry_rsp = frame_base + frame_len;
     let nic_arg_base = entry_rsp + 0x100;
-    let content_arg_base = entry_rsp + 0x200;
+    let content_arg_base = entry_rsp + 0x300;
 
     let (funcs, _irq_idx, indirect_branches) = certify_m2_general_bundle(
         pe,

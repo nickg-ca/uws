@@ -269,15 +269,15 @@ fn virtio_queue_offsets_and_pci_mmio_cap_validation() {
 #[test]
 fn virtio_tx_desc_plan_slot_multi_buffer_and_bounds() {
     let tx_pool = 0x1_4028_0000u64;
-    assert_eq!(VIRTIO_NUM_TX_BUFFERS, 64);
+    assert_eq!(VIRTIO_NUM_TX_BUFFERS, 128);
     assert_eq!(VIRTIO_TX_BUF_CAPACITY, 16_384);
-    assert_eq!(VIRTIO_TX_POOL_BYTES, 1_048_576);
+    assert_eq!(VIRTIO_TX_POOL_BYTES, 2_097_152);
 
-    // Non-chained TX across all 64 slots (including GSO super-frames up to 16,352 B).
+    // Non-chained TX across all 128 slots (including GSO super-frames up to 16,352 B).
     for buf_idx in 0..VIRTIO_NUM_TX_BUFFERS {
         let plan = build_tx_desc_plan_slot(
             tx_pool,
-            64,
+            128,
             VIRTIO_MAX_HDR_LEN,
             false,
             buf_idx,
@@ -296,12 +296,12 @@ fn virtio_tx_desc_plan_slot_multi_buffer_and_bounds() {
         assert_eq!(plan.d0.next, 0);
     }
 
-    // Chained TX across all 64 slots with every valid hdr_len.
+    // Chained TX across all 128 slots with every valid hdr_len.
     for hdr_len in VIRTIO_MIN_HDR_LEN..=VIRTIO_MAX_HDR_LEN {
         let frame_len = VIRTIO_TX_BUF_CAPACITY - hdr_len;
         for buf_idx in 0..VIRTIO_NUM_TX_BUFFERS {
             let plan =
-                build_tx_desc_plan_slot(tx_pool, 128, hdr_len, true, buf_idx, frame_len).unwrap();
+                build_tx_desc_plan_slot(tx_pool, 256, hdr_len, true, buf_idx, frame_len).unwrap();
             let slot_start = tx_pool + (buf_idx * VIRTIO_TX_BUF_CAPACITY) as u64;
             let init_end = slot_start + (hdr_len + frame_len) as u64;
             assert_eq!(plan.count, 2);
@@ -664,4 +664,36 @@ fn fold_checksum_uninverted_and_tcp_offload_sw_gso() {
         idx6 += 1;
     }
     assert_eq!(idx6, 3);
+}
+
+#[test]
+fn virtio_event_idx_offsets_and_wrapping() {
+    assert_eq!(VIRTIO_RING_F_EVENT_IDX, 1u32 << 29);
+
+    for &size in &[2usize, 16, 128, 256, 1024, VIRTIO_MAX_QUEUE_SIZE] {
+        let (avail_off, used_off) = compute_virtio_queue_offsets(size, 2).unwrap();
+        let used_event_off = virtio_avail_used_event_offset(size, avail_off, used_off);
+        let avail_event_off = virtio_used_avail_event_offset(size, avail_off, used_off);
+        assert_eq!(used_event_off, avail_off + 4 + 2 * size);
+        assert!(used_event_off + 2 <= used_off);
+        assert_eq!(avail_event_off, used_off + 4 + 8 * size);
+        assert!(avail_event_off >= avail_off + 6 + 2 * size);
+        assert!(avail_event_off + 2 <= VIRTIO_QUEUE_MEM_BYTES);
+    }
+
+    // Normal progression without wrapping.
+    assert!(virtio_need_event(0, 1, 0));
+    assert!(virtio_need_event(5, 6, 5));
+    assert!(virtio_need_event(5, 10, 0));
+    assert!(!virtio_need_event(5, 5, 0));
+    assert!(!virtio_need_event(5, 4, 0));
+    assert!(!virtio_need_event(5, 6, 6));
+    assert!(!virtio_need_event(10, 8, 5));
+
+    // Wraparound across u16::MAX -> 0.
+    assert!(virtio_need_event(0xFFFF, 0x0000, 0xFFFF));
+    assert!(virtio_need_event(0xFFFF, 0x0001, 0xFFFE));
+    assert!(virtio_need_event(0x0000, 0x0001, 0xFFFF));
+    assert!(!virtio_need_event(0xFFFF, 0xFFFF, 0xFFFC));
+    assert!(!virtio_need_event(0x0002, 0x0001, 0xFFFF));
 }

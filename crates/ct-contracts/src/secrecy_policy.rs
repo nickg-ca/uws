@@ -276,7 +276,7 @@ pub const M3_SINK_REGIONS: &[SinkRegionPolicy] = &[
         offset: BUFFERS_RX_BYTES,
         len: BUFFERS_TX_BYTES,
         is_dma: false,
-        notes: "TX packet staging buffer pool (64 x 16384 B, DMA-read by NIC TX descriptors)",
+        notes: "TX packet staging buffer pool (128 x 16384 B, DMA-read by NIC TX descriptors)",
     },
     SinkRegionPolicy {
         contract_ref: "§4.1",
@@ -3003,7 +3003,7 @@ pub const BOOT_HANDOFF_GLOBALS: &[BootHandoffGlobalPolicy] = &[
     BootHandoffGlobalPolicy {
         symbol_name: "BUFFERS",
         class: BootGlobalHandoffClass::DmaRxScrubbedOnPopAndTxSink,
-        justification: "BUFFERS.rx (256 x 2048 B) is bulk-scrubbed once in scrub_live_tls_slots_before_serve prior to serve_loop (unconsumed late DMA packets are modeled is_dma=true/PubUnknown in M3); BUFFERS.tx (64 x 16384 B) is an M3 sink (is_sink=true) carrying only public or TLS-encrypted frames.",
+        justification: "BUFFERS.rx (256 x 2048 B) is bulk-scrubbed once in scrub_live_tls_slots_before_serve prior to serve_loop (unconsumed late DMA packets are modeled is_dma=true/PubUnknown in M3); BUFFERS.tx (128 x 16384 B) is an M3 sink (is_sink=true) carrying only public or TLS-encrypted frames.",
     },
     BootHandoffGlobalPolicy {
         symbol_name: "RX_QUEUE_MEM",

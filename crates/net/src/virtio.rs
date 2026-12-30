@@ -24,11 +24,14 @@ pub const VIRTIO_MAX_HDR_LEN: usize = 12;
 pub const VIRTIO_NUM_RX_BUFFERS: usize = 256;
 pub const VIRTIO_BUF_CAPACITY: usize = 2048;
 pub const VIRTIO_RX_POOL_BYTES: usize = VIRTIO_NUM_RX_BUFFERS * VIRTIO_BUF_CAPACITY;
-pub const VIRTIO_NUM_TX_BUFFERS: usize = 64;
+pub const VIRTIO_NUM_TX_BUFFERS: usize = 128;
 pub const VIRTIO_TX_BUF_CAPACITY: usize = 16_384;
 pub const VIRTIO_TX_POOL_BYTES: usize = VIRTIO_NUM_TX_BUFFERS * VIRTIO_TX_BUF_CAPACITY;
 pub const VRING_DESC_F_NEXT: u16 = 1;
 pub const VRING_DESC_F_WRITE: u16 = 2;
+
+// Virtio ring feature bits (Virtio 1.2 §6).
+pub const VIRTIO_RING_F_EVENT_IDX: u32 = 1u32 << 29;
 
 // Virtio-net TX offload feature bits (Virtio 1.0 §5.1.3; deprecated bit 6 `GSO` intentionally ignored).
 pub const VIRTIO_NET_F_CSUM: u32 = 1u32 << 0;
@@ -438,6 +441,43 @@ pub fn virtio_used_ring_offsets(
 {
     let slot = ring_slot(last_used_idx, size);
     (used_off + 2, used_off + 4 + slot * 8)
+}
+
+/// Verified byte offset of the `used_event` trailer inside the avail ring (`VIRTIO_RING_F_EVENT_IDX`).
+#[inline]
+#[allow(unused_variables)]
+pub fn virtio_avail_used_event_offset(size: usize, avail_off: usize, used_off: usize) -> (off: usize)
+    requires
+        spec_virtio_queue_layout_valid(size, avail_off, used_off, 1),
+    ensures
+        off == avail_off + 4 + 2 * size,
+        off + 2 <= used_off,
+        used_off <= VIRTIO_QUEUE_MEM_BYTES,
+{
+    avail_off + 4 + 2 * size
+}
+
+/// Verified byte offset of the `avail_event` trailer inside the used ring (`VIRTIO_RING_F_EVENT_IDX`).
+#[inline]
+#[allow(unused_variables)]
+pub fn virtio_used_avail_event_offset(size: usize, avail_off: usize, used_off: usize) -> (off: usize)
+    requires
+        spec_virtio_queue_layout_valid(size, avail_off, used_off, 1),
+    ensures
+        off == used_off + 4 + 8 * size,
+        off >= avail_off + 6 + 2 * size,
+        off + 2 <= VIRTIO_QUEUE_MEM_BYTES,
+{
+    used_off + 4 + 8 * size
+}
+
+/// Virtio 1.2 §2.7.7.2 `vring_need_event(event_idx, new_idx, old_idx)` check.
+#[inline]
+pub fn virtio_need_event(event_idx: u16, new_idx: u16, old_idx: u16) -> (need: bool)
+    ensures
+        need <==> (new_idx.wrapping_sub(event_idx).wrapping_sub(1u16) < new_idx.wrapping_sub(old_idx)),
+{
+    new_idx.wrapping_sub(event_idx).wrapping_sub(1u16) < new_idx.wrapping_sub(old_idx)
 }
 
 /// Build a verified RX descriptor plan (`H-VIRTIO-DESC`).

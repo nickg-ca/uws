@@ -389,6 +389,42 @@ fn drain_rx_boot(
     got_any
 }
 
+const MIN_TX_SLOTS_FOR_OP: usize = 16;
+
+#[inline(never)]
+fn drain_tx_after_rx(
+    nic: &mut VirtioNet,
+    net: &mut NetState,
+    content: &Content<'static>,
+    mut staged_since_flush: usize,
+) {
+    for _ in 0..32usize {
+        if !nic.ensure_free_tx_slots(MIN_TX_SLOTS_FOR_OP) {
+            break;
+        }
+        let Some(slot) = nic.acquire_tx_slot() else {
+            break;
+        };
+        // SAFETY: `slot` is free from `acquire_tx_slot()`; `poll_tcp_tx` writes only public
+        // headers or post-`RP-1` TLS ciphertext into the `BUFFERS.tx` sink.
+        let tx_slice = unsafe { nic.tx_slot_payload_mut(slot) };
+        let Some(n) = net.poll_tcp_tx(content, tx_slice) else {
+            break;
+        };
+        if n <= tx_slice.len() {
+            let meta = net.last_tx_meta;
+            nic.commit_tx_slot(slot, n, meta);
+            staged_since_flush += 1;
+            if staged_since_flush >= 16 {
+                nic.flush_tx();
+                staged_since_flush = 0;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
 #[inline(never)]
 fn drain_rx_and_tx(
     nic: &mut VirtioNet,
@@ -397,8 +433,12 @@ fn drain_rx_and_tx(
     tls_cfg: &mut TlsServerConfig,
 ) -> u64 {
     let mut got_any: u64 = 0;
+    let mut staged_since_flush: usize = 0;
     let mut rx_buf = [0u8; uws_net::VIRTIO_BUF_CAPACITY];
     for _ in 0..64usize {
+        if !nic.ensure_free_tx_slots(MIN_TX_SLOTS_FOR_OP) {
+            break;
+        }
         let (had, frame_len) = nic.pop_rx_frame(&mut rx_buf);
         if had == 0 {
             break;
@@ -418,12 +458,23 @@ fn drain_rx_and_tx(
                 {
                     let meta = net.last_tx_meta;
                     nic.commit_tx_slot(slot, n, meta);
+                    staged_since_flush += 1;
+                    if staged_since_flush >= 16 {
+                        nic.flush_tx();
+                        staged_since_flush = 0;
+                    }
                 }
             }
             crate::arch::zeroize_bytes(&mut rx_buf[..frame_len]);
         }
         rotate_tls_ephemeral_if_needed(&net.mac, net, tls_cfg);
-        while let Some(slot) = nic.acquire_tx_slot() {
+        for _ in 0..4usize {
+            if !nic.ensure_free_tx_slots(MIN_TX_SLOTS_FOR_OP) {
+                break;
+            }
+            let Some(slot) = nic.acquire_tx_slot() else {
+                break;
+            };
             // SAFETY: `slot` is free from `acquire_tx_slot()`; `poll_tcp_tx` writes only public
             // headers or post-`RP-1` TLS ciphertext into the `BUFFERS.tx` sink.
             let tx_slice = unsafe { nic.tx_slot_payload_mut(slot) };
@@ -433,11 +484,17 @@ fn drain_rx_and_tx(
             if n <= tx_slice.len() {
                 let meta = net.last_tx_meta;
                 nic.commit_tx_slot(slot, n, meta);
+                staged_since_flush += 1;
+                if staged_since_flush >= 16 {
+                    nic.flush_tx();
+                    staged_since_flush = 0;
+                }
             } else {
                 break;
             }
         }
     }
+    drain_tx_after_rx(nic, net, content, staged_since_flush);
     nic.flush_tx();
     nic.flush_rx_notify();
     got_any

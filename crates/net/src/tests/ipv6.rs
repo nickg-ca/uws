@@ -508,8 +508,8 @@ fn test_syn_cookie_v6_and_pool_isolation() {
             );
         }
 
-        // Family isolation + /64 fair-share handshake limit (16 slots)
-        for i in 0..16usize {
+        // Family isolation + /64 fair-share handshake limit (`MAX_HANDSHAKE_SLOTS_PER_IP` slots)
+        for i in 0..MAX_HANDSHAKE_SLOTS_PER_IP {
             let mut peer = PEER_GUA;
             peer[15] = i as u8;
             net.tls[i].state = TCP_ESTABLISHED;
@@ -519,10 +519,13 @@ fn test_syn_cookie_v6_and_pool_isolation() {
             net.tls[i].cycle_age_ticks = (i as u16) + 1;
         }
         net.rebuild_conn_meta();
-        // New peer in same /64 MUST evict oldest incomplete handshake (slot 15)
+        // New peer in same /64 MUST evict oldest incomplete handshake (slot MAX_HANDSHAKE_SLOTS_PER_IP - 1)
         let mut peer_new = PEER_GUA;
         peer_new[15] = 0xfe;
-        assert_eq!(net.find_allocatable_tls_slot_for_ip6(&peer_new), Some(15));
+        assert_eq!(
+            net.find_allocatable_tls_slot_for_ip6(&peer_new),
+            Some(MAX_HANDSHAKE_SLOTS_PER_IP - 1)
+        );
 
         // IPv4 lookup MUST NOT match IPv6 slots
         assert_eq!(

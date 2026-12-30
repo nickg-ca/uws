@@ -365,7 +365,7 @@ fn build_conn_meta(c: &TlsTcpConn) -> (m: ConnMeta)
 /// source IP may occupy before new SYN-cookie completions recycle that IP's own oldest slot.
 /// Established `app_established` keep-alive connections remain uncapped per IP so shared
 /// CDN edge POP IPs can use up to all 128 slots.
-pub const MAX_HANDSHAKE_SLOTS_PER_IP: usize = 16;
+pub const MAX_HANDSHAKE_SLOTS_PER_IP: usize = 64;
 
 /// Soft per-`/32` active-slot fair-share threshold when all 128 TLS slots are actively busy
 /// under multi-IP load. A single CDN edge POP IP can still occupy all 128 slots when uncontested.
@@ -1319,7 +1319,7 @@ impl NetState {
             }
             i += 1;
         }
-        if peer_count >= MAX_HANDSHAKE_SLOTS_PER_IP && peer_oldest_idx < TLS_POOL_SIZE {
+        if peer_count >= MAX_FAIR_SHARE_SLOTS_PER_IP && peer_oldest_idx < TLS_POOL_SIZE {
             return Some(peer_oldest_idx);
         }
 
