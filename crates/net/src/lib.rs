@@ -68,20 +68,29 @@ pub use wire::{
 pub use virtio::{
     TX_META_GSO, TX_META_IS_IPV6, TX_META_NEEDS_CSUM, TX_OFFLOAD_CSUM, TX_OFFLOAD_TSO4,
     TX_OFFLOAD_TSO6, TxMeta, VIRTIO_BUF_CAPACITY, VIRTIO_MAX_AVAIL_OFF, VIRTIO_MAX_HDR_LEN,
-    VIRTIO_MAX_NOTIFY_MULT, VIRTIO_MAX_QUEUE_SIZE, VIRTIO_MAX_USED_OFF, VIRTIO_MIN_HDR_LEN,
-    VIRTIO_NET_F_CSUM, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_HOST_TSO6, VIRTIO_NET_HDR_F_NEEDS_CSUM,
-    VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_TCPV6,
-    VIRTIO_NOTIFY_MAP_BYTES, VIRTIO_NUM_RX_BUFFERS, VIRTIO_NUM_TX_BUFFERS, VIRTIO_QUEUE_MEM_BYTES,
-    VIRTIO_RING_F_EVENT_IDX, VIRTIO_RX_POOL_BYTES, VIRTIO_TX_BUF_CAPACITY, VIRTIO_TX_POOL_BYTES,
-    VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VerifiedDescPlan, VerifiedVirtqDesc, build_rx_desc_plan,
+    VIRTIO_MAX_NOTIFY_MULT, VIRTIO_MAX_NOTIFY_MULT_MQ, VIRTIO_MAX_QUEUE_PAIRS,
+    VIRTIO_MAX_QUEUE_SIZE, VIRTIO_MAX_USED_OFF, VIRTIO_MIN_HDR_LEN, VIRTIO_MSI_NO_VECTOR,
+    VIRTIO_MSIX_MAX_TABLE_SIZE, VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET,
+    VIRTIO_NET_ERR, VIRTIO_NET_F_CSUM, VIRTIO_NET_F_CTRL_VQ, VIRTIO_NET_F_HOST_TSO4,
+    VIRTIO_NET_F_HOST_TSO6, VIRTIO_NET_F_MQ, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_NONE,
+    VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_OK, VIRTIO_NOTIFY_MAP_BYTES,
+    VIRTIO_NUM_RX_BUFFERS, VIRTIO_NUM_TX_BUFFERS, VIRTIO_QUEUE_MEM_BYTES, VIRTIO_RING_F_EVENT_IDX,
+    VIRTIO_RX_POOL_BYTES, VIRTIO_TX_BUF_CAPACITY, VIRTIO_TX_POOL_BYTES, VRING_DESC_F_NEXT,
+    VRING_DESC_F_WRITE, VerifiedDescPlan, VerifiedVirtqDesc, build_rx_desc_plan,
     build_tx_desc_plan, build_tx_desc_plan_slot, compute_virtio_queue_offsets,
-    negotiate_tx_offloads, ring_slot, validate_virtio_hdr_len, validate_virtio_modern_notify,
-    validate_virtio_pci_mmio_cap, validate_virtio_queue_layout, virtio_avail_ring_offsets,
-    virtio_avail_used_event_offset, virtio_desc_byte_offset, virtio_need_event,
-    virtio_used_avail_event_offset, virtio_used_ring_offsets, write_virtio_tx_hdr,
+    msix_table_entry_offset, negotiate_tx_offloads, ring_slot, validate_pci_msix_cap,
+    validate_virtio_hdr_len, validate_virtio_modern_notify, validate_virtio_pci_mmio_cap,
+    validate_virtio_pci_notify_cap_mq, validate_virtio_queue_layout, virtio_avail_ring_offsets,
+    virtio_avail_used_event_offset, virtio_desc_byte_offset, virtio_legacy_dev_cfg_offset,
+    virtio_modern_notify_page_and_offset, virtio_need_event, virtio_net_ctrlq_idx,
+    virtio_net_pair_queue_indices, virtio_used_avail_event_offset, virtio_used_ring_offsets,
+    write_virtio_tx_hdr,
 };
 #[cfg(verus_only)]
-pub use virtio::{spec_clamp_mmio_len, spec_virtio_queue_layout_valid, virtio_notify_limit};
+pub use virtio::{
+    spec_clamp_mmio_len, spec_pci_msix_cap_valid, spec_virtio_queue_layout_valid,
+    virtio_notify_limit,
+};
 
 pub use ipv6::{
     DHCPV6_DUID_LL_LEN, DHCPV6_IAID, DHCPV6_REQUEST_FRAME_MAX_LEN, DHCPV6_SOLICIT_FRAME_LEN,

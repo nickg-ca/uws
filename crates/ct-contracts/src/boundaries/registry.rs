@@ -7,10 +7,10 @@ use uws_x86_ct::symbolic::domain::{RegionDefault, RegionKind, RegionValInv, Regi
 
 use super::super::secrecy_policy::{secrecy_global_region_specs, secrecy_rdata_region_specs};
 use super::super::steady_state::{
-    BOOT_SEED_BASE, BOOT_SEED_LEN, CONTENT_REF_LEN, CORE0_CTRL_READ_BASE, CORE0_CTRL_READ_LEN,
-    CORE0_CTRL_WRITE_BASE, CORE0_CTRL_WRITE_LEN, MMIO_ISR_LEN, MMIO_LAPIC_BASE, MMIO_LAPIC_LEN,
-    MMIO_NOTIFY_LEN, NIC_STRUCT_LEN, QUEUE_MEM_BYTES, StaticGlobalRegion, SteadyStatePlacement,
-    find_content_blob_slice,
+    BOOT_SEED_BASE, BOOT_SEED_LEN, BUFFERS_RX_BYTES, BUFFERS_TX_BYTES, CONTENT_REF_LEN,
+    CORE0_CTRL_READ_BASE, CORE0_CTRL_READ_LEN, CORE0_CTRL_WRITE_BASE, CORE0_CTRL_WRITE_LEN,
+    MMIO_ISR_LEN, MMIO_LAPIC_BASE, MMIO_LAPIC_LEN, MMIO_NOTIFY_LEN, NIC_STRUCT_LEN,
+    QUEUE_MEM_BYTES, StaticGlobalRegion, SteadyStatePlacement, find_content_blob_slice,
 };
 use uws_ct_dag::pe::PeSections;
 use uws_ct_explorer::contracts::layout::ContractSpecBuilder;
@@ -339,21 +339,21 @@ impl<'a> KernelContractEnv<'a> {
                 false,
                 false,
             );
-            // Partition `VirtioNet` (`[placement.nic_base, +0x90)`) into immutable `StackArgRo`
+            // Partition `VirtioNet` (`[placement.nic_base, +0x178)`) into immutable `StackArgRo`
             // descriptor/pointer regions and mutable `BufferRw` ring-index regions so every
             // `PtrInRegion` invariant lives on a read-only region and composes across all calls
             // under frozen `crates/x86-ct::cert::check_call_region_invs_exec`!
             let nic_ro_hdr = b.add_static_region(
                 RegionKind::StackArgRo,
                 self.placement.nic_base,
-                0x48,
+                0x58,
                 RegionDefault::PubUnknown,
                 false,
                 false,
             );
             let _nic_rw_rxq = b.add_static_region(
                 RegionKind::BufferRw,
-                self.placement.nic_base + 0x48,
+                self.placement.nic_base + 0x58,
                 0x08,
                 RegionDefault::PubUnknown,
                 false,
@@ -361,7 +361,7 @@ impl<'a> KernelContractEnv<'a> {
             );
             let nic_ro_txq = b.add_static_region(
                 RegionKind::StackArgRo,
-                self.placement.nic_base + 0x50,
+                self.placement.nic_base + 0x60,
                 0x20,
                 RegionDefault::PubUnknown,
                 false,
@@ -369,8 +369,8 @@ impl<'a> KernelContractEnv<'a> {
             );
             let _nic_rw_txq = b.add_static_region(
                 RegionKind::BufferRw,
-                self.placement.nic_base + 0x70,
-                NIC_STRUCT_LEN - 0x70,
+                self.placement.nic_base + 0x80,
+                NIC_STRUCT_LEN - 0x80,
                 RegionDefault::PubUnknown,
                 false,
                 false,
@@ -401,7 +401,9 @@ impl<'a> KernelContractEnv<'a> {
                     },
                 }
             };
-            b.add_region_inv(mk_wr(nic_ro_hdr, 0x08, Width::W32, 0, 16));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x04, Width::W16, 0, 4094));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x06, Width::W16, 0, 4094));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x08, Width::W32, 0, 4096));
             b.add_region_inv(mk_wr(nic_ro_hdr, 0x0e, Width::W16, 0, 4095));
             b.add_region_inv(mk_ptr(
                 nic_ro_hdr,
@@ -417,16 +419,30 @@ impl<'a> KernelContractEnv<'a> {
                 MMIO_ISR_LEN,
                 mmio_isr_rem_c,
             ));
-            b.add_region_inv(mk_wr(nic_ro_hdr, 0x20, Width::W64, 10, 12));
+            b.add_region_inv(mk_wr(
+                nic_ro_hdr,
+                0x20,
+                Width::W64,
+                0,
+                u64::MAX - BUFFERS_RX_BYTES,
+            ));
+            b.add_region_inv(mk_wr(
+                nic_ro_hdr,
+                0x28,
+                Width::W64,
+                0,
+                u64::MAX - BUFFERS_TX_BYTES,
+            ));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x30, Width::W64, 10, 12));
             if let Some(rxq) = rxq_ridx {
-                b.add_region_inv(mk_ptr(nic_ro_hdr, 0x28, rxq, QUEUE_MEM_BYTES, q_rem_c));
+                b.add_region_inv(mk_ptr(nic_ro_hdr, 0x38, rxq, QUEUE_MEM_BYTES, q_rem_c));
             }
-            b.add_region_inv(mk_wr(nic_ro_hdr, 0x30, Width::W64, 1, 4096));
-            b.add_region_inv(mk_wr(nic_ro_hdr, 0x30, Width::W32, 1, 4096));
-            b.add_region_inv(mk_wr(nic_ro_hdr, 0x38, Width::W64, 0, 65536));
-            b.add_region_inv(mk_wr(nic_ro_hdr, 0x38, Width::W32, 0, 65536));
-            b.add_region_inv(mk_wr(nic_ro_hdr, 0x40, Width::W64, 0, 81920));
-            b.add_region_inv(mk_wr(nic_ro_hdr, 0x40, Width::W32, 0, 81920));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x40, Width::W64, 1, 4096));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x40, Width::W32, 1, 4096));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x48, Width::W64, 0, 65536));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x48, Width::W32, 0, 65536));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x50, Width::W64, 0, 81920));
+            b.add_region_inv(mk_wr(nic_ro_hdr, 0x50, Width::W32, 0, 81920));
             if let Some(txq) = txq_ridx {
                 b.add_region_inv(mk_ptr(nic_ro_txq, 0x00, txq, QUEUE_MEM_BYTES, q_rem_c));
             }

@@ -697,3 +697,123 @@ fn virtio_event_idx_offsets_and_wrapping() {
     assert!(!virtio_need_event(0xFFFF, 0xFFFF, 0xFFFC));
     assert!(!virtio_need_event(0x0002, 0x0001, 0xFFFF));
 }
+
+#[test]
+fn pci_msix_cap_validation_and_entry_offsets() {
+    // Valid minimal (1 vector) and maximal (2048 vectors) caps.
+    assert!(validate_pci_msix_cap(1, 1, 0, 4096, 1, 0x800, 4096));
+    assert!(validate_pci_msix_cap(3, 1, 0, 4096, 1, 0x800, 4096));
+    assert!(validate_pci_msix_cap(65, 4, 0, 4096, 4, 0x800, 4096));
+    assert!(validate_pci_msix_cap(
+        VIRTIO_MSIX_MAX_TABLE_SIZE,
+        5,
+        0x1000,
+        0x1000 + 2048 * 16,
+        0,
+        0,
+        256
+    ));
+
+    // Reject table_size out of 1..=2048.
+    assert!(!validate_pci_msix_cap(0, 1, 0, 4096, 1, 0x800, 4096));
+    assert!(!validate_pci_msix_cap(2049, 1, 0, 65536, 1, 0x8000, 65536));
+
+    // Reject invalid BIR (> 5).
+    assert!(!validate_pci_msix_cap(4, 6, 0, 4096, 1, 0x800, 4096));
+    assert!(!validate_pci_msix_cap(4, 1, 0, 4096, 6, 0x800, 4096));
+
+    // Reject unaligned offsets.
+    assert!(!validate_pci_msix_cap(4, 1, 4, 4096, 1, 0x800, 4096));
+    assert!(!validate_pci_msix_cap(4, 1, 0, 4096, 1, 0x804, 4096));
+
+    // Reject table or PBA overflowing their BAR size.
+    assert!(!validate_pci_msix_cap(4, 1, 0, 63, 1, 0, 4096));
+    assert!(validate_pci_msix_cap(4, 1, 0, 64, 1, 0, 8));
+    assert!(!validate_pci_msix_cap(4, 1, 0, 64, 1, 0, 7));
+    // 65 vectors needs 2 qwords = 16 bytes for PBA.
+    assert!(validate_pci_msix_cap(65, 1, 0, 65 * 16, 2, 0, 16));
+    assert!(!validate_pci_msix_cap(65, 1, 0, 65 * 16, 2, 0, 15));
+
+    // Safe entry offset arithmetic.
+    assert_eq!(msix_table_entry_offset(0x100, 3, 0), Some(0x100));
+    assert_eq!(msix_table_entry_offset(0x100, 3, 2), Some(0x120));
+    assert_eq!(msix_table_entry_offset(0x100, 3, 3), None);
+    assert_eq!(msix_table_entry_offset(0x104, 3, 0), None);
+    assert_eq!(msix_table_entry_offset(0, 0, 0), None);
+    assert_eq!(msix_table_entry_offset(0, 2049, 0), None);
+    assert_eq!(
+        msix_table_entry_offset(0x1000, VIRTIO_MSIX_MAX_TABLE_SIZE, 2047),
+        Some(0x1000 + 2047 * 16)
+    );
+}
+
+#[test]
+fn virtio_mq_ctrlq_legacy_cfg_and_notify_page_split() {
+    // Virtio 1.2 §5.1.6.5.5: ctrlq_idx uses max_virtqueue_pairs when MQ is negotiated.
+    for &pairs in &[1u16, 2, 4, 8, 64, 100] {
+        assert_eq!(virtio_net_ctrlq_idx(false, pairs), 2);
+        assert_eq!(virtio_net_ctrlq_idx(true, pairs), 2 * pairs);
+    }
+    assert_eq!(virtio_net_pair_queue_indices(0), (0, 1));
+    assert_eq!(virtio_net_pair_queue_indices(1), (2, 3));
+    assert_eq!(virtio_net_pair_queue_indices(63), (126, 127));
+
+    // Legacy 0.9.5 device config shift with/without MSI-X.
+    assert_eq!(virtio_legacy_dev_cfg_offset(false), 0x14);
+    assert_eq!(virtio_legacy_dev_cfg_offset(false) + 0x08, 0x1c);
+    assert_eq!(virtio_legacy_dev_cfg_offset(true), 0x18);
+    assert_eq!(virtio_legacy_dev_cfg_offset(true) + 0x08, 0x20);
+
+    // Modern notify capability with mult = 4096 (cloud hypervisor with 129+ queues).
+    let notify_bar = 0xfebd_0000u64;
+    let cap_len = 129u32 * 4096u32;
+    assert_eq!(
+        validate_virtio_pci_notify_cap_mq(20, notify_bar, 0, cap_len, 4096),
+        Some((notify_bar, cap_len))
+    );
+    assert_eq!(
+        validate_virtio_pci_notify_cap_mq(20, notify_bar, 0, cap_len, 4098),
+        None
+    );
+    assert_eq!(
+        validate_virtio_pci_notify_cap_mq(20, notify_bar, 0, cap_len, 3),
+        None
+    );
+    assert_eq!(
+        validate_virtio_pci_notify_cap_mq(19, notify_bar, 0, cap_len, 4096),
+        None
+    );
+
+    // Queue 0, 1, and 128 (ctrlq for 64 pairs) with mult = 4096.
+    assert_eq!(
+        virtio_modern_notify_page_and_offset(notify_bar, 0, 4096, cap_len),
+        Some((notify_bar, 0))
+    );
+    assert_eq!(
+        virtio_modern_notify_page_and_offset(notify_bar, 1, 4096, cap_len),
+        Some((notify_bar + 4096, 0))
+    );
+    assert_eq!(
+        virtio_modern_notify_page_and_offset(notify_bar, 128, 4096, cap_len),
+        Some((notify_bar + 128 * 4096, 0))
+    );
+    assert_eq!(
+        virtio_modern_notify_page_and_offset(notify_bar, 129, 4096, cap_len),
+        None
+    );
+
+    // QEMU-style mult = 4 (shared page).
+    assert_eq!(
+        virtio_modern_notify_page_and_offset(notify_bar, 0, 4, 4096),
+        Some((notify_bar, 0))
+    );
+    assert_eq!(
+        virtio_modern_notify_page_and_offset(notify_bar, 1, 4, 4096),
+        Some((notify_bar, 4))
+    );
+    // Crossing a 4 KiB page boundary rejected.
+    assert_eq!(
+        virtio_modern_notify_page_and_offset(notify_bar, 2047, 2, 8192),
+        Some((notify_bar, 4094))
+    );
+}

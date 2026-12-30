@@ -1146,11 +1146,11 @@ pub fn build_steady_state_layout(
     });
 
     // `nic: &mut VirtioNet` (`RCX`) partitioned into immutable descriptor/pointer `StackArgRo`
-    // regions (`[+0x00..+0x48)` and `[+0x50..+0x70)`) and mutable ring-index `BufferRw` regions
-    // (`[+0x48..+0x50)` and `[+0x70..+0x90)`) so `PtrInRegion` invariants compose across calls.
+    // regions (`[+0x00..+0x58)` and `[+0x60..+0x80)`) and mutable ring-index `BufferRw` regions
+    // (`[+0x58..+0x60)` and `[+0x80..+0x178)`) so `PtrInRegion` invariants compose across calls.
     let nic_ro_hdr = regions.len() as u8;
     let nic_b0 = dag.const_u64(placement.nic_base);
-    let nic_l0 = dag.const_u64(0x48);
+    let nic_l0 = dag.const_u64(0x58);
     regions.push(MemRegionSpec {
         kind: RegionKind::StackArgRo,
         base_node: nic_b0,
@@ -1159,7 +1159,7 @@ pub fn build_steady_state_layout(
         is_sink: false,
         is_dma: false,
     });
-    let nic_b1 = dag.const_u64(placement.nic_base + 0x48);
+    let nic_b1 = dag.const_u64(placement.nic_base + 0x58);
     let nic_l1 = dag.const_u64(0x08);
     regions.push(MemRegionSpec {
         kind: RegionKind::BufferRw,
@@ -1170,7 +1170,7 @@ pub fn build_steady_state_layout(
         is_dma: false,
     });
     let nic_ro_txq = regions.len() as u8;
-    let nic_b2 = dag.const_u64(placement.nic_base + 0x50);
+    let nic_b2 = dag.const_u64(placement.nic_base + 0x60);
     let nic_l2 = dag.const_u64(0x20);
     regions.push(MemRegionSpec {
         kind: RegionKind::StackArgRo,
@@ -1180,8 +1180,8 @@ pub fn build_steady_state_layout(
         is_sink: false,
         is_dma: false,
     });
-    let nic_b3 = dag.const_u64(placement.nic_base + 0x70);
-    let nic_l3 = dag.const_u64(NIC_STRUCT_LEN - 0x70);
+    let nic_b3 = dag.const_u64(placement.nic_base + 0x80);
+    let nic_l3 = dag.const_u64(NIC_STRUCT_LEN - 0x80);
     regions.push(MemRegionSpec {
         kind: RegionKind::BufferRw,
         base_node: nic_b3,
@@ -1246,7 +1246,9 @@ pub fn build_steady_state_layout(
             }
         };
     let region_invs = vec![
-        mk_wr(nic_ro_hdr, 0x08, Width::W32, 0, 16), // `notify_mult <= 16`
+        mk_wr(nic_ro_hdr, 0x04, Width::W16, 0, 4094), // `rx_notify_off <= 4094` (page 0)
+        mk_wr(nic_ro_hdr, 0x06, Width::W16, 0, 4094), // `tx_notify_off <= 4094` (page 1)
+        mk_wr(nic_ro_hdr, 0x08, Width::W32, 0, 4096), // `notify_mult <= 4096`
         mk_wr(nic_ro_hdr, 0x0e, Width::W16, 0, 4095), // `isr_off < 4096`
         mk_ptr(nic_ro_hdr, 0x10, mmio_ridx, MMIO_NOTIFY_LEN, mmio_rem_c), // `notify_base`
         mk_ptr(
@@ -1256,21 +1258,23 @@ pub fn build_steady_state_layout(
             MMIO_ISR_LEN,
             mmio_isr_rem_c,
         ), // `isr_base`
-        mk_wr(nic_ro_hdr, 0x20, Width::W64, 10, 12), // `hdr_len in 10..=12`
-        mk_ptr(nic_ro_hdr, 0x28, rxq_ridx, QUEUE_MEM_BYTES, q_rem_c), // `rxq.base`
-        mk_wr(nic_ro_hdr, 0x30, Width::W64, 1, 4096), // `rxq.size` (64-bit)
-        mk_wr(nic_ro_hdr, 0x30, Width::W32, 1, 4096), // `rxq.size` (32-bit)
-        mk_wr(nic_ro_hdr, 0x38, Width::W64, 0, 65536), // `rxq.avail_off` (64-bit)
-        mk_wr(nic_ro_hdr, 0x38, Width::W32, 0, 65536), // `rxq.avail_off` (32-bit)
-        mk_wr(nic_ro_hdr, 0x40, Width::W64, 0, 81920), // `rxq.used_off` (64-bit)
-        mk_wr(nic_ro_hdr, 0x40, Width::W32, 0, 81920), // `rxq.used_off` (32-bit)
-        mk_ptr(nic_ro_txq, 0x00, txq_ridx, QUEUE_MEM_BYTES, q_rem_c), // `txq.base` (`+0x50`)
-        mk_wr(nic_ro_txq, 0x08, Width::W64, 1, 4096), // `txq.size` (64-bit, `+0x58`)
-        mk_wr(nic_ro_txq, 0x08, Width::W32, 1, 4096), // `txq.size` (32-bit, `+0x58`)
-        mk_wr(nic_ro_txq, 0x10, Width::W64, 0, 65536), // `txq.avail_off` (64-bit, `+0x60`)
-        mk_wr(nic_ro_txq, 0x10, Width::W32, 0, 65536), // `txq.avail_off` (32-bit, `+0x60`)
-        mk_wr(nic_ro_txq, 0x18, Width::W64, 0, 81920), // `txq.used_off` (64-bit, `+0x68`)
-        mk_wr(nic_ro_txq, 0x18, Width::W32, 0, 81920), // `txq.used_off` (32-bit, `+0x68`)
+        mk_wr(nic_ro_hdr, 0x20, Width::W64, 0, u64::MAX - BUFFERS_RX_BYTES), // `rx_dma_phys`
+        mk_wr(nic_ro_hdr, 0x28, Width::W64, 0, u64::MAX - BUFFERS_TX_BYTES), // `tx_dma_phys`
+        mk_wr(nic_ro_hdr, 0x30, Width::W64, 10, 12),  // `hdr_len in 10..=12`
+        mk_ptr(nic_ro_hdr, 0x38, rxq_ridx, QUEUE_MEM_BYTES, q_rem_c), // `rxq.base`
+        mk_wr(nic_ro_hdr, 0x40, Width::W64, 1, 4096), // `rxq.size` (64-bit)
+        mk_wr(nic_ro_hdr, 0x40, Width::W32, 1, 4096), // `rxq.size` (32-bit)
+        mk_wr(nic_ro_hdr, 0x48, Width::W64, 0, 65536), // `rxq.avail_off` (64-bit)
+        mk_wr(nic_ro_hdr, 0x48, Width::W32, 0, 65536), // `rxq.avail_off` (32-bit)
+        mk_wr(nic_ro_hdr, 0x50, Width::W64, 0, 81920), // `rxq.used_off` (64-bit)
+        mk_wr(nic_ro_hdr, 0x50, Width::W32, 0, 81920), // `rxq.used_off` (32-bit)
+        mk_ptr(nic_ro_txq, 0x00, txq_ridx, QUEUE_MEM_BYTES, q_rem_c), // `txq.base` (`+0x60`)
+        mk_wr(nic_ro_txq, 0x08, Width::W64, 1, 4096), // `txq.size` (64-bit, `+0x68`)
+        mk_wr(nic_ro_txq, 0x08, Width::W32, 1, 4096), // `txq.size` (32-bit, `+0x68`)
+        mk_wr(nic_ro_txq, 0x10, Width::W64, 0, 65536), // `txq.avail_off` (64-bit, `+0x70`)
+        mk_wr(nic_ro_txq, 0x10, Width::W32, 0, 65536), // `txq.avail_off` (32-bit, `+0x70`)
+        mk_wr(nic_ro_txq, 0x18, Width::W64, 0, 81920), // `txq.used_off` (64-bit, `+0x78`)
+        mk_wr(nic_ro_txq, 0x18, Width::W32, 0, 81920), // `txq.used_off` (32-bit, `+0x78`)
         // `LIVE_NET.tcp0` (offset `0x000` in `LIVE_NET.tcp`, size `0x4200`): `rx_len <= 16384` at `+0x4000`.
         RegionValInv {
             region_idx: live_net_ridx,

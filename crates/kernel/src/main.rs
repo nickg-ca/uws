@@ -349,7 +349,18 @@ extern "sysv64" fn kernel_post_ebs(usable_bytes: u64, regions: usize) -> ! {
         "uws: timer active: lapic=",
         lapic_enabled as u8, " ticks_per_ms=", lapic_ticks_per_ms
     );
-    let nic = VirtioNet::init().expect("no virtio-net PCI device found");
+    let nic =
+        VirtioNet::init(acpi_info.topology.bsp_apic_id).expect("no virtio-net PCI device found");
+    println!(
+        "uws: virtio-net cap: max_pairs=",
+        nic.max_virtqueue_pairs(),
+        " mq=",
+        nic.mq_negotiated() as u8,
+        " ctrlq=",
+        nic.ctrlq_idx(),
+        " msix=",
+        nic.msix_enabled() as u8
+    );
     println!(
         "uws: MAC ",
         serial::Hex02(nic.mac[0]),

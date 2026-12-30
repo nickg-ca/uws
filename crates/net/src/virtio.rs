@@ -33,10 +33,24 @@ pub const VRING_DESC_F_WRITE: u16 = 2;
 // Virtio ring feature bits (Virtio 1.2 §6).
 pub const VIRTIO_RING_F_EVENT_IDX: u32 = 1u32 << 29;
 
-// Virtio-net TX offload feature bits (Virtio 1.0 §5.1.3; deprecated bit 6 `GSO` intentionally ignored).
+// Virtio-net feature bits (Virtio 1.2 §5.1.3; deprecated bit 6 `GSO` intentionally ignored).
 pub const VIRTIO_NET_F_CSUM: u32 = 1u32 << 0;
 pub const VIRTIO_NET_F_HOST_TSO4: u32 = 1u32 << 11;
 pub const VIRTIO_NET_F_HOST_TSO6: u32 = 1u32 << 12;
+pub const VIRTIO_NET_F_CTRL_VQ: u32 = 1u32 << 17;
+pub const VIRTIO_NET_F_MQ: u32 = 1u32 << 22;
+
+// Virtio-net control virtqueue constants (Virtio 1.2 §5.1.6.5).
+pub const VIRTIO_NET_OK: u8 = 0;
+pub const VIRTIO_NET_ERR: u8 = 1;
+pub const VIRTIO_NET_CTRL_MQ: u8 = 4;
+pub const VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET: u8 = 0;
+
+// Multi-queue & MSI-X constants.
+pub const VIRTIO_MAX_QUEUE_PAIRS: u16 = 64;
+pub const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
+pub const VIRTIO_MSIX_MAX_TABLE_SIZE: u16 = 2048;
+pub const VIRTIO_MAX_NOTIFY_MULT_MQ: u32 = 4096;
 
 // Virtio-net header flags & GSO types (Virtio 1.0 §5.1.6.2).
 pub const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
@@ -1084,6 +1098,298 @@ pub fn validate_virtio_modern_notify(
     let rx_off = rx_u * mult_u + 2;
     let tx_off = tx_u * mult_u + 2;
     rx_off <= limit && tx_off <= limit
+}
+
+// ---------------------------------------------------------------------------
+// PCI MSI-X, Virtio-MQ / CTRL_VQ & Legacy BAR0 verified helpers (S1.5)
+// ---------------------------------------------------------------------------
+
+/// Specification of a valid PCI MSI-X capability table and PBA layout (PCIe Base Spec §6.8.2).
+pub open spec fn spec_pci_msix_cap_valid(
+    table_size: u16,
+    table_bir: u8,
+    table_offset: u32,
+    table_bar_size: u64,
+    pba_bir: u8,
+    pba_offset: u32,
+    pba_bar_size: u64,
+) -> bool {
+    let table_bytes = (table_size as int) * 16;
+    let pba_qwords = ((table_size as int) + 63) / 64;
+    let pba_bytes = pba_qwords * 8;
+    &&& 1 <= table_size && table_size <= VIRTIO_MSIX_MAX_TABLE_SIZE
+    &&& table_bir <= 5
+    &&& pba_bir <= 5
+    &&& (table_offset & 0x7u32) == 0u32
+    &&& (pba_offset & 0x7u32) == 0u32
+    &&& (table_offset as int) + table_bytes <= (table_bar_size as int)
+    &&& (pba_offset as int) + pba_bytes <= (pba_bar_size as int)
+}
+
+/// Validate PCI MSI-X capability (`Cap ID 0x11`) parameters:
+/// table size in `1..=2048`, BIRs in `0..=5`, 8-byte aligned offsets, and overflow-free
+/// containment of the MSI-X table (`table_size * 16`) and PBA (`((table_size + 63) / 64) * 8`)
+/// within their respective BAR sizes.
+#[allow(clippy::manual_div_ceil)]
+pub fn validate_pci_msix_cap(
+    table_size: u16,
+    table_bir: u8,
+    table_offset: u32,
+    table_bar_size: u64,
+    pba_bir: u8,
+    pba_offset: u32,
+    pba_bar_size: u64,
+) -> (ok: bool)
+    ensures
+        ok <==> spec_pci_msix_cap_valid(
+            table_size,
+            table_bir,
+            table_offset,
+            table_bar_size,
+            pba_bir,
+            pba_offset,
+            pba_bar_size,
+        ),
+{
+    if table_size < 1 || table_size > VIRTIO_MSIX_MAX_TABLE_SIZE {
+        return false;
+    }
+    if table_bir > 5 || pba_bir > 5 {
+        return false;
+    }
+    if (table_offset & 0x7u32) != 0 || (pba_offset & 0x7u32) != 0 {
+        return false;
+    }
+    let table_bytes = (table_size as u64) * 16u64;
+    let pba_qwords = ((table_size as u64) + 63u64) / 64u64;
+    let pba_bytes = pba_qwords * 8u64;
+    let table_end = (table_offset as u64) + table_bytes;
+    let pba_end = (pba_offset as u64) + pba_bytes;
+    table_end <= table_bar_size && pba_end <= pba_bar_size
+}
+
+/// Verified byte offset of MSI-X table entry `vec_idx` relative to its BAR base:
+/// `table_offset + vec_idx * 16`, guaranteed 8-byte aligned, overflow-free, and within
+/// `[table_offset, table_offset + table_size * 16)`.
+#[inline]
+pub fn msix_table_entry_offset(
+    table_offset: u32,
+    table_size: u16,
+    vec_idx: u16,
+) -> (res: Option<u64>)
+    ensures
+        res.is_some() <==> (
+            1 <= table_size && table_size <= VIRTIO_MSIX_MAX_TABLE_SIZE
+            && vec_idx < table_size
+            && (table_offset & 0x7u32) == 0u32
+        ),
+        match res {
+            Some(off) => {
+                &&& off == (table_offset as u64) + (vec_idx as u64) * 16u64
+                &&& off + 16u64 <= (table_offset as u64) + (table_size as u64) * 16u64
+                &&& off + 16u64 <= u64::MAX
+                &&& (off & 0x7u64) == 0u64
+            },
+            None => true,
+        },
+{
+    if table_size < 1
+        || table_size > VIRTIO_MSIX_MAX_TABLE_SIZE
+        || vec_idx >= table_size
+        || (table_offset & 0x7u32) != 0
+    {
+        return None;
+    }
+    let base = table_offset as u64;
+    let entry_off = (vec_idx as u64) * 16u64;
+    let off = base + entry_off;
+    proof {
+        let v_u = vec_idx as u64;
+        assert((mul(v_u, 16u64) & 0x7u64) == 0u64) by (bit_vector)
+            requires
+                v_u < 2048u64;
+        assert((base & 0x7u64) == 0u64 && (entry_off & 0x7u64) == 0u64
+            ==> (add(base, entry_off) & 0x7u64) == 0u64) by (bit_vector)
+            requires
+                base <= u32::MAX as u64,
+                entry_off <= 2048u64 * 16u64;
+    }
+    Some(off)
+}
+
+/// Verified Virtio 1.2 §5.1.6.5.5 control virtqueue index.
+///
+/// MUST be passed the device's `max_virtqueue_pairs` (NOT `active_pairs`!):
+/// returns `2 * max_virtqueue_pairs` when `VIRTIO_NET_F_MQ` is negotiated, or `2` otherwise.
+#[inline]
+pub fn virtio_net_ctrlq_idx(mq_negotiated: bool, max_virtqueue_pairs: u16) -> (idx: u16)
+    requires
+        1 <= max_virtqueue_pairs && max_virtqueue_pairs <= 0x7fffu16,
+    ensures
+        idx == (if mq_negotiated { (2 * (max_virtqueue_pairs as int)) } else { 2int }),
+        2u16 <= idx && idx <= 0xfffeu16,
+{
+    if mq_negotiated {
+        2u16 * max_virtqueue_pairs
+    } else {
+        2u16
+    }
+}
+
+/// Verified `(rx_q_idx, tx_q_idx)` indices for Virtio-net queue pair `pair_idx`.
+#[inline]
+pub fn virtio_net_pair_queue_indices(pair_idx: u16) -> (qs: (u16, u16))
+    requires
+        pair_idx <= 0x7fffu16,
+    ensures
+        qs.0 == 2 * pair_idx,
+        qs.1 == 2 * pair_idx + 1,
+{
+    (2u16 * pair_idx, 2u16 * pair_idx + 1u16)
+}
+
+/// Verified Legacy Virtio 0.9.5 BAR0 device-specific config offset:
+/// `0x18` when MSI-X is enabled (4-byte config/queue MSI-X vector header precedes config),
+/// or `0x14` when MSI-X is disabled.
+/// Consequently `max_virtqueue_pairs` sits at `offset + 0x08` (`+0x20` with MSI-X, `+0x1C` without).
+#[inline]
+pub fn virtio_legacy_dev_cfg_offset(msix_enabled: bool) -> (off: u16)
+    ensures
+        off == (if msix_enabled { 0x18u16 } else { 0x14u16 }),
+        off + 0x08u16 == (if msix_enabled { 0x20u16 } else { 0x1cu16 }),
+{
+    if msix_enabled {
+        0x18u16
+    } else {
+        0x14u16
+    }
+}
+
+/// Validate a Modern Virtio 1.0 PCI notify capability (`cfg_type == 2`) allowing
+/// `notify_off_multiplier` up to `VIRTIO_MAX_NOTIFY_MULT_MQ` (`4096`) for cloud hypervisors
+/// with page-isolated queue doorbells.
+#[inline]
+pub fn validate_virtio_pci_notify_cap_mq(
+    pci_cap_len: u8,
+    bar_base: u64,
+    offset: u32,
+    cap_len: u32,
+    mult: u32,
+) -> (res: Option<(u64, u32)>)
+    ensures
+        res.is_some() <==> (
+            pci_cap_len >= 20
+            && (bar_base as int) + (offset as int) <= u64::MAX as int
+            && (bar_base as int) + (offset as int) >= 4096
+            && ((((bar_base as int) + (offset as int)) as u64) & 0xfffu64) == 0u64
+            && (mult & 0x1u32) == 0u32
+            && mult <= VIRTIO_MAX_NOTIFY_MULT_MQ
+            && cap_len >= 2
+            && (bar_base as int) + (offset as int) + (cap_len as int) <= u64::MAX as int
+        ),
+        match res {
+            None => true,
+            Some((addr, clen)) => {
+                &&& addr as int == (bar_base as int) + (offset as int)
+                &&& clen == cap_len
+                &&& (addr & 0xfffu64) == 0u64
+                &&& addr >= 4096
+                &&& clen >= 2
+                &&& (addr as int) + (clen as int) <= u64::MAX as int
+            },
+        },
+{
+    if pci_cap_len < 20 || bar_base > u64::MAX - (offset as u64) {
+        return None;
+    }
+    let addr = bar_base + (offset as u64);
+    if addr < 4096
+        || (addr & 0xfffu64) != 0
+        || (mult & 0x1u32) != 0
+        || mult > VIRTIO_MAX_NOTIFY_MULT_MQ
+        || cap_len < 2
+        || addr > u64::MAX - (cap_len as u64)
+    {
+        return None;
+    }
+    Some((addr, cap_len))
+}
+
+/// Split a Modern Virtio notify doorbell address for `queue_notify_off` into
+/// `(page_pa, within_page_off)` where `page_pa` is 4 KiB-aligned and `within_page_off <= 4094`.
+/// Supports arbitrary `notify_off_multiplier` (including `4096` across 129+ queues).
+#[inline]
+pub fn virtio_modern_notify_page_and_offset(
+    notify_bar_phys: u64,
+    queue_notify_off: u16,
+    notify_mult: u32,
+    cap_len: u32,
+) -> (res: Option<(u64, u16)>)
+    ensures
+        res.is_some() <==> (
+            notify_bar_phys >= 4096
+            && (notify_bar_phys & 0xfffu64) == 0u64
+            && notify_mult <= VIRTIO_MAX_NOTIFY_MULT_MQ
+            && cap_len >= 2
+            && (queue_notify_off as u64) * (notify_mult as u64) + 2u64 <= (cap_len as u64)
+            && notify_bar_phys <= u64::MAX - (cap_len as u64)
+            && ((((queue_notify_off as u64) * (notify_mult as u64)) as u64) & 0xfffu64) <= 4094u64
+        ),
+        match res {
+            None => true,
+            Some((page_pa, in_page_off)) => {
+                &&& (page_pa & 0xfffu64) == 0u64
+                &&& page_pa >= 4096
+                &&& in_page_off <= 4094u16
+                &&& page_pa + (in_page_off as u64)
+                    == notify_bar_phys + (queue_notify_off as u64) * (notify_mult as u64)
+                &&& page_pa + (in_page_off as u64) + 2u64 <= notify_bar_phys + (cap_len as u64)
+            },
+        },
+{
+    if notify_bar_phys < 4096
+        || (notify_bar_phys & 0xfffu64) != 0
+        || notify_mult > VIRTIO_MAX_NOTIFY_MULT_MQ
+        || cap_len < 2
+        || notify_bar_phys > u64::MAX - (cap_len as u64)
+    {
+        return None;
+    }
+    let q_u = queue_notify_off as u64;
+    let m_u = notify_mult as u64;
+    proof {
+        assert((q_u as int) * (m_u as int) <= 65_535 * 4096) by (nonlinear_arith)
+            requires
+                0 <= q_u <= 65_535,
+                0 <= m_u <= 4096;
+    }
+    let rel = q_u * m_u;
+    if rel > (cap_len as u64) - 2u64 {
+        return None;
+    }
+    let in_page = rel & 0xfffu64;
+    if in_page > 4094u64 {
+        return None;
+    }
+    let page_rel = rel & !0xfffu64;
+    proof {
+        assert((rel & !0xfffu64) <= rel) by (bit_vector);
+    }
+    let page_pa = notify_bar_phys + page_rel;
+    proof {
+        assert(rel == page_rel + in_page) by (bit_vector)
+            requires
+                page_rel == rel & !0xfffu64,
+                in_page == rel & 0xfffu64;
+        assert((add(notify_bar_phys, page_rel) & 0xfffu64) == 0u64) by (bit_vector)
+            requires
+                (notify_bar_phys & 0xfffu64) == 0u64,
+                page_rel == rel & !0xfffu64,
+                notify_bar_phys <= u64::MAX - (cap_len as u64),
+                page_rel <= rel,
+                rel <= (cap_len as u64) - 2u64;
+    }
+    Some((page_pa, in_page as u16))
 }
 
 } // verus!

@@ -975,9 +975,9 @@ fn m2_and_m3_real_layout_witnesses() {
         "expected >= 12 regions, got {}",
         m2_report.num_regions
     );
-    assert_eq!(m2_report.num_region_invs, 21);
+    assert_eq!(m2_report.num_region_invs, 25);
     assert_eq!(m2_report.num_ptr_invs, 4);
-    assert_eq!(m2_report.num_word_range_invs, 17);
+    assert_eq!(m2_report.num_word_range_invs, 21);
     assert_eq!(m2_report.overlapping_word_range_pairs, 6);
     assert!(m2_report.isr_gap_bytes >= 128);
     assert!(m2_report.stack_ret_addr_ro_in_rel_rw_in_s);
@@ -992,9 +992,9 @@ fn m2_and_m3_real_layout_witnesses() {
         "expected >= 12 M3 regions, got {}",
         m3_report.num_regions
     );
-    assert_eq!(m3_report.num_region_invs, 21);
+    assert_eq!(m3_report.num_region_invs, 25);
     assert_eq!(m3_report.num_ptr_invs, 4);
-    assert_eq!(m3_report.num_word_range_invs, 17);
+    assert_eq!(m3_report.num_word_range_invs, 21);
     assert_eq!(m3_report.overlapping_word_range_pairs, 6);
     assert!(m3_report.isr_gap_bytes >= 128);
     assert!(m3_report.stack_ret_addr_ro_in_rel_rw_in_s);

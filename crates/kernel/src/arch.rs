@@ -967,6 +967,12 @@ static EXC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static EXC_SCRUB_DONE: AtomicBool = AtomicBool::new(false);
 static LAPIC_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Return `true` iff the Priority-Class-3 Local APIC timer/EOI path is active.
+#[inline]
+pub fn lapic_is_active() -> bool {
+    LAPIC_ACTIVE.load(Ordering::Relaxed)
+}
+
 const LAPIC_TPR: usize = 0x080;
 const LAPIC_EOI: usize = 0x0b0;
 const LAPIC_SVR: usize = 0x0f0;

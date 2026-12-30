@@ -10,20 +10,24 @@ use core::sync::atomic::{Ordering, fence};
 
 use uws_net::{
     MAX_TX_FRAME_LEN, TCP_MIN_HDR_LEN, TX_OFFLOAD_CSUM, TX_OFFLOAD_TSO4, TX_OFFLOAD_TSO6, TxMeta,
-    VIRTIO_BUF_CAPACITY, VIRTIO_MAX_HDR_LEN, VIRTIO_MAX_QUEUE_SIZE, VIRTIO_MIN_HDR_LEN,
-    VIRTIO_NET_F_CSUM, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_HOST_TSO6, VIRTIO_NOTIFY_MAP_BYTES,
-    VIRTIO_NUM_RX_BUFFERS, VIRTIO_NUM_TX_BUFFERS, VIRTIO_QUEUE_MEM_BYTES, VIRTIO_RING_F_EVENT_IDX,
-    VIRTIO_RX_POOL_BYTES, VIRTIO_TX_BUF_CAPACITY, VIRTIO_TX_POOL_BYTES, VerifiedVirtqDesc,
-    build_gso_segment_from_superframe, build_rx_desc_plan, build_tx_desc_plan_slot,
-    compute_virtio_queue_offsets, negotiate_tx_offloads, validate_virtio_hdr_len,
-    validate_virtio_modern_notify, validate_virtio_pci_mmio_cap, validate_virtio_queue_layout,
-    virtio_avail_ring_offsets, virtio_avail_used_event_offset, virtio_desc_byte_offset,
-    virtio_need_event, virtio_used_avail_event_offset, virtio_used_ring_offsets,
+    VIRTIO_BUF_CAPACITY, VIRTIO_MAX_HDR_LEN, VIRTIO_MAX_QUEUE_PAIRS, VIRTIO_MAX_QUEUE_SIZE,
+    VIRTIO_MIN_HDR_LEN, VIRTIO_MSI_NO_VECTOR, VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET,
+    VIRTIO_NET_F_CSUM, VIRTIO_NET_F_CTRL_VQ, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_HOST_TSO6,
+    VIRTIO_NET_F_MQ, VIRTIO_NET_OK, VIRTIO_NOTIFY_MAP_BYTES, VIRTIO_NUM_RX_BUFFERS,
+    VIRTIO_NUM_TX_BUFFERS, VIRTIO_QUEUE_MEM_BYTES, VIRTIO_RING_F_EVENT_IDX, VIRTIO_RX_POOL_BYTES,
+    VIRTIO_TX_BUF_CAPACITY, VIRTIO_TX_POOL_BYTES, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
+    VerifiedVirtqDesc, build_gso_segment_from_superframe, build_rx_desc_plan,
+    build_tx_desc_plan_slot, compute_virtio_queue_offsets, msix_table_entry_offset,
+    negotiate_tx_offloads, validate_virtio_hdr_len, validate_virtio_pci_mmio_cap,
+    validate_virtio_pci_notify_cap_mq, validate_virtio_queue_layout, virtio_avail_ring_offsets,
+    virtio_avail_used_event_offset, virtio_desc_byte_offset, virtio_legacy_dev_cfg_offset,
+    virtio_modern_notify_page_and_offset, virtio_need_event, virtio_net_ctrlq_idx,
+    virtio_net_pair_queue_indices, virtio_used_avail_event_offset, virtio_used_ring_offsets,
     write_virtio_tx_hdr,
 };
 
 use crate::arch::{inb, inl, inw, outb, outl, outw};
-use crate::pci::{PciAddr, find_virtio_net};
+use crate::pci::{PciAddr, PciMsixCap, find_virtio_net};
 use crate::println;
 
 const MAX_QUEUE_SIZE: usize = VIRTIO_MAX_QUEUE_SIZE;
@@ -46,6 +50,12 @@ const VIRTIO_NET_F_MAC: u32 = 1 << 5;
 const VIRTIO_F_ANY_LAYOUT: u32 = 1 << 27;
 // Feature bits (word 1, i.e. bit 32)
 const VIRTIO_F_VERSION_1_HI: u32 = 1 << 0;
+
+// Priority-Class-3 LAPIC IDT vectors (installed in `arch::init_timer_interrupt`).
+const LAPIC_VEC_VIRTIO_QUEUE: u8 = 0x31;
+const LAPIC_VEC_VIRTIO_CONFIG: u8 = 0x32;
+const MSIX_VEC_CONFIG: u16 = 0;
+const MSIX_VEC_QP0: u16 = 1;
 
 type VirtqDesc = VerifiedVirtqDesc;
 
@@ -73,6 +83,22 @@ struct DummyNotifyPage([u8; VIRTIO_NOTIFY_MAP_BYTES]);
 
 static mut RX_QUEUE_MEM: QueueMem = QueueMem([0; QUEUE_MEM_BYTES]);
 static mut TX_QUEUE_MEM: QueueMem = QueueMem([0; QUEUE_MEM_BYTES]);
+/// Boot-only control virtqueue (`CTRL_VQ`) ring memory (never touched in `serve_loop`).
+static mut CTRL_QUEUE_MEM: QueueMem = QueueMem([0; QUEUE_MEM_BYTES]);
+/// Boot-only control virtqueue command/data/status buffer (never touched in `serve_loop`).
+#[repr(C, align(16))]
+struct CtrlCmdBuf {
+    hdr: [u8; 2],
+    data: [u8; 2],
+    status: u8,
+    _pad: [u8; 11],
+}
+static mut CTRL_CMD_BUF: CtrlCmdBuf = CtrlCmdBuf {
+    hdr: [0; 2],
+    data: [0; 2],
+    status: 0xff,
+    _pad: [0; 11],
+};
 static mut BUFFERS: PacketBuffers = PacketBuffers {
     rx: [[0; BUF_CAPACITY]; NUM_RX_BUFFERS],
     tx: [[0; TX_BUF_CAPACITY]; NUM_TX_BUFFERS],
@@ -107,7 +133,9 @@ struct Transport {
     is_modern: bool,
     chain_hdr: bool,
     io_base: u16,
+    /// Within-page RX doorbell byte offset (`0..=4094`) on page 0 of `MMIO_NOTIFY_BASE`.
     rx_notify_off: u16,
+    /// Within-page TX doorbell byte offset (`0..=4094`) on page 1 of `MMIO_NOTIFY_BASE`.
     tx_notify_off: u16,
     notify_mult: u32,
     irq_line: u8,
@@ -115,9 +143,14 @@ struct Transport {
     isr_off: u16,
     notify_base: usize,
     isr_base: usize,
+    /// Guest-physical base address of the RX packet DMA buffer pool.
+    rx_dma_phys: u64,
+    /// Guest-physical base address of the TX packet DMA buffer pool.
+    tx_dma_phys: u64,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct QueueState {
     base: usize,
     size: usize,
@@ -128,6 +161,17 @@ struct QueueState {
 }
 
 impl QueueState {
+    const fn empty() -> Self {
+        Self {
+            base: 0,
+            size: 0,
+            avail_off: 0,
+            used_off: 0,
+            last_used_idx: 0,
+            next_avail_idx: 0,
+        }
+    }
+
     fn from_mem(base: usize, size: usize) -> Option<Self> {
         let (avail_off, used_off) = compute_virtio_queue_offsets(size, 2)?;
         Some(Self {
@@ -253,6 +297,28 @@ impl QueueState {
     }
 }
 
+/// Per-AP queue-pair configuration returned by [`VirtioNet::configure_ap_queue_pair`] for S1.6.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub struct ApQueueConfig {
+    pub pair_idx: u16,
+    pub rx_q_idx: u16,
+    pub tx_q_idx: u16,
+    pub rx_q_size: usize,
+    pub rx_avail_off: usize,
+    pub rx_used_off: usize,
+    pub tx_q_size: usize,
+    pub tx_avail_off: usize,
+    pub tx_used_off: usize,
+    pub rx_notify_page_pa: u64,
+    pub tx_notify_page_pa: u64,
+    pub rx_notify_off: u16,
+    pub tx_notify_off: u16,
+    pub rx_dma_phys: u64,
+    pub tx_dma_phys: u64,
+    pub msix_vec: u16,
+}
+
 #[repr(C)]
 pub struct VirtioNet {
     transport: Transport,
@@ -265,23 +331,47 @@ pub struct VirtioNet {
     rx_notify_pending: u8,
     tx_notify_pending: u8,
     event_idx_enabled: u8,
-    _pad_83: u8,
+    _pad_93: u8,
     tx_last_notified: u16,
-    _pad_tail: [u8; 2],
+    _pad_96: [u8; 2],
     tx_in_use: [u8; NUM_TX_BUFFERS],
+    // --- Boot-only / MQ / MSI-X metadata (never touched in `serve_loop`) ---
+    ctrlq: QueueState,
+    common_cfg: usize,
+    notify_bar_phys: u64,
+    ctrlq_notify_addr: usize,
+    msix_table_vaddr: usize,
+    notify_cap_len: u32,
+    max_virtqueue_pairs: u16,
+    ctrlq_idx: u16,
+    msix_table_size: u16,
+    active_pairs: u16,
+    msix_enabled: bool,
+    mq_negotiated: bool,
+    ctrlq_ready: bool,
+    _pad_16f: u8,
+    pci_bus: u8,
+    pci_dev: u8,
+    pci_func: u8,
+    msix_cap_ptr: u8,
+    _pad_end: [u8; 4],
 }
 
 // M2/M3 `LIVE_NIC` layout pins — MUST match `crates/ct-contracts/src/steady_state.rs` (`NIC_STRUCT_LEN`
 // and `RegionValInv` offsets on `nic_ro_hdr` / `nic_ro_txq`).
 const _: () = {
     use core::mem::{offset_of, size_of};
-    assert!(size_of::<Transport>() == 0x20);
+    assert!(size_of::<Transport>() == 0x30);
+    assert!(offset_of!(Transport, rx_notify_off) == 0x04);
+    assert!(offset_of!(Transport, tx_notify_off) == 0x06);
     assert!(offset_of!(Transport, notify_mult) == 0x08);
     assert!(offset_of!(Transport, irq_line) == 0x0c);
     assert!(offset_of!(Transport, tx_offload_flags) == 0x0d);
     assert!(offset_of!(Transport, isr_off) == 0x0e);
     assert!(offset_of!(Transport, notify_base) == 0x10);
     assert!(offset_of!(Transport, isr_base) == 0x18);
+    assert!(offset_of!(Transport, rx_dma_phys) == 0x20);
+    assert!(offset_of!(Transport, tx_dma_phys) == 0x28);
     assert!(size_of::<QueueState>() == 0x28);
     assert!(offset_of!(QueueState, base) == 0x00);
     assert!(offset_of!(QueueState, size) == 0x08);
@@ -289,19 +379,20 @@ const _: () = {
     assert!(offset_of!(QueueState, used_off) == 0x18);
     assert!(offset_of!(QueueState, last_used_idx) == 0x20);
     assert!(offset_of!(QueueState, next_avail_idx) == 0x22);
-    assert!(size_of::<VirtioNet>() == 0x108);
+    assert!(size_of::<VirtioNet>() == 0x178);
     assert!(offset_of!(VirtioNet, transport) == 0x00);
-    assert!(offset_of!(VirtioNet, hdr_len) == 0x20);
-    assert!(offset_of!(VirtioNet, rxq) == 0x28);
-    assert!(offset_of!(VirtioNet, txq) == 0x50);
-    assert!(offset_of!(VirtioNet, mac) == 0x78);
-    assert!(offset_of!(VirtioNet, tx_next_slot) == 0x7e);
-    assert!(offset_of!(VirtioNet, tx_in_flight) == 0x7f);
-    assert!(offset_of!(VirtioNet, rx_notify_pending) == 0x80);
-    assert!(offset_of!(VirtioNet, tx_notify_pending) == 0x81);
-    assert!(offset_of!(VirtioNet, event_idx_enabled) == 0x82);
-    assert!(offset_of!(VirtioNet, tx_last_notified) == 0x84);
-    assert!(offset_of!(VirtioNet, tx_in_use) == 0x88);
+    assert!(offset_of!(VirtioNet, hdr_len) == 0x30);
+    assert!(offset_of!(VirtioNet, rxq) == 0x38);
+    assert!(offset_of!(VirtioNet, txq) == 0x60);
+    assert!(offset_of!(VirtioNet, mac) == 0x88);
+    assert!(offset_of!(VirtioNet, tx_next_slot) == 0x8e);
+    assert!(offset_of!(VirtioNet, tx_in_flight) == 0x8f);
+    assert!(offset_of!(VirtioNet, rx_notify_pending) == 0x90);
+    assert!(offset_of!(VirtioNet, tx_notify_pending) == 0x91);
+    assert!(offset_of!(VirtioNet, event_idx_enabled) == 0x92);
+    assert!(offset_of!(VirtioNet, tx_last_notified) == 0x94);
+    assert!(offset_of!(VirtioNet, tx_in_use) == 0x98);
+    assert!(offset_of!(VirtioNet, ctrlq) == 0x118);
 };
 
 /// Unaligned volatile 64-bit load from DMA-shared memory (`mov {out}, qword ptr [{ptr}]`).
@@ -388,8 +479,33 @@ impl VirtioNet {
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
 
+    /// Return the negotiated maximum virtqueue pair count advertised by the device (clamped to `1..=64`).
+    #[inline]
+    pub fn max_virtqueue_pairs(&self) -> u16 {
+        self.max_virtqueue_pairs
+    }
+
+    /// Return `true` iff PCI MSI-X interrupts are enabled for this device.
+    #[inline]
+    pub fn msix_enabled(&self) -> bool {
+        self.msix_enabled
+    }
+
+    /// Return `true` iff `VIRTIO_NET_F_MQ` was negotiated.
+    #[inline]
+    pub fn mq_negotiated(&self) -> bool {
+        self.mq_negotiated
+    }
+
+    /// Return the Virtio control virtqueue index (`2 * raw_max_virtqueue_pairs` when MQ is
+    /// negotiated per Virtio 1.2 §5.1.6.5.5, else `2`).
+    #[inline]
+    pub fn ctrlq_idx(&self) -> u16 {
+        self.ctrlq_idx
+    }
+
     /// Discover and initialize the PCI `virtio-net` device.
-    pub fn init() -> Option<Self> {
+    pub fn init(bsp_apic_id: u32) -> Option<Self> {
         let (pci, device_id) = find_virtio_net()?;
         pci.enable_bus_master();
         let irq_line = read_pci_irq_line(pci);
@@ -410,16 +526,18 @@ impl VirtioNet {
         // Prefer Modern Virtio 1.0 MMIO when PCI vendor capabilities are present;
         // do not fall back to legacy if modern capabilities or layout checks fail.
         match find_modern_caps(pci) {
-            ModernCapsProbe::Valid(caps) => Self::init_modern_with_caps(caps, irq_line),
+            ModernCapsProbe::Valid(caps) => {
+                Self::init_modern_with_caps(pci, caps, irq_line, bsp_apic_id)
+            }
             ModernCapsProbe::Invalid => {
                 println!("uws: virtio-net modern PCI capabilities failed layout validation");
                 None
             }
-            ModernCapsProbe::None => Self::init_legacy(pci, irq_line),
+            ModernCapsProbe::None => Self::init_legacy(pci, irq_line, bsp_apic_id),
         }
     }
 
-    fn init_legacy(pci: PciAddr, irq_line: u8) -> Option<Self> {
+    fn init_legacy(pci: PciAddr, irq_line: u8, bsp_apic_id: u32) -> Option<Self> {
         let raw_bar0 = pci.read_u32(0x10);
         let Some(io_base) = pci.bar_io_base(0) else {
             println!(
@@ -433,7 +551,7 @@ impl VirtioNet {
         outb(io_base + 0x12, 0);
         // 2. Acknowledge + Driver.
         outb(io_base + 0x12, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
-        // 3. Negotiate features.
+        // 3. Negotiate features (including CTRL_VQ + MQ when offered; MQ requires CTRL_VQ).
         let dev_features = inl(io_base);
         let tx_offload_flags = negotiate_tx_offloads(dev_features);
         let mut offload_feature_bits = 0u32;
@@ -446,32 +564,104 @@ impl VirtioNet {
                 offload_feature_bits |= VIRTIO_NET_F_HOST_TSO6;
             }
         }
+        let offer_ctrl_vq = (dev_features & VIRTIO_NET_F_CTRL_VQ) != 0;
+        let offer_mq = offer_ctrl_vq && (dev_features & VIRTIO_NET_F_MQ) != 0;
+        let mut mq_feature_bits = 0u32;
+        if offer_ctrl_vq {
+            mq_feature_bits |= VIRTIO_NET_F_CTRL_VQ;
+            if offer_mq {
+                mq_feature_bits |= VIRTIO_NET_F_MQ;
+            }
+        }
         let guest_features = dev_features
             & (VIRTIO_NET_F_MAC
                 | VIRTIO_F_ANY_LAYOUT
                 | VIRTIO_RING_F_EVENT_IDX
-                | offload_feature_bits);
+                | offload_feature_bits
+                | mq_feature_bits);
         outl(io_base + 0x04, guest_features);
         let chain_hdr = (guest_features & VIRTIO_F_ANY_LAYOUT) == 0;
         let event_idx_enabled = ((guest_features & VIRTIO_RING_F_EVENT_IDX) != 0) as u8;
+        let ctrl_vq_negotiated = (guest_features & VIRTIO_NET_F_CTRL_VQ) != 0;
+        let mut mq_negotiated = (guest_features & VIRTIO_NET_F_MQ) != 0;
+
+        // 3b. Attempt PCI MSI-X BEFORE reading Legacy BAR0 device config (since MSI-X shifts
+        // device-specific config from +0x14 to +0x18!).
+        let mut msix_info: Option<(PciMsixCap, usize)> = None;
+        if let Some((cap, table_vaddr)) = setup_msix_for_boot(pci, bsp_apic_id) {
+            outw(io_base + 0x14, MSIX_VEC_CONFIG);
+            if inw(io_base + 0x14) == MSIX_VEC_CONFIG {
+                msix_info = Some((cap, table_vaddr));
+            } else {
+                pci.set_msix_control(cap.cap_ptr, false, false);
+                pci.enable_intx();
+            }
+        }
+        let msix_enabled = msix_info.is_some();
+        let dev_cfg_off = virtio_legacy_dev_cfg_offset(msix_enabled);
 
         let mut mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
         if (dev_features & VIRTIO_NET_F_MAC) != 0 {
             for (i, b) in mac.iter_mut().enumerate() {
-                *b = inb(io_base + 0x14 + i as u16);
+                *b = inb(io_base + dev_cfg_off + i as u16);
             }
         }
 
+        let mut raw_max_pairs = 1u16;
+        if mq_negotiated {
+            let advertised = inw(io_base + dev_cfg_off + 0x08);
+            if (1..=0x7fff).contains(&advertised) {
+                raw_max_pairs = advertised;
+            } else {
+                mq_negotiated = false;
+            }
+        }
+        let ctrlq_idx = virtio_net_ctrlq_idx(mq_negotiated, raw_max_pairs);
+        let max_virtqueue_pairs = raw_max_pairs.clamp(1, VIRTIO_MAX_QUEUE_PAIRS);
+
         // 4. Configure RX queue (0) and TX queue (1).
-        let rx_base = addr_of_mut!(RX_QUEUE_MEM) as usize;
-        let tx_base = addr_of_mut!(TX_QUEUE_MEM) as usize;
-        let Some(rxq) = Self::setup_legacy_queue(io_base, 0, rx_base) else {
+        let rx_base = addr_of_mut!(RX_QUEUE_MEM) as u64;
+        let tx_base = addr_of_mut!(TX_QUEUE_MEM) as u64;
+        let qp0_vec = if msix_enabled {
+            MSIX_VEC_QP0
+        } else {
+            VIRTIO_MSI_NO_VECTOR
+        };
+        let Some(rxq) = Self::setup_legacy_queue(io_base, 0, rx_base, rx_base, qp0_vec, true)
+        else {
+            if let Some((cap, _)) = msix_info {
+                pci.set_msix_control(cap.cap_ptr, false, false);
+                pci.enable_intx();
+            }
             outb(io_base + 0x12, 0);
             return None;
         };
-        let Some(txq) = Self::setup_legacy_queue(io_base, 1, tx_base) else {
+        let Some(txq) = Self::setup_legacy_queue(io_base, 1, tx_base, tx_base, qp0_vec, true)
+        else {
+            if let Some((cap, _)) = msix_info {
+                pci.set_msix_control(cap.cap_ptr, false, false);
+                pci.enable_intx();
+            }
             outb(io_base + 0x12, 0);
             return None;
+        };
+
+        // 4b. Optionally configure CTRL_VQ (non-fatal if absent/unsupported).
+        let (ctrlq, ctrlq_ready) = if ctrl_vq_negotiated {
+            let ctrl_base = addr_of_mut!(CTRL_QUEUE_MEM) as u64;
+            match Self::setup_legacy_queue(
+                io_base,
+                ctrlq_idx,
+                ctrl_base,
+                ctrl_base,
+                VIRTIO_MSI_NO_VECTOR,
+                true,
+            ) {
+                Some(q) => (q, true),
+                None => (QueueState::empty(), false),
+            }
+        } else {
+            (QueueState::empty(), false)
         };
 
         let hdr_len = VIRTIO_MIN_HDR_LEN;
@@ -484,6 +674,10 @@ impl VirtioNet {
             || rxq.base != addr_of!(RX_QUEUE_MEM) as usize
             || txq.base != addr_of!(TX_QUEUE_MEM) as usize
         {
+            if let Some((cap, _)) = msix_info {
+                pci.set_msix_control(cap.cap_ptr, false, false);
+                pci.enable_intx();
+            }
             outb(io_base + 0x12, 0);
             println!(
                 "uws: virtio-net legacy layout validation failed (qsize ",
@@ -506,6 +700,8 @@ impl VirtioNet {
             rxq.size,
             "/",
             txq.size,
+            ", msix=",
+            msix_enabled as u8,
             ")"
         );
         Self::log_tx_offloads(tx_offload_flags);
@@ -520,6 +716,13 @@ impl VirtioNet {
             VIRTIO_NOTIFY_MAP_BYTES,
             false,
         );
+        // SAFETY: taking raw base addresses of static `.bss` DMA pools (no reference created).
+        let rx_dma_phys = unsafe { addr_of!(BUFFERS.rx) as u64 };
+        let tx_dma_phys = unsafe { addr_of!(BUFFERS.tx) as u64 };
+        let (msix_cap_ptr, msix_table_size, msix_table_vaddr) = match msix_info {
+            Some((cap, tv)) => (cap.cap_ptr, cap.table_size, tv),
+            None => (0, 0, 0),
+        };
         let mut nic = Self {
             transport: Transport {
                 is_modern: false,
@@ -533,6 +736,8 @@ impl VirtioNet {
                 isr_off: 0,
                 notify_base,
                 isr_base,
+                rx_dma_phys,
+                tx_dma_phys,
             },
             hdr_len,
             rxq,
@@ -543,17 +748,43 @@ impl VirtioNet {
             rx_notify_pending: 0,
             tx_notify_pending: 0,
             event_idx_enabled,
-            _pad_83: 0,
+            _pad_93: 0,
             tx_last_notified: 0,
-            _pad_tail: [0; 2],
+            _pad_96: [0; 2],
             tx_in_use: [0; NUM_TX_BUFFERS],
+            ctrlq,
+            common_cfg: 0,
+            notify_bar_phys: 0,
+            ctrlq_notify_addr: 0,
+            msix_table_vaddr,
+            notify_cap_len: 0,
+            max_virtqueue_pairs,
+            ctrlq_idx,
+            msix_table_size,
+            active_pairs: 1,
+            msix_enabled,
+            mq_negotiated,
+            ctrlq_ready,
+            _pad_16f: 0,
+            pci_bus: pci.bus,
+            pci_dev: pci.dev,
+            pci_func: pci.func,
+            msix_cap_ptr,
+            _pad_end: [0; 4],
         };
         nic.ack_isr();
         nic.populate_rx_ring();
         Some(nic)
     }
 
-    fn setup_legacy_queue(io_base: u16, q_idx: u16, mem_base: usize) -> Option<QueueState> {
+    fn setup_legacy_queue(
+        io_base: u16,
+        q_idx: u16,
+        q_vma: u64,
+        q_phys: u64,
+        msix_vec: u16,
+        zero_mem: bool,
+    ) -> Option<QueueState> {
         outw(io_base + 0x0e, q_idx);
         let qsize = inw(io_base + 0x0c) as usize;
         if !(2..=MAX_QUEUE_SIZE).contains(&qsize) || !qsize.is_power_of_two() {
@@ -563,14 +794,27 @@ impl VirtioNet {
             );
             return None;
         }
-        let q = QueueState::from_mem(mem_base, qsize)?;
-        // SAFETY: `mem_base` is a 128 KiB static buffer (`RX_QUEUE_MEM` or `TX_QUEUE_MEM`).
-        unsafe { core::ptr::write_bytes(mem_base as *mut u8, 0, QUEUE_MEM_BYTES) };
-        outl(io_base + 0x08, (mem_base >> 12) as u32);
+        let q = QueueState::from_mem(q_vma as usize, qsize)?;
+        if zero_mem {
+            // SAFETY: caller guarantees `q_vma` points to a mapped 128 KiB `QueueMem` buffer.
+            unsafe { core::ptr::write_bytes(q_vma as *mut u8, 0, QUEUE_MEM_BYTES) };
+        }
+        outl(io_base + 0x08, (q_phys >> 12) as u32);
+        if msix_vec != VIRTIO_MSI_NO_VECTOR {
+            outw(io_base + 0x16, msix_vec);
+            if inw(io_base + 0x16) != msix_vec {
+                return None;
+            }
+        }
         Some(q)
     }
 
-    fn init_modern_with_caps(caps: ModernCaps, irq_line: u8) -> Option<Self> {
+    fn init_modern_with_caps(
+        pci: PciAddr,
+        caps: ModernCaps,
+        irq_line: u8,
+        bsp_apic_id: u32,
+    ) -> Option<Self> {
         let common = caps.common_cfg;
 
         // 1. Reset device and wait for status == 0 (bounded spin to fail closed on hung device).
@@ -589,7 +833,7 @@ impl VirtioNet {
         mmio_write_u8(common + 0x14, STATUS_ACKNOWLEDGE);
         mmio_write_u8(common + 0x14, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
 
-        // 3. Negotiate features: word 0 (MAC + CSUM/TSO4/TSO6) + word 1 (VERSION_1).
+        // 3. Negotiate features: word 0 (MAC + CSUM/TSO4/TSO6 + CTRL_VQ/MQ) + word 1 (VERSION_1).
         mmio_write_u32(common, 0);
         let dev_f0 = mmio_read_u32(common + 0x04);
         mmio_write_u32(common, 1);
@@ -610,8 +854,20 @@ impl VirtioNet {
                 offload_feature_bits |= VIRTIO_NET_F_HOST_TSO6;
             }
         }
-        let guest_f0 = dev_f0 & (VIRTIO_NET_F_MAC | VIRTIO_RING_F_EVENT_IDX | offload_feature_bits);
+        let offer_ctrl_vq = (dev_f0 & VIRTIO_NET_F_CTRL_VQ) != 0;
+        let offer_mq = offer_ctrl_vq && (dev_f0 & VIRTIO_NET_F_MQ) != 0;
+        let mut mq_feature_bits = 0u32;
+        if offer_ctrl_vq {
+            mq_feature_bits |= VIRTIO_NET_F_CTRL_VQ;
+            if offer_mq {
+                mq_feature_bits |= VIRTIO_NET_F_MQ;
+            }
+        }
+        let guest_f0 = dev_f0
+            & (VIRTIO_NET_F_MAC | VIRTIO_RING_F_EVENT_IDX | offload_feature_bits | mq_feature_bits);
         let event_idx_enabled = ((guest_f0 & VIRTIO_RING_F_EVENT_IDX) != 0) as u8;
+        let ctrl_vq_negotiated = (guest_f0 & VIRTIO_NET_F_CTRL_VQ) != 0;
+        let mut mq_negotiated = (guest_f0 & VIRTIO_NET_F_MQ) != 0;
         mmio_write_u32(common + 0x08, 0);
         mmio_write_u32(common + 0x0c, guest_f0);
         mmio_write_u32(common + 0x08, 1);
@@ -632,18 +888,142 @@ impl VirtioNet {
             }
         }
 
+        let mut raw_max_pairs = 1u16;
+        if mq_negotiated {
+            if caps.device_cfg != 0 && caps.device_cfg_cap_len >= 10 {
+                let advertised = mmio_read_u16(caps.device_cfg + 0x08);
+                if (1..=0x7fff).contains(&advertised) {
+                    raw_max_pairs = advertised;
+                } else {
+                    mq_negotiated = false;
+                }
+            } else {
+                mq_negotiated = false;
+            }
+        }
+        let ctrlq_idx = virtio_net_ctrlq_idx(mq_negotiated, raw_max_pairs);
+        let max_virtqueue_pairs = raw_max_pairs.clamp(1, VIRTIO_MAX_QUEUE_PAIRS);
+
+        // 3b. Attempt PCI MSI-X setup before configuring queues.
+        let mut msix_info: Option<(PciMsixCap, usize)> = None;
+        if let Some((cap, table_vaddr)) = setup_msix_for_boot(pci, bsp_apic_id) {
+            mmio_write_u16(common + 0x10, MSIX_VEC_CONFIG);
+            if mmio_read_u16(common + 0x10) == MSIX_VEC_CONFIG {
+                msix_info = Some((cap, table_vaddr));
+            } else {
+                pci.set_msix_control(cap.cap_ptr, false, false);
+                pci.enable_intx();
+            }
+        }
+        let msix_enabled = msix_info.is_some();
+        let qp0_vec = if msix_enabled {
+            MSIX_VEC_QP0
+        } else {
+            VIRTIO_MSI_NO_VECTOR
+        };
+
         // 4. Configure RX queue (0) and TX queue (1).
-        let rx_base = addr_of_mut!(RX_QUEUE_MEM) as usize;
-        let tx_base = addr_of_mut!(TX_QUEUE_MEM) as usize;
-        let Some((rxq, rx_notify_off)) = Self::setup_modern_queue(common, 0, rx_base) else {
+        let rx_base = addr_of_mut!(RX_QUEUE_MEM) as u64;
+        let tx_base = addr_of_mut!(TX_QUEUE_MEM) as u64;
+        let Some((rxq, rx_q_notify_off)) =
+            Self::setup_modern_queue(common, 0, rx_base, rx_base, qp0_vec, true)
+        else {
+            if let Some((cap, _)) = msix_info {
+                pci.set_msix_control(cap.cap_ptr, false, false);
+                pci.enable_intx();
+            }
             mmio_write_u8(common + 0x14, 0);
             println!("uws: virtio-net modern RX queue setup failed");
             return None;
         };
-        let Some((txq, tx_notify_off)) = Self::setup_modern_queue(common, 1, tx_base) else {
+        let Some((txq, tx_q_notify_off)) =
+            Self::setup_modern_queue(common, 1, tx_base, tx_base, qp0_vec, true)
+        else {
+            if let Some((cap, _)) = msix_info {
+                pci.set_msix_control(cap.cap_ptr, false, false);
+                pci.enable_intx();
+            }
             mmio_write_u8(common + 0x14, 0);
             println!("uws: virtio-net modern TX queue setup failed");
             return None;
+        };
+
+        // Split queue 0 (RX) and queue 1 (TX) doorbells into (page_pa, within_page_off < 4096)
+        // supporting arbitrary `notify_off_multiplier` up to 4096 across 129+ queues.
+        let Some((rx_notify_page_pa, rx_notify_off)) = virtio_modern_notify_page_and_offset(
+            caps.notify_bar_phys,
+            rx_q_notify_off,
+            caps.notify_mult,
+            caps.notify_cap_len,
+        ) else {
+            if let Some((cap, _)) = msix_info {
+                pci.set_msix_control(cap.cap_ptr, false, false);
+                pci.enable_intx();
+            }
+            mmio_write_u8(common + 0x14, 0);
+            println!("uws: virtio-net modern RX notify doorbell out of bounds");
+            return None;
+        };
+        let Some((tx_notify_page_pa, tx_notify_off)) = virtio_modern_notify_page_and_offset(
+            caps.notify_bar_phys,
+            tx_q_notify_off,
+            caps.notify_mult,
+            caps.notify_cap_len,
+        ) else {
+            if let Some((cap, _)) = msix_info {
+                pci.set_msix_control(cap.cap_ptr, false, false);
+                pci.enable_intx();
+            }
+            mmio_write_u8(common + 0x14, 0);
+            println!("uws: virtio-net modern TX notify doorbell out of bounds");
+            return None;
+        };
+
+        let map_notify_len = if rx_notify_page_pa == tx_notify_page_pa {
+            uws_mmu::PAGE_SIZE
+        } else if tx_notify_page_pa == rx_notify_page_pa.saturating_add(uws_mmu::PAGE_SIZE as u64) {
+            uws_mmu::MMIO_NOTIFY_LEN
+        } else {
+            if let Some((cap, _)) = msix_info {
+                pci.set_msix_control(cap.cap_ptr, false, false);
+                pci.enable_intx();
+            }
+            mmio_write_u8(common + 0x14, 0);
+            println!("uws: virtio-net modern RX/TX notify pages non-adjacent");
+            return None;
+        };
+        let notify_base =
+            crate::mmu::map_notify_page_fixed(rx_notify_page_pa as usize, map_notify_len, true);
+
+        // 4b. Optionally configure CTRL_VQ (non-fatal if unsupported).
+        let (ctrlq, ctrlq_ready, ctrlq_notify_addr) = if ctrl_vq_negotiated {
+            let ctrl_base = addr_of_mut!(CTRL_QUEUE_MEM) as u64;
+            match Self::setup_modern_queue(
+                common,
+                ctrlq_idx,
+                ctrl_base,
+                ctrl_base,
+                VIRTIO_MSI_NO_VECTOR,
+                true,
+            ) {
+                Some((q, ctrl_q_notify_off)) => {
+                    match virtio_modern_notify_page_and_offset(
+                        caps.notify_bar_phys,
+                        ctrl_q_notify_off,
+                        caps.notify_mult,
+                        caps.notify_cap_len,
+                    ) {
+                        Some((c_page_pa, c_off)) => {
+                            crate::mmu::map_mmio(c_page_pa as usize, uws_mmu::PAGE_SIZE);
+                            (q, true, (c_page_pa as usize) + (c_off as usize))
+                        }
+                        None => (QueueState::empty(), false, 0),
+                    }
+                }
+                None => (QueueState::empty(), false, 0),
+            }
+        } else {
+            (QueueState::empty(), false, 0)
         };
 
         let hdr_len = VIRTIO_MAX_HDR_LEN;
@@ -652,17 +1032,15 @@ impl VirtioNet {
             || !txq.size.is_power_of_two()
             || !validate_virtio_queue_layout(rxq.size, rxq.avail_off, rxq.used_off, 2)
             || !validate_virtio_queue_layout(txq.size, txq.avail_off, txq.used_off, 2)
-            || !validate_virtio_modern_notify(
-                caps.notify_base,
-                caps.notify_cap_len,
-                VIRTIO_NOTIFY_MAP_BYTES,
-                caps.notify_mult,
-                rx_notify_off,
-                tx_notify_off,
-            )
+            || rx_notify_off > (uws_mmu::PAGE_SIZE as u16) - 2
+            || tx_notify_off > (uws_mmu::PAGE_SIZE as u16) - 2
             || rxq.base != addr_of!(RX_QUEUE_MEM) as usize
             || txq.base != addr_of!(TX_QUEUE_MEM) as usize
         {
+            if let Some((cap, _)) = msix_info {
+                pci.set_msix_control(cap.cap_ptr, false, false);
+                pci.enable_intx();
+            }
             mmio_write_u8(common + 0x14, 0);
             println!(
                 "uws: virtio-net modern layout validation failed (qsize ",
@@ -682,10 +1060,21 @@ impl VirtioNet {
             rxq.size,
             "/",
             txq.size,
+            ", notify_mult=",
+            caps.notify_mult,
+            ", msix=",
+            msix_enabled as u8,
             ")"
         );
         Self::log_tx_offloads(tx_offload_flags);
 
+        // SAFETY: taking raw base addresses of static `.bss` DMA pools (no reference created).
+        let rx_dma_phys = unsafe { addr_of!(BUFFERS.rx) as u64 };
+        let tx_dma_phys = unsafe { addr_of!(BUFFERS.tx) as u64 };
+        let (msix_cap_ptr, msix_table_size, msix_table_vaddr) = match msix_info {
+            Some((cap, tv)) => (cap.cap_ptr, cap.table_size, tv),
+            None => (0, 0, 0),
+        };
         let mut nic = Self {
             transport: Transport {
                 is_modern: true,
@@ -697,8 +1086,10 @@ impl VirtioNet {
                 irq_line,
                 tx_offload_flags,
                 isr_off: caps.isr_off,
-                notify_base: caps.notify_base,
+                notify_base,
                 isr_base: caps.isr_base,
+                rx_dma_phys,
+                tx_dma_phys,
             },
             hdr_len,
             rxq,
@@ -709,17 +1100,43 @@ impl VirtioNet {
             rx_notify_pending: 0,
             tx_notify_pending: 0,
             event_idx_enabled,
-            _pad_83: 0,
+            _pad_93: 0,
             tx_last_notified: 0,
-            _pad_tail: [0; 2],
+            _pad_96: [0; 2],
             tx_in_use: [0; NUM_TX_BUFFERS],
+            ctrlq,
+            common_cfg: common,
+            notify_bar_phys: caps.notify_bar_phys,
+            ctrlq_notify_addr,
+            msix_table_vaddr,
+            notify_cap_len: caps.notify_cap_len,
+            max_virtqueue_pairs,
+            ctrlq_idx,
+            msix_table_size,
+            active_pairs: 1,
+            msix_enabled,
+            mq_negotiated,
+            ctrlq_ready,
+            _pad_16f: 0,
+            pci_bus: pci.bus,
+            pci_dev: pci.dev,
+            pci_func: pci.func,
+            msix_cap_ptr,
+            _pad_end: [0; 4],
         };
         nic.ack_isr();
         nic.populate_rx_ring();
         Some(nic)
     }
 
-    fn setup_modern_queue(common: usize, q_idx: u16, mem_base: usize) -> Option<(QueueState, u16)> {
+    fn setup_modern_queue(
+        common: usize,
+        q_idx: u16,
+        q_vma: u64,
+        q_phys: u64,
+        msix_vec: u16,
+        zero_mem: bool,
+    ) -> Option<(QueueState, u16)> {
         mmio_write_u16(common + 0x16, q_idx);
         let max_size = mmio_read_u16(common + 0x18) as usize;
         if max_size < 2 || !max_size.is_power_of_two() {
@@ -729,19 +1146,27 @@ impl VirtioNet {
         if qsize < 2 || !qsize.is_power_of_two() {
             return None;
         }
-        let q = QueueState::from_mem(mem_base, qsize)?;
+        let q = QueueState::from_mem(q_vma as usize, qsize)?;
         mmio_write_u16(common + 0x18, qsize as u16);
-        // SAFETY: `mem_base` is a 128 KiB static buffer.
-        unsafe { core::ptr::write_bytes(mem_base as *mut u8, 0, QUEUE_MEM_BYTES) };
-        let desc_addr = q.base as u64;
-        let avail_addr = (q.base + q.avail_off) as u64;
-        let used_addr = (q.base + q.used_off) as u64;
+        if zero_mem {
+            // SAFETY: caller guarantees `q_vma` points to a mapped 128 KiB `QueueMem` buffer.
+            unsafe { core::ptr::write_bytes(q_vma as *mut u8, 0, QUEUE_MEM_BYTES) };
+        }
+        let desc_addr = q_phys;
+        let avail_addr = q_phys.checked_add(q.avail_off as u64)?;
+        let used_addr = q_phys.checked_add(q.used_off as u64)?;
         mmio_write_u32(common + 0x20, desc_addr as u32);
         mmio_write_u32(common + 0x24, (desc_addr >> 32) as u32);
         mmio_write_u32(common + 0x28, avail_addr as u32);
         mmio_write_u32(common + 0x2c, (avail_addr >> 32) as u32);
         mmio_write_u32(common + 0x30, used_addr as u32);
         mmio_write_u32(common + 0x34, (used_addr >> 32) as u32);
+        if msix_vec != VIRTIO_MSI_NO_VECTOR {
+            mmio_write_u16(common + 0x1a, msix_vec);
+            if mmio_read_u16(common + 0x1a) != msix_vec {
+                return None;
+            }
+        }
         let notify_off = mmio_read_u16(common + 0x1e);
         mmio_write_u16(common + 0x1c, 1); // queue_enable = 1
         Some((q, notify_off))
@@ -751,15 +1176,213 @@ impl VirtioNet {
         if !self.transport.is_modern {
             outw(self.transport.io_base + 0x10, q_idx);
         } else {
-            let off = if q_idx == 0 {
-                self.transport.rx_notify_off
+            let (page_base, off) = if (q_idx & 1) == 0 {
+                (
+                    self.transport.notify_base,
+                    self.transport.rx_notify_off as usize,
+                )
             } else {
-                self.transport.tx_notify_off
+                (
+                    self.transport.notify_base + uws_mmu::PAGE_SIZE,
+                    self.transport.tx_notify_off as usize,
+                )
             };
-            let byte_off = (off as usize) * (self.transport.notify_mult as usize);
-            if byte_off <= VIRTIO_NOTIFY_MAP_BYTES - 2 {
-                mmio_write_u16(self.transport.notify_base + byte_off, q_idx);
+            if off <= uws_mmu::PAGE_SIZE - 2 {
+                mmio_write_u16(page_base + off, q_idx);
             }
+        }
+    }
+
+    /// Boot-only helper: submit `VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET` over `CTRL_VQ` and poll
+    /// synchronously for `VIRTIO_NET_OK (0)`. Never called in steady-state `serve_loop`.
+    #[allow(dead_code)]
+    pub fn set_mq_pairs(&mut self, active_pairs: u16) -> bool {
+        if !self.mq_negotiated
+            || !self.ctrlq_ready
+            || active_pairs == 0
+            || active_pairs > self.max_virtqueue_pairs
+            || self.ctrlq.size < 4
+        {
+            return false;
+        }
+        // SAFETY: single-threaded boot initialization; `CTRL_CMD_BUF` is dedicated to `CTRL_VQ`.
+        unsafe {
+            let cmd = &mut *addr_of_mut!(CTRL_CMD_BUF);
+            cmd.hdr[0] = VIRTIO_NET_CTRL_MQ;
+            cmd.hdr[1] = VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET;
+            cmd.data = active_pairs.to_le_bytes();
+            write_volatile(&mut cmd.status, 0xff);
+            let hdr_addr = addr_of!(cmd.hdr) as u64;
+            let data_addr = addr_of!(cmd.data) as u64;
+            let status_addr = addr_of!(cmd.status) as u64;
+            self.ctrlq.write_desc(
+                0,
+                VirtqDesc {
+                    addr: hdr_addr,
+                    len: 2,
+                    flags: VRING_DESC_F_NEXT,
+                    next: 1,
+                },
+            );
+            self.ctrlq.write_desc(
+                1,
+                VirtqDesc {
+                    addr: data_addr,
+                    len: 2,
+                    flags: VRING_DESC_F_NEXT,
+                    next: 2,
+                },
+            );
+            self.ctrlq.write_desc(
+                2,
+                VirtqDesc {
+                    addr: status_addr,
+                    len: 1,
+                    flags: VRING_DESC_F_WRITE,
+                    next: 0,
+                },
+            );
+            self.ctrlq.push_avail(0);
+            if !self.transport.is_modern {
+                outw(self.transport.io_base + 0x10, self.ctrlq_idx);
+            } else if self.ctrlq_notify_addr != 0 {
+                mmio_write_u16(self.ctrlq_notify_addr, self.ctrlq_idx);
+            } else {
+                return false;
+            }
+            for _ in 0..1_000_000u32 {
+                if self.ctrlq.pop_used().is_some() {
+                    let st = read_volatile(&cmd.status);
+                    if st == VIRTIO_NET_OK {
+                        self.active_pairs = active_pairs;
+                        return true;
+                    }
+                    return false;
+                }
+                crate::arch::pause();
+            }
+        }
+        false
+    }
+
+    /// Boot-only helper for S1.6: configure hardware virtqueue pair `(2*pair_idx, 2*pair_idx + 1)`
+    /// with the AP's private guest-physical ring and DMA buffer bases and optional MSI-X routing
+    /// targeting `apic_id` on vector `0x31`.
+    #[allow(dead_code)]
+    pub fn configure_ap_queue_pair(
+        &mut self,
+        pair_idx: u16,
+        apic_id: u32,
+        rxq_phys: u64,
+        txq_phys: u64,
+        rx_dma_phys: u64,
+        tx_dma_phys: u64,
+    ) -> Option<ApQueueConfig> {
+        if pair_idx == 0 || pair_idx >= self.max_virtqueue_pairs {
+            return None;
+        }
+        let (rx_q_idx, tx_q_idx) = virtio_net_pair_queue_indices(pair_idx);
+        let msix_vec = if self.msix_enabled && self.msix_table_vaddr != 0 {
+            let v = pair_idx.checked_add(1)?;
+            if v >= self.msix_table_size {
+                return None;
+            }
+            if !write_msix_table_entry(
+                self.msix_table_vaddr,
+                self.msix_table_size,
+                v,
+                apic_id,
+                LAPIC_VEC_VIRTIO_QUEUE,
+            ) {
+                return None;
+            }
+            v
+        } else {
+            VIRTIO_MSI_NO_VECTOR
+        };
+
+        if !self.transport.is_modern {
+            let rxq = Self::setup_legacy_queue(
+                self.transport.io_base,
+                rx_q_idx,
+                rxq_phys,
+                rxq_phys,
+                msix_vec,
+                false,
+            )?;
+            let txq = Self::setup_legacy_queue(
+                self.transport.io_base,
+                tx_q_idx,
+                txq_phys,
+                txq_phys,
+                msix_vec,
+                false,
+            )?;
+            Some(ApQueueConfig {
+                pair_idx,
+                rx_q_idx,
+                tx_q_idx,
+                rx_q_size: rxq.size,
+                rx_avail_off: rxq.avail_off,
+                rx_used_off: rxq.used_off,
+                tx_q_size: txq.size,
+                tx_avail_off: txq.avail_off,
+                tx_used_off: txq.used_off,
+                rx_notify_page_pa: 0,
+                tx_notify_page_pa: 0,
+                rx_notify_off: 0,
+                tx_notify_off: 0,
+                rx_dma_phys,
+                tx_dma_phys,
+                msix_vec,
+            })
+        } else {
+            let (rxq, rx_q_notify_off) = Self::setup_modern_queue(
+                self.common_cfg,
+                rx_q_idx,
+                rxq_phys,
+                rxq_phys,
+                msix_vec,
+                false,
+            )?;
+            let (txq, tx_q_notify_off) = Self::setup_modern_queue(
+                self.common_cfg,
+                tx_q_idx,
+                txq_phys,
+                txq_phys,
+                msix_vec,
+                false,
+            )?;
+            let (rx_notify_page_pa, rx_notify_off) = virtio_modern_notify_page_and_offset(
+                self.notify_bar_phys,
+                rx_q_notify_off,
+                self.transport.notify_mult,
+                self.notify_cap_len,
+            )?;
+            let (tx_notify_page_pa, tx_notify_off) = virtio_modern_notify_page_and_offset(
+                self.notify_bar_phys,
+                tx_q_notify_off,
+                self.transport.notify_mult,
+                self.notify_cap_len,
+            )?;
+            Some(ApQueueConfig {
+                pair_idx,
+                rx_q_idx,
+                tx_q_idx,
+                rx_q_size: rxq.size,
+                rx_avail_off: rxq.avail_off,
+                rx_used_off: rxq.used_off,
+                tx_q_size: txq.size,
+                tx_avail_off: txq.avail_off,
+                tx_used_off: txq.used_off,
+                rx_notify_page_pa,
+                tx_notify_page_pa,
+                rx_notify_off,
+                tx_notify_off,
+                rx_dma_phys,
+                tx_dma_phys,
+                msix_vec,
+            })
         }
     }
 
@@ -858,8 +1481,7 @@ impl VirtioNet {
     }
 
     fn post_rx_buffer(&mut self, buf_idx: usize) {
-        // SAFETY: taking the raw base address of the static DMA RX pool (no reference created).
-        let rx_pool_base = unsafe { addr_of!(BUFFERS.rx) as u64 };
+        let rx_pool_base = self.transport.rx_dma_phys;
         let chain_hdr = !self.transport.is_modern && self.transport.chain_hdr;
         let Some(plan) = build_rx_desc_plan(
             rx_pool_base,
@@ -1129,8 +1751,7 @@ impl VirtioNet {
         if tx_cap == 0 || s >= tx_cap {
             return;
         }
-        // SAFETY: taking the raw base address of the static DMA TX pool (no reference created).
-        let tx_pool_base = unsafe { addr_of!(BUFFERS.tx) as u64 };
+        let tx_pool_base = self.transport.tx_dma_phys;
         let Some(plan) =
             build_tx_desc_plan_slot(tx_pool_base, q_size, hdr_len, chain_hdr, s, frame_len)
         else {
@@ -1313,17 +1934,85 @@ impl VirtioNet {
 }
 
 // ---------------------------------------------------------------------------
+// PCI MSI-X Setup Helpers (boot-only; never touched in `serve_loop`)
+// ---------------------------------------------------------------------------
+
+fn write_msix_table_entry(
+    table_vaddr: usize,
+    table_size: u16,
+    vec_idx: u16,
+    apic_id: u32,
+    idt_vec: u8,
+) -> bool {
+    let Some(rel) = msix_table_entry_offset(0, table_size, vec_idx) else {
+        return false;
+    };
+    let entry = table_vaddr + (rel as usize);
+    // x86 LAPIC MSI address/data format: physical destination mode, fixed delivery, edge-triggered.
+    let msg_addr_lo = 0xfee0_0000u32 | ((apic_id & 0xff) << 12);
+    let msg_addr_hi = 0u32;
+    let msg_data = idt_vec as u32;
+    mmio_write_u32(entry + 12, 1); // mask while programming
+    mmio_write_u32(entry, msg_addr_lo);
+    mmio_write_u32(entry + 4, msg_addr_hi);
+    mmio_write_u32(entry + 8, msg_data);
+    mmio_write_u32(entry + 12, 0); // unmask
+    true
+}
+
+fn setup_msix_for_boot(pci: PciAddr, bsp_apic_id: u32) -> Option<(PciMsixCap, usize)> {
+    if !crate::arch::lapic_is_active() {
+        return None;
+    }
+    let cap = pci.find_msix_cap()?;
+    if cap.table_size < 3 {
+        return None;
+    }
+    let table_phys = cap.table_bar_phys.checked_add(cap.table_offset as u64)?;
+    let table_bytes = (cap.table_size as u64).checked_mul(16)?;
+    let table_end = table_phys.checked_add(table_bytes)?;
+    let page_mask = (uws_mmu::PAGE_SIZE as u64) - 1;
+    let page_start = table_phys & !page_mask;
+    let page_end = table_end.checked_add(page_mask)? & !page_mask;
+    let map_len = page_end.checked_sub(page_start)?;
+    if map_len == 0 || map_len > 65_536 {
+        return None;
+    }
+    crate::mmu::map_mmio(page_start as usize, map_len as usize);
+    let table_vaddr = table_phys as usize;
+    if !write_msix_table_entry(
+        table_vaddr,
+        cap.table_size,
+        MSIX_VEC_CONFIG,
+        bsp_apic_id,
+        LAPIC_VEC_VIRTIO_CONFIG,
+    ) || !write_msix_table_entry(
+        table_vaddr,
+        cap.table_size,
+        MSIX_VEC_QP0,
+        bsp_apic_id,
+        LAPIC_VEC_VIRTIO_QUEUE,
+    ) {
+        return None;
+    }
+    pci.set_msix_control(cap.cap_ptr, true, false);
+    pci.disable_intx();
+    Some((cap, table_vaddr))
+}
+
+// ---------------------------------------------------------------------------
 // Modern Virtio 1.0 PCI Capability Discovery & MMIO helpers
 // ---------------------------------------------------------------------------
 
 struct ModernCaps {
     common_cfg: usize,
-    notify_base: usize,
-    notify_cap_len: usize,
+    notify_bar_phys: u64,
+    notify_cap_len: u32,
     notify_mult: u32,
     isr_base: usize,
     isr_off: u16,
     device_cfg: usize,
+    device_cfg_cap_len: u32,
 }
 
 enum ModernCapsProbe {
@@ -1339,12 +2028,13 @@ fn find_modern_caps(pci: PciAddr) -> ModernCapsProbe {
     }
     let mut saw_virtio_cap = false;
     let mut common_cfg = 0usize;
-    let mut notify_base = 0usize;
-    let mut notify_cap_len = 0usize;
+    let mut notify_bar_phys = 0u64;
+    let mut notify_cap_len = 0u32;
     let mut notify_mult = 0u32;
     let mut isr_base = 0usize;
     let mut isr_off = 0u16;
     let mut device_cfg = 0usize;
+    let mut device_cfg_cap_len = 0u32;
 
     let mut ptr = pci.read_u8(0x34) & !0x3;
     for _ in 0..48 {
@@ -1395,8 +2085,7 @@ fn find_modern_caps(pci: PciAddr) -> ModernCapsProbe {
                         return ModernCapsProbe::Invalid;
                     };
                     let mult = pci.read_u32(mult_off);
-                    let Some((addr, map_len)) = validate_virtio_pci_mmio_cap(
-                        cfg_type,
+                    let Some((addr, clen)) = validate_virtio_pci_notify_cap_mq(
                         pci_cap_len,
                         bar_base,
                         offset,
@@ -1405,15 +2094,8 @@ fn find_modern_caps(pci: PciAddr) -> ModernCapsProbe {
                     ) else {
                         return ModernCapsProbe::Invalid;
                     };
-                    let map_len_for_fixed = if (cap_len as usize) >= uws_mmu::MMIO_NOTIFY_LEN {
-                        uws_mmu::MMIO_NOTIFY_LEN
-                    } else {
-                        map_len
-                    };
-                    let mapped_notify =
-                        crate::mmu::map_notify_page_fixed(addr, map_len_for_fixed, true);
-                    notify_base = mapped_notify;
-                    notify_cap_len = cap_len as usize;
+                    notify_bar_phys = addr;
+                    notify_cap_len = clen;
                     notify_mult = mult;
                 }
                 3 => {
@@ -1454,6 +2136,7 @@ fn find_modern_caps(pci: PciAddr) -> ModernCapsProbe {
                     };
                     crate::mmu::map_mmio(addr, map_len);
                     device_cfg = addr;
+                    device_cfg_cap_len = cap_len;
                 }
                 _ => {}
             }
@@ -1463,17 +2146,18 @@ fn find_modern_caps(pci: PciAddr) -> ModernCapsProbe {
     if !saw_virtio_cap {
         return ModernCapsProbe::None;
     }
-    if common_cfg == 0 || notify_base == 0 || isr_base == 0 {
+    if common_cfg == 0 || notify_bar_phys == 0 || isr_base == 0 {
         return ModernCapsProbe::Invalid;
     }
     ModernCapsProbe::Valid(ModernCaps {
         common_cfg,
-        notify_base,
+        notify_bar_phys,
         notify_cap_len,
         notify_mult,
         isr_base,
         isr_off,
         device_cfg,
+        device_cfg_cap_len,
     })
 }
 
