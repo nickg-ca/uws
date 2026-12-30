@@ -3998,6 +3998,7 @@ impl PageTableArena {
             || (BOOT_SEED_BASE >= page_start && BOOT_SEED_BASE < page_end)
             || (CORE0_CTRL_READ_BASE >= page_start && CORE0_CTRL_READ_BASE < page_end)
             || (CORE0_CTRL_WRITE_BASE >= page_start && CORE0_CTRL_WRITE_BASE < page_end)
+            || (BUDDY_TX_PUB_VMA < page_end && BUDDY_RX_PUB_VMA + BUDDY_SLAB_BYTES > page_start)
         {
             return Err(MmuError::OverlapsUnexpectedMapping);
         }

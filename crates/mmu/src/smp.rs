@@ -123,6 +123,31 @@ pub struct ApFixedMappings {
     /// Boot `MMAP_BUF` VMA base + page count guaranteed unmapped in the AP's `CR3`.
     pub mmap_buf_va: u64,
     pub mmap_buf_pages: usize,
+    /// Optional physical base of AP's 70-page (`280 KiB`) writable TX buddy slab
+    /// (`RW- | NX` at [`BUDDY_TX_PUB_VMA`]); `0` leaves TX/RX buddy slabs unmapped.
+    pub buddy_tx_slab_pa: u64,
+    /// Optional physical base of AP's 70-page (`280 KiB`) read-only RX buddy slab
+    /// (`R-- | NX` at [`BUDDY_RX_PUB_VMA`]: `slab_phys[c ^ 1]` when paired, or a
+    /// disjoint zeroed 70-page dummy slab when odd standalone). Must be non-zero iff
+    /// `buddy_tx_slab_pa != 0`.
+    pub buddy_rx_slab_pa: u64,
+}
+
+/// Stage 2 Buddy Pod physical slab configuration across `num_cores` online cores (`1..=64`).
+///
+/// Cores are paired into two-core buddy pods `(2p, 2p + 1)` for `p in 0..(num_cores / 2)`:
+/// - Each core `c` owns `slab_phys[c]..+BUDDY_SLAB_BYTES` (`70` pages = `280 KiB`), mapped
+///   strictly `RW- | NX` at [`BUDDY_TX_PUB_VMA`] in `CR3[c]`.
+/// - If `c` is paired (`(c ^ 1) < num_cores`), its pod buddy `b = c ^ 1` maps `slab_phys[c]`
+///   strictly `R-- | NX` at [`BUDDY_RX_PUB_VMA`] in `CR3[b]`.
+/// - If `num_cores` is odd, standalone core `num_cores - 1` maps a disjoint 70-page zeroed
+///   `standalone_rx_dummy_pa` strictly `R-- | NX` at [`BUDDY_RX_PUB_VMA`].
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BuddyPodConfig {
+    pub num_cores: usize,
+    pub slab_phys: [u64; MAX_SMP_CORES],
+    pub standalone_rx_dummy_pa: u64,
 }
 
 /// Internal bounding box tracking the minimum and maximum private physical page frame
@@ -1180,7 +1205,7 @@ pub fn unmap_vma_range(
 // AP Same-VMA Page-Table Constructor: `build_ap_page_tables`
 // ============================================================================
 
-/// Helper: check whether `va` matches one of the 6 reserved SMP fixed VMAs.
+/// Helper: check whether `va` matches one of the reserved SMP fixed VMAs (including buddy slabs & guard).
 fn is_fixed_smp_vma(va: u64) -> (hit: bool)
     ensures
         hit == (va == MMIO_NOTIFY_BASE as u64
@@ -1189,7 +1214,8 @@ fn is_fixed_smp_vma(va: u64) -> (hit: bool)
             || va == MMIO_LAPIC_BASE as u64
             || va == BOOT_SEED_BASE as u64
             || va == CORE0_CTRL_READ_BASE as u64
-            || va == CORE0_CTRL_WRITE_BASE as u64),
+            || va == CORE0_CTRL_WRITE_BASE as u64
+            || (va >= BUDDY_TX_PUB_VMA as u64 && va < (BUDDY_RX_PUB_VMA + BUDDY_SLAB_BYTES) as u64)),
 {
     va == MMIO_NOTIFY_BASE as u64
         || va == (MMIO_NOTIFY_BASE + PAGE_SIZE) as u64
@@ -1198,6 +1224,7 @@ fn is_fixed_smp_vma(va: u64) -> (hit: bool)
         || va == BOOT_SEED_BASE as u64
         || va == CORE0_CTRL_READ_BASE as u64
         || va == CORE0_CTRL_WRITE_BASE as u64
+        || (va >= BUDDY_TX_PUB_VMA as u64 && va < (BUDDY_RX_PUB_VMA + BUDDY_SLAB_BYTES) as u64)
 }
 
 /// Helper: verify `pages` contiguous 4 KiB pages starting at `start` translate `RW- | NX`
@@ -1736,6 +1763,37 @@ pub fn build_ap_page_tables(
                     global: false,
                     is_huge: false,
                 })
+                &&& (fixed.buddy_tx_slab_pa != 0 ==> {
+                    &&& forall|va: u64|
+                        (BUDDY_TX_PUB_VMA as u64) <= va
+                            && (va as int) < (BUDDY_TX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int) ==>
+                            #[trigger] spec_translate_4level_arena(final(ap_arena), va) == Some(Translation {
+                                phys: ((fixed.buddy_tx_slab_pa as int) + (va as int) - (BUDDY_TX_PUB_VMA as int)) as u64,
+                                writable: true,
+                                executable: false,
+                                user: false,
+                                pwt: false,
+                                pcd: false,
+                                global: false,
+                                is_huge: false,
+                            })
+                    &&& forall|va: u64|
+                        (BUDDY_GUARD_VMA as u64) <= va && va < (BUDDY_RX_PUB_VMA as u64) ==>
+                            #[trigger] spec_translate_4level_arena(final(ap_arena), va) == None::<Translation>
+                    &&& forall|va: u64|
+                        (BUDDY_RX_PUB_VMA as u64) <= va
+                            && (va as int) < (BUDDY_RX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int) ==>
+                            #[trigger] spec_translate_4level_arena(final(ap_arena), va) == Some(Translation {
+                                phys: ((fixed.buddy_rx_slab_pa as int) + (va as int) - (BUDDY_RX_PUB_VMA as int)) as u64,
+                                writable: false,
+                                executable: false,
+                                user: false,
+                                pwt: false,
+                                pcd: false,
+                                global: false,
+                                is_huge: false,
+                            })
+                })
             },
             Err(_) => true,
         },
@@ -1789,7 +1847,7 @@ pub fn build_ap_page_tables(
         Err(e) => return Err(e),
     };
 
-    // Ensure the PE image does not overlap any fixed SMP VMA.
+    // Ensure the PE image does not overlap any fixed SMP VMA (including buddy slabs & guard).
     if (MMIO_NOTIFY_BASE >= layout.image_base && MMIO_NOTIFY_BASE < img_end)
         || (MMIO_NOTIFY_BASE + PAGE_SIZE >= layout.image_base && MMIO_NOTIFY_BASE + PAGE_SIZE < img_end)
         || (MMIO_ISR_BASE >= layout.image_base && MMIO_ISR_BASE < img_end)
@@ -1797,6 +1855,7 @@ pub fn build_ap_page_tables(
         || (BOOT_SEED_BASE >= layout.image_base && BOOT_SEED_BASE < img_end)
         || (CORE0_CTRL_READ_BASE >= layout.image_base && CORE0_CTRL_READ_BASE < img_end)
         || (CORE0_CTRL_WRITE_BASE >= layout.image_base && CORE0_CTRL_WRITE_BASE < img_end)
+        || (BUDDY_TX_PUB_VMA < img_end && BUDDY_RX_PUB_VMA + BUDDY_SLAB_BYTES > layout.image_base)
     {
         return Err(MmuError::OverlapsKernelImage);
     }
@@ -1819,9 +1878,20 @@ pub fn build_ap_page_tables(
 
     // 3. Map fixed SMP VMAs (`BOOT_SEED_BASE`, `CORE0_CTRL_READ_BASE`, optional
     //    `CORE0_CTRL_WRITE_BASE`, optional `MMIO_NOTIFY_BASE` / `MMIO_ISR_BASE`,
-    //    and `MMIO_LAPIC_BASE`).
+    //    `MMIO_LAPIC_BASE`, and optional Stage 2 Buddy TX/RX slabs).
     if let Err(e) = ap_map_fixed_vmas(ap_arena, fixed) {
         return Err(e);
+    }
+    if fixed.buddy_tx_slab_pa != 0 || fixed.buddy_rx_slab_pa != 0 {
+        if let Err(e) = map_buddy_slabs_checked(
+            ap_arena,
+            fixed.buddy_tx_slab_pa,
+            fixed.buddy_rx_slab_pa,
+            layout.image_base,
+            img_end,
+        ) {
+            return Err(e);
+        }
     }
 
     // 4. Guarantee unmapped: BSP `ARENA`, `MMAP_BUF`, null page `0x0`, and 3 stack guards.
@@ -1913,6 +1983,30 @@ pub fn build_ap_page_tables(
         || lapic_tr.is_huge
     {
         return Err(MmuError::VerificationFailed);
+    }
+    if fixed.buddy_tx_slab_pa != 0 {
+        proof {
+            assert((BUDDY_TX_PUB_VMA as u64 & 0xfffu64) == 0u64) by (bit_vector);
+            assert((BUDDY_GUARD_VMA as u64 & 0xfffu64) == 0u64) by (bit_vector);
+            assert((BUDDY_RX_PUB_VMA as u64 & 0xfffu64) == 0u64) by (bit_vector);
+        }
+        if !verify_vma_range_maps_to_phys(
+            ap_arena,
+            BUDDY_TX_PUB_VMA as u64,
+            fixed.buddy_tx_slab_pa,
+            BUDDY_SLAB_PAGES,
+            true,
+        ) || !ap_verify_unmapped_range(ap_arena, BUDDY_GUARD_VMA as u64, BUDDY_GUARD_PAGES)
+            || !verify_vma_range_maps_to_phys(
+                ap_arena,
+                BUDDY_RX_PUB_VMA as u64,
+                fixed.buddy_rx_slab_pa,
+                BUDDY_SLAB_PAGES,
+                false,
+            )
+        {
+            return Err(MmuError::VerificationFailed);
+        }
     }
 
     proof {
@@ -3482,6 +3576,1580 @@ pub fn verify_smp_arenas_isolated_exec(
                     }
                 },
                 _ => {},
+            }
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Stage 2 Buddy Pod Fixed-VMA Mapping & Cross-Pod / Intra-Pod Isolation Proofs
+// ============================================================================
+
+/// True iff core `c` has a paired pod buddy `b = c ^ 1 < num_cores`.
+pub open spec fn spec_buddy_core_paired(num_cores: int, c: int) -> bool {
+    0 <= c < num_cores && spec_buddy_peer(c) < num_cores
+}
+
+/// Pod buddy index `c ^ 1` in pod `(2p, 2p + 1)`.
+pub open spec fn spec_buddy_peer(c: int) -> int {
+    if c % 2 == 0 { c + 1 } else { c - 1 }
+}
+
+/// True iff cores `c1` and `c2` belong to the same two-core buddy pod (`(c1 / 2) == (c2 / 2)`).
+pub open spec fn spec_same_pod(c1: int, c2: int) -> bool {
+    (c1 / 2) == (c2 / 2)
+}
+
+/// Physical base of core `c`'s read-only RX buddy slab: `slab_phys[c ^ 1]` when paired,
+/// or `standalone_rx_dummy_pa` for an odd standalone tail core.
+pub open spec fn spec_core_rx_slab_pa(cfg: &BuddyPodConfig, c: int) -> u64 {
+    if spec_buddy_core_paired(cfg.num_cores as int, c) {
+        cfg.slab_phys@[spec_buddy_peer(c)]
+    } else {
+        cfg.standalone_rx_dummy_pa
+    }
+}
+
+/// True iff 4 KiB-aligned `pa` lies inside the 70-page (`280 KiB`) slab `[slab_base, slab_base + BUDDY_SLAB_BYTES)`.
+pub open spec fn spec_pa_in_buddy_slab(slab_base: u64, pa: u64) -> bool {
+    (pa & 0xfffu64) == 0
+        && slab_base <= pa
+        && (pa as int) < (slab_base as int) + (BUDDY_SLAB_BYTES as int)
+}
+
+/// Well-formedness of a [`BuddyPodConfig`]: non-null, 4 KiB-aligned, overflow-free, pairwise
+/// disjoint 70-page slabs for all cores `0..num_cores` (and disjoint `standalone_rx_dummy_pa`
+/// when `num_cores` is odd).
+pub open spec fn spec_buddy_config_valid(cfg: &BuddyPodConfig) -> bool {
+    &&& 1 <= cfg.num_cores <= MAX_SMP_CORES
+    &&& forall|c: int| 0 <= c < cfg.num_cores as int ==> {
+        let s = #[trigger] cfg.slab_phys@[c];
+        s != 0
+            && (s & 0xfffu64) == 0
+            && (s as int) + (BUDDY_SLAB_BYTES as int) <= (u64::MAX as int) + 1
+    }
+    &&& forall|c1: int, c2: int|
+        0 <= c1 < cfg.num_cores as int && 0 <= c2 < cfg.num_cores as int && c1 != c2 ==> (
+            ((#[trigger] cfg.slab_phys@[c1]) as int) + (BUDDY_SLAB_BYTES as int)
+                <= (#[trigger] cfg.slab_phys@[c2]) as int
+            || (cfg.slab_phys@[c2] as int) + (BUDDY_SLAB_BYTES as int)
+                <= cfg.slab_phys@[c1] as int
+        )
+    &&& ((cfg.num_cores as int) % 2 == 1 ==> {
+        let d = cfg.standalone_rx_dummy_pa;
+        &&& d != 0
+        &&& (d & 0xfffu64) == 0
+        &&& (d as int) + (BUDDY_SLAB_BYTES as int) <= (u64::MAX as int) + 1
+        &&& forall|c: int| 0 <= c < cfg.num_cores as int ==> (
+            ((#[trigger] cfg.slab_phys@[c]) as int) + (BUDDY_SLAB_BYTES as int) <= d as int
+            || (d as int) + (BUDDY_SLAB_BYTES as int) <= cfg.slab_phys@[c] as int
+        )
+    })
+}
+
+/// Master Stage 2 Buddy Pod isolation specification across `1..=64` cores, cleanly composed
+/// with [`spec_smp_arenas_isolated`] `(I-1)..(I-5)`:
+///
+/// - `(B-1)` Exact fixed-VMA mappings on every core: `BUDDY_TX_*_VMA` (`RW- | NX` -> `slab_phys[c]`),
+///   unmapped `1,768 KiB` guard `BUDDY_GUARD_VMA..BUDDY_RX_PUB_VMA`, and `BUDDY_RX_*_VMA`
+///   (`R-- | NX` -> `slab_phys[c ^ 1]` when paired, else `standalone_rx_dummy_pa`).
+/// - `(B-2)` Intra-pod single-writer & cross-pod non-aliasing: `slab_phys[owner]` is mapped ONLY
+///   at `BUDDY_TX_*_VMA` in `CR3[owner]` (`RW- | NX`) and ONLY at `BUDDY_RX_*_VMA` in buddy
+///   `CR3[owner ^ 1]` (`R-- | NX`); ZERO pages of `slab_phys[owner]` are mapped in any other pod
+///   or at any non-buddy VMA.
+/// - `(B-3)` Non-aliasing with page-table `ARENA` frames, `shared_ro_frames`, and `mmio_frames`.
+pub open spec fn spec_buddy_pods_isolated(
+    arenas: Seq<&PageTableArena>,
+    cfg: &BuddyPodConfig,
+    shared_ro_frames: ISet<u64>,
+    single_writer_frames: Seq<(nat, u64)>,
+    mmio_frames: ISet<u64>,
+) -> bool {
+    &&& arenas.len() == cfg.num_cores as int
+    &&& spec_buddy_config_valid(cfg)
+    &&& spec_smp_arenas_isolated(arenas, shared_ro_frames, single_writer_frames, mmio_frames)
+    // (B-1) Exact fixed-VMA TX/guard/RX mappings on every core
+    &&& forall|c: int, va: u64|
+        0 <= c < arenas.len()
+            && (BUDDY_TX_PUB_VMA as u64) <= va
+            && (va as int) < (BUDDY_TX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int) ==>
+            #[trigger] spec_translate_4level_arena(arenas[c], va) == Some(Translation {
+                phys: ((cfg.slab_phys@[c] as int) + (va as int) - (BUDDY_TX_PUB_VMA as int)) as u64,
+                writable: true,
+                executable: false,
+                user: false,
+                pwt: false,
+                pcd: false,
+                global: false,
+                is_huge: false,
+            })
+    &&& forall|c: int, va: u64|
+        0 <= c < arenas.len()
+            && (BUDDY_GUARD_VMA as u64) <= va
+            && va < (BUDDY_RX_PUB_VMA as u64) ==>
+            #[trigger] spec_translate_4level_arena(arenas[c], va) == None::<Translation>
+    &&& forall|c: int, va: u64|
+        0 <= c < arenas.len()
+            && (BUDDY_RX_PUB_VMA as u64) <= va
+            && (va as int) < (BUDDY_RX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int) ==>
+            #[trigger] spec_translate_4level_arena(arenas[c], va) == Some(Translation {
+                phys: ((spec_core_rx_slab_pa(cfg, c) as int) + (va as int) - (BUDDY_RX_PUB_VMA as int)) as u64,
+                writable: false,
+                executable: false,
+                user: false,
+                pwt: false,
+                pcd: false,
+                global: false,
+                is_huge: false,
+            })
+    // (B-2) Strict single-VMA, intra-pod single-writer & cross-pod non-aliasing across all canonical VMAs
+    &&& forall|c: int, owner: int, va: u64|
+        0 <= c < arenas.len()
+            && 0 <= owner < arenas.len()
+            && spec_is_canonical_48(va) ==>
+            match #[trigger] spec_translate_4level_arena(arenas[c], va) {
+                Some(tr) => spec_pa_in_buddy_slab(#[trigger] cfg.slab_phys@[owner], tr.phys & PAGE_MASK) ==> {
+                    &&& !tr.executable
+                    &&& !tr.pwt
+                    &&& !tr.pcd
+                    &&& (c == owner ==> (
+                        (BUDDY_TX_PUB_VMA as u64) <= va
+                            && (va as int) < (BUDDY_TX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int)
+                    ))
+                    &&& (c != owner ==> (
+                        spec_same_pod(c, owner)
+                            && !tr.writable
+                            && (BUDDY_RX_PUB_VMA as u64) <= va
+                            && (va as int) < (BUDDY_RX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int)
+                    ))
+                },
+                None => true,
+            }
+    &&& ((cfg.num_cores as int) % 2 == 1 ==>
+        forall|c: int, va: u64|
+            0 <= c < arenas.len() && spec_is_canonical_48(va) ==>
+                match #[trigger] spec_translate_4level_arena(arenas[c], va) {
+                    Some(tr) => spec_pa_in_buddy_slab(cfg.standalone_rx_dummy_pa, tr.phys & PAGE_MASK) ==> {
+                        &&& c == arenas.len() - 1
+                        &&& !tr.writable
+                        &&& !tr.executable
+                        &&& !tr.pwt
+                        &&& !tr.pcd
+                        &&& (BUDDY_RX_PUB_VMA as u64) <= va
+                        &&& (va as int) < (BUDDY_RX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int)
+                    },
+                    None => true,
+                })
+    // (B-3) Disjointness from all page-table ARENA frames, shared-RO, and MMIO frames
+    &&& forall|owner: int, pa: u64|
+        0 <= owner < arenas.len()
+            && #[trigger] spec_pa_in_buddy_slab(cfg.slab_phys@[owner], pa) ==> (
+            !spec_is_any_arena_pt_frame(arenas, pa)
+                && !shared_ro_frames.contains(pa)
+                && !mmio_frames.contains(pa)
+        )
+    &&& ((cfg.num_cores as int) % 2 == 1 ==>
+        forall|pa: u64|
+            #[trigger] spec_pa_in_buddy_slab(cfg.standalone_rx_dummy_pa, pa) ==> (
+                !spec_is_any_arena_pt_frame(arenas, pa)
+                    && !shared_ro_frames.contains(pa)
+                    && !mmio_frames.contains(pa)
+            ))
+}
+
+/// Master Theorem: Stage 2 Buddy Pod intra-pod single-writer & cross-pod hardware isolation,
+/// composed with [`theorem_smp_same_vma_cr3_isolation`] `(I-1)..(I-5)`.
+pub proof fn theorem_smp_buddy_pod_isolation(
+    arenas: Seq<&PageTableArena>,
+    cfg: &BuddyPodConfig,
+    shared_ro_frames: ISet<u64>,
+    single_writer_frames: Seq<(nat, u64)>,
+    mmio_frames: ISet<u64>,
+)
+    requires
+        spec_buddy_pods_isolated(arenas, cfg, shared_ro_frames, single_writer_frames, mmio_frames),
+    ensures
+        // 1. All (I-1)..(I-5) guarantees from `theorem_smp_same_vma_cr3_isolation`
+        forall|c: int, va: u64| 0 <= c < arenas.len() ==> {
+            &&& spec_arena_ad_preset(arenas[c])
+            &&& match #[trigger] spec_translate_4level_arena(arenas[c], va) {
+                Some(tr) => {
+                    &&& !(tr.writable && tr.executable)
+                    &&& !tr.user
+                    &&& !tr.global
+                    &&& !tr.is_huge
+                    &&& tr.phys != 0
+                    &&& (tr.phys as int) < spec_phys_limit(arenas[c].max_phys_bits)
+                },
+                None => true,
+            }
+        },
+        // 2. Intra-pod single-writer discipline: `slab_phys[owner]` is writable ONLY at
+        //    `BUDDY_TX_*_VMA` in `CR3[owner]` and readable ONLY at `BUDDY_RX_*_VMA` in
+        //    buddy `CR3[owner ^ 1]` (never writable or executable by any other core)
+        forall|c: int, owner: int, va: u64|
+            0 <= c < arenas.len()
+                && 0 <= owner < arenas.len()
+                && spec_is_canonical_48(va) ==>
+                match #[trigger] spec_translate_4level_arena(arenas[c], va) {
+                    Some(tr) => spec_pa_in_buddy_slab(#[trigger] cfg.slab_phys@[owner], tr.phys & PAGE_MASK) ==> {
+                        &&& !tr.executable
+                        &&& (tr.writable ==> (
+                            c == owner
+                                && (BUDDY_TX_PUB_VMA as u64) <= va
+                                && (va as int) < (BUDDY_TX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int)
+                        ))
+                        &&& (c != owner ==> (
+                            c == spec_buddy_peer(owner)
+                                && !tr.writable
+                                && (BUDDY_RX_PUB_VMA as u64) <= va
+                                && (va as int) < (BUDDY_RX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int)
+                        ))
+                    },
+                    None => true,
+                },
+        // 3. Cross-pod non-aliasing: if `(c1 / 2) != (c2 / 2)`, `CR3[c1]` maps ZERO pages of
+        //    `slab_phys[c2]` (neither readable nor writable!)
+        forall|c1: int, c2: int, va: u64|
+            0 <= c1 < arenas.len()
+                && 0 <= c2 < arenas.len()
+                && !spec_same_pod(c1, c2)
+                && spec_is_canonical_48(va) ==>
+                match #[trigger] spec_translate_4level_arena(arenas[c1], va) {
+                    Some(tr) => !spec_pa_in_buddy_slab(#[trigger] cfg.slab_phys@[c2], tr.phys & PAGE_MASK),
+                    None => true,
+                },
+        // 4. Unmapped 1,768 KiB guard (`0x1_6024_6000..0x1_6040_0000`) on every core
+        forall|c: int, va: u64|
+            0 <= c < arenas.len()
+                && (BUDDY_GUARD_VMA as u64) <= va
+                && va < (BUDDY_RX_PUB_VMA as u64) ==>
+                #[trigger] spec_translate_4level_arena(arenas[c], va) == None::<Translation>,
+        // 5. Non-aliasing with PTs, shared-RO, MMIO, and every non-buddy VMA (PE sections,
+        //    stacks, `boot_seed_pa`, `core0_ctrl_pa`, etc.)
+        forall|owner: int, pa: u64|
+            0 <= owner < arenas.len()
+                && #[trigger] spec_pa_in_buddy_slab(cfg.slab_phys@[owner], pa) ==> (
+                !spec_is_any_arena_pt_frame(arenas, pa)
+                    && !shared_ro_frames.contains(pa)
+                    && !mmio_frames.contains(pa)
+            ),
+        forall|c: int, owner: int, va: u64|
+            0 <= c < arenas.len()
+                && 0 <= owner < arenas.len()
+                && spec_is_canonical_48(va)
+                && !(
+                    ((BUDDY_TX_PUB_VMA as u64) <= va
+                        && (va as int) < (BUDDY_TX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int))
+                    || ((BUDDY_RX_PUB_VMA as u64) <= va
+                        && (va as int) < (BUDDY_RX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int))
+                ) ==>
+                match #[trigger] spec_translate_4level_arena(arenas[c], va) {
+                    Some(tr) => !spec_pa_in_buddy_slab(#[trigger] cfg.slab_phys@[owner], tr.phys & PAGE_MASK),
+                    None => true,
+                },
+{
+    theorem_smp_same_vma_cr3_isolation(arenas, shared_ro_frames, single_writer_frames, mmio_frames);
+    assert forall|c: int, owner: int, va: u64|
+        0 <= c < arenas.len()
+            && 0 <= owner < arenas.len()
+            && spec_is_canonical_48(va) implies
+            match #[trigger] spec_translate_4level_arena(arenas[c], va) {
+                Some(tr) => spec_pa_in_buddy_slab(#[trigger] cfg.slab_phys@[owner], tr.phys & PAGE_MASK) ==> {
+                    &&& !tr.executable
+                    &&& (tr.writable ==> (
+                        c == owner
+                            && (BUDDY_TX_PUB_VMA as u64) <= va
+                            && (va as int) < (BUDDY_TX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int)
+                    ))
+                    &&& (c != owner ==> (
+                        c == spec_buddy_peer(owner)
+                            && !tr.writable
+                            && (BUDDY_RX_PUB_VMA as u64) <= va
+                            && (va as int) < (BUDDY_RX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int)
+                    ))
+                },
+                None => true,
+            } by {
+        if let Some(tr) = spec_translate_4level_arena(arenas[c], va) {
+            if spec_pa_in_buddy_slab(cfg.slab_phys@[owner], tr.phys & PAGE_MASK) && c != owner {
+                assert(spec_same_pod(c, owner));
+                assert(c == spec_buddy_peer(owner));
+            }
+        }
+    }
+}
+
+proof fn lemma_buddy_tx_indices_iff(va: u64)
+    requires
+        spec_is_canonical_48(va),
+    ensures
+        ((BUDDY_TX_PUB_VMA as u64) <= va && va < ((BUDDY_TX_PUB_VMA + BUDDY_SLAB_BYTES) as u64))
+        <==>
+        (spec_pml4_idx(va) == 0 && spec_pdpt_idx(va) == 5 && spec_pd_idx(va) == 257 && 0 <= spec_pt_idx(va) < 70),
+{
+    assert((va < 0x0000_8000_0000_0000u64 || va >= 0xffff_8000_0000_0000u64) ==> (
+        (0x1_6020_0000u64 <= va && va < 0x1_6024_6000u64)
+        <==>
+        (((va >> 39u64) & 0x1ffu64) == 0u64
+            && ((va >> 30u64) & 0x1ffu64) == 5u64
+            && ((va >> 21u64) & 0x1ffu64) == 257u64
+            && ((va >> 12u64) & 0x1ffu64) < 70u64)
+    )) by (bit_vector);
+}
+
+proof fn lemma_buddy_rx_indices_iff(va: u64)
+    requires
+        spec_is_canonical_48(va),
+    ensures
+        ((BUDDY_RX_PUB_VMA as u64) <= va && va < ((BUDDY_RX_PUB_VMA + BUDDY_SLAB_BYTES) as u64))
+        <==>
+        (spec_pml4_idx(va) == 0 && spec_pdpt_idx(va) == 5 && spec_pd_idx(va) == 258 && 0 <= spec_pt_idx(va) < 70),
+{
+    assert((va < 0x0000_8000_0000_0000u64 || va >= 0xffff_8000_0000_0000u64) ==> (
+        (0x1_6040_0000u64 <= va && va < 0x1_6044_6000u64)
+        <==>
+        (((va >> 39u64) & 0x1ffu64) == 0u64
+            && ((va >> 30u64) & 0x1ffu64) == 5u64
+            && ((va >> 21u64) & 0x1ffu64) == 258u64
+            && ((va >> 12u64) & 0x1ffu64) < 70u64)
+    )) by (bit_vector);
+}
+
+/// Helper: map `num_pages` contiguous 4 KiB pages `[base_va, base_va + num_pages * 4096)`
+/// to `[base_pa, base_pa + num_pages * 4096)` with write-back NX flags (`RW-` or `R--`),
+/// preserving `arena.wf()` and every translation outside `[base_va, base_va + num_pages * 4096)`.
+fn map_contiguous_vma_to_phys(
+    arena: &mut PageTableArena,
+    base_va: u64,
+    base_pa: u64,
+    num_pages: usize,
+    writable: bool,
+) -> (res: Result<(), MmuError>)
+    requires
+        old(arena).wf(),
+        (base_va & 0xfffu64) == 0,
+        (base_pa & 0xfffu64) == 0,
+        base_va != 0,
+        base_pa != 0,
+        (base_va as int) + (num_pages as int) * 4096 <= CANONICAL_LOWER_LIMIT as int,
+        (base_pa as int) + (num_pages as int) * 4096 <= spec_phys_limit(old(arena).max_phys_bits),
+    ensures
+        final(arena).wf(),
+        final(arena).pml4_base == old(arena).pml4_base,
+        final(arena).pool_base == old(arena).pool_base,
+        final(arena).max_phys_bits == old(arena).max_phys_bits,
+        match res {
+            Ok(()) => {
+                &&& forall|va: u64|
+                    base_va <= va && (va as int) < (base_va as int) + (num_pages as int) * 4096 ==>
+                        #[trigger] spec_translate_4level_arena(final(arena), va) == Some(Translation {
+                            phys: ((base_pa as int) + (va as int) - (base_va as int)) as u64,
+                            writable,
+                            executable: false,
+                            user: false,
+                            pwt: false,
+                            pcd: false,
+                            global: false,
+                            is_huge: false,
+                        })
+                &&& forall|va: u64|
+                    va < base_va || (va as int) >= (base_va as int) + (num_pages as int) * 4096 ==>
+                        #[trigger] spec_translate_4level_arena(final(arena), va)
+                            == spec_translate_4level_arena(old(arena), va)
+            },
+            Err(_) => true,
+        },
+{
+    let flags = if writable {
+        PTE_PRESENT | PTE_WRITABLE | PTE_ACCESSED | PTE_DIRTY | PTE_NX
+    } else {
+        PTE_PRESENT | PTE_ACCESSED | PTE_NX
+    };
+    proof {
+        lemma_fixed_leaf_flags();
+        lemma_phys_limit_bounds(arena.max_phys_bits);
+    }
+
+    let mut p: usize = 0;
+    while p < num_pages
+        invariant
+            old(arena).wf(),
+            arena.wf(),
+            arena.pml4_base == old(arena).pml4_base,
+            arena.pool_base == old(arena).pool_base,
+            arena.max_phys_bits == old(arena).max_phys_bits,
+            spec_valid_leaf_flags(flags),
+            ((flags & PTE_WRITABLE) != 0) == writable,
+            (flags & PTE_NX) != 0,
+            (flags & PTE_PWT) == 0,
+            (flags & PTE_PCD) == 0,
+            (base_va & 0xfffu64) == 0,
+            (base_pa & 0xfffu64) == 0,
+            base_va != 0,
+            base_pa != 0,
+            (base_va as int) + (num_pages as int) * 4096 <= CANONICAL_LOWER_LIMIT as int,
+            (base_pa as int) + (num_pages as int) * 4096 <= spec_phys_limit(arena.max_phys_bits),
+            0 <= p <= num_pages,
+            forall|va: u64|
+                base_va <= va && (va as int) < (base_va as int) + (p as int) * 4096 ==>
+                    #[trigger] spec_translate_4level_arena(arena, va) == Some(Translation {
+                        phys: ((base_pa as int) + (va as int) - (base_va as int)) as u64,
+                        writable,
+                        executable: false,
+                        user: false,
+                        pwt: false,
+                        pcd: false,
+                        global: false,
+                        is_huge: false,
+                    }),
+            forall|va: u64|
+                va < base_va || (va as int) >= (base_va as int) + (p as int) * 4096 ==>
+                    #[trigger] spec_translate_4level_arena(arena, va)
+                        == spec_translate_4level_arena(old(arena), va),
+        decreases num_pages - p,
+    {
+        let page_va = base_va + (p as u64) * 4096u64;
+        let page_pa = base_pa + (p as u64) * 4096u64;
+        let ghost pre_arena = *arena;
+        if let Err(e) = arena.map_page_4k(page_va, page_pa, flags) {
+            return Err(e);
+        }
+        proof {
+            lemma_aligned_mod_4k(base_va);
+            lemma_aligned_mod_4k(base_pa);
+            assert(page_va % 4096u64 == 0u64);
+            assert(page_pa % 4096u64 == 0u64);
+            assert((page_va & 0xfffu64) == 0u64) by (bit_vector)
+                requires page_va % 4096u64 == 0u64;
+            assert((page_pa & 0xfffu64) == 0u64) by (bit_vector)
+                requires page_pa % 4096u64 == 0u64;
+            assert forall|va: u64|
+                base_va <= va && (va as int) < (base_va as int) + ((p as int) + 1) * 4096 implies
+                #[trigger] spec_translate_4level_arena(arena, va) == Some(Translation {
+                    phys: ((base_pa as int) + (va as int) - (base_va as int)) as u64,
+                    writable,
+                    executable: false,
+                    user: false,
+                    pwt: false,
+                    pcd: false,
+                    global: false,
+                    is_huge: false,
+                }) by {
+                if (va as int) < (page_va as int) {
+                    PageTableArena::lemma_outside_aligned_page_shift(va, page_va);
+                    assert(spec_translate_4level_arena(arena, va)
+                        == spec_translate_4level_arena(&pre_arena, va));
+                } else {
+                    let off = (va - page_va) as u64;
+                    lemma_add_off_same_page(page_va, off);
+                    assert((va >> 12u64) == (page_va >> 12u64));
+                    assert(spec_page_off_4k(va) == off);
+                    lemma_phys_limit_bounds(arena.max_phys_bits);
+                    assert((1u64 << 52u64) == 0x0010_0000_0000_0000u64) by (bit_vector);
+                    lemma_or_eq_add_4k(page_pa, off);
+                    assert(((page_pa + off) as int) == (base_pa as int) + (va as int) - (base_va as int));
+                }
+            }
+            assert forall|va: u64|
+                va < base_va || (va as int) >= (base_va as int) + ((p as int) + 1) * 4096 implies
+                #[trigger] spec_translate_4level_arena(arena, va)
+                    == spec_translate_4level_arena(old(arena), va) by {
+                PageTableArena::lemma_outside_aligned_page_shift(va, page_va);
+                assert(spec_translate_4level_arena(arena, va)
+                    == spec_translate_4level_arena(&pre_arena, va));
+            }
+        }
+        p += 1;
+    }
+    Ok(())
+}
+
+/// Helper: verify `[base_va, base_va + num_pages * 4096)` translates cleanly to
+/// `[base_pa, base_pa + num_pages * 4096)` with write-back NX flags (`writable` or RO).
+fn verify_vma_range_maps_to_phys(
+    arena: &PageTableArena,
+    base_va: u64,
+    base_pa: u64,
+    num_pages: usize,
+    writable: bool,
+) -> (ok: bool)
+    requires
+        arena.wf(),
+        (base_va & 0xfffu64) == 0,
+        (base_va as int) + (num_pages as int) * 4096 <= CANONICAL_LOWER_LIMIT as int,
+    ensures
+        ok ==> (
+            (base_pa & 0xfffu64) == 0
+            && (base_pa as int) + (num_pages as int) * 4096 <= (u64::MAX as int) + 1
+            && forall|va: u64|
+                base_va <= va && (va as int) < (base_va as int) + (num_pages as int) * 4096 ==>
+                    #[trigger] spec_translate_4level_arena(arena, va) == Some(Translation {
+                        phys: ((base_pa as int) + (va as int) - (base_va as int)) as u64,
+                        writable,
+                        executable: false,
+                        user: false,
+                        pwt: false,
+                        pcd: false,
+                        global: false,
+                        is_huge: false,
+                    })
+        ),
+{
+    if (base_pa & 0xfffu64) != 0 {
+        return false;
+    }
+    if (base_pa as u128) + (num_pages as u128) * 4096u128 > (u64::MAX as u128) + 1u128 {
+        return false;
+    }
+    let mut p: usize = 0;
+    while p < num_pages
+        invariant
+            arena.wf(),
+            (base_va & 0xfffu64) == 0,
+            (base_pa & 0xfffu64) == 0,
+            (base_va as int) + (num_pages as int) * 4096 <= CANONICAL_LOWER_LIMIT as int,
+            (base_pa as int) + (num_pages as int) * 4096 <= (u64::MAX as int) + 1,
+            0 <= p <= num_pages,
+            forall|va: u64|
+                base_va <= va && (va as int) < (base_va as int) + (p as int) * 4096 ==>
+                    #[trigger] spec_translate_4level_arena(arena, va) == Some(Translation {
+                        phys: ((base_pa as int) + (va as int) - (base_va as int)) as u64,
+                        writable,
+                        executable: false,
+                        user: false,
+                        pwt: false,
+                        pcd: false,
+                        global: false,
+                        is_huge: false,
+                    }),
+        decreases num_pages - p,
+    {
+        let page_va = base_va + (p as u64) * 4096u64;
+        let page_pa = base_pa + (p as u64) * 4096u64;
+        let Some(tr) = arena.lookup_effective(page_va) else {
+            return false;
+        };
+        if tr.phys != page_pa
+            || tr.writable != writable
+            || tr.executable
+            || tr.user
+            || tr.pwt
+            || tr.pcd
+            || tr.global
+            || tr.is_huge
+        {
+            return false;
+        }
+        proof {
+            lemma_aligned_mod_4k(base_va);
+            assert(page_va % 4096u64 == 0u64);
+            assert((page_va & 0xfffu64) == 0u64) by (bit_vector)
+                requires page_va % 4096u64 == 0u64;
+            assert forall|va: u64|
+                base_va <= va && (va as int) < (base_va as int) + ((p as int) + 1) * 4096 implies
+                #[trigger] spec_translate_4level_arena(arena, va) == Some(Translation {
+                    phys: ((base_pa as int) + (va as int) - (base_va as int)) as u64,
+                    writable,
+                    executable: false,
+                    user: false,
+                    pwt: false,
+                    pcd: false,
+                    global: false,
+                    is_huge: false,
+                }) by {
+                if (va as int) >= (page_va as int) {
+                    lemma_same_page_translation_offset(arena, page_va, va);
+                }
+            }
+        }
+        p += 1;
+    }
+    true
+}
+
+/// Verified Stage 2 Buddy Slab mapper for Core 0 and APs:
+/// - Maps `BUDDY_TX_{PUB,SEC,CT}_VMA` (`0x1_6020_0000..0x1_6024_6000`, 70 pages) `RW- | NX`
+///   to `tx_slab_pa..+0x46000`.
+/// - Leaves the `1,768 KiB` guard `BUDDY_GUARD_VMA..BUDDY_RX_PUB_VMA` (`0x1_6024_6000..0x1_6040_0000`)
+///   strictly unmapped.
+/// - Maps `BUDDY_RX_{PUB,SEC,CT}_VMA` (`0x1_6040_0000..0x1_6044_6000`, 70 pages) `R-- | NX`
+///   to `rx_slab_pa..+0x46000`.
+/// - Rejects null, unaligned, `>= MAXPHYADDR`, overlapping TX/RX, kernel-image or arena-PT
+///   aliasing, or pre-existing mappings inside the buddy VMA window; preserves `arena.wf()` and
+///   every translation outside `BUDDY_TX_*_VMA` and `BUDDY_RX_*_VMA`.
+pub fn map_buddy_slabs_checked(
+    arena: &mut PageTableArena,
+    tx_slab_pa: u64,
+    rx_slab_pa: u64,
+    kernel_img_start: usize,
+    kernel_img_end: usize,
+) -> (res: Result<(), MmuError>)
+    requires
+        old(arena).wf(),
+    ensures
+        final(arena).wf(),
+        final(arena).pml4_base == old(arena).pml4_base,
+        final(arena).pool_base == old(arena).pool_base,
+        final(arena).max_phys_bits == old(arena).max_phys_bits,
+        match res {
+            Ok(()) => {
+                &&& forall|va: u64|
+                    (BUDDY_TX_PUB_VMA as u64) <= va
+                        && (va as int) < (BUDDY_TX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int) ==>
+                        #[trigger] spec_translate_4level_arena(final(arena), va) == Some(Translation {
+                            phys: ((tx_slab_pa as int) + (va as int) - (BUDDY_TX_PUB_VMA as int)) as u64,
+                            writable: true,
+                            executable: false,
+                            user: false,
+                            pwt: false,
+                            pcd: false,
+                            global: false,
+                            is_huge: false,
+                        })
+                &&& forall|va: u64|
+                    (BUDDY_GUARD_VMA as u64) <= va && va < (BUDDY_RX_PUB_VMA as u64) ==>
+                        #[trigger] spec_translate_4level_arena(final(arena), va) == None::<Translation>
+                &&& forall|va: u64|
+                    (BUDDY_RX_PUB_VMA as u64) <= va
+                        && (va as int) < (BUDDY_RX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int) ==>
+                        #[trigger] spec_translate_4level_arena(final(arena), va) == Some(Translation {
+                            phys: ((rx_slab_pa as int) + (va as int) - (BUDDY_RX_PUB_VMA as int)) as u64,
+                            writable: false,
+                            executable: false,
+                            user: false,
+                            pwt: false,
+                            pcd: false,
+                            global: false,
+                            is_huge: false,
+                        })
+                &&& forall|va: u64|
+                    !(
+                        ((BUDDY_TX_PUB_VMA as u64) <= va
+                            && (va as int) < (BUDDY_TX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int))
+                        || ((BUDDY_RX_PUB_VMA as u64) <= va
+                            && (va as int) < (BUDDY_RX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int))
+                    ) ==>
+                        #[trigger] spec_translate_4level_arena(final(arena), va)
+                            == spec_translate_4level_arena(old(arena), va)
+            },
+            Err(_) => true,
+        },
+{
+    if tx_slab_pa == 0 || rx_slab_pa == 0 {
+        return Err(MmuError::OverlapsNullPage);
+    }
+    if (tx_slab_pa & 0xfffu64) != 0 || (rx_slab_pa & 0xfffu64) != 0 {
+        return Err(MmuError::UnalignedAddress);
+    }
+    let slab_bytes = BUDDY_SLAB_BYTES as u64;
+    let Some(tx_end) = tx_slab_pa.checked_add(slab_bytes) else {
+        return Err(MmuError::AddressOverflow);
+    };
+    let Some(rx_end) = rx_slab_pa.checked_add(slab_bytes) else {
+        return Err(MmuError::AddressOverflow);
+    };
+    let limit = phys_limit_exec(arena.max_phys_bits);
+    if tx_end > limit || rx_end > limit {
+        return Err(MmuError::PhysOutOfRange);
+    }
+    if !(tx_end <= rx_slab_pa || rx_end <= tx_slab_pa) {
+        return Err(MmuError::OverlapsUnexpectedMapping);
+    }
+    let img_s = kernel_img_start as u64;
+    let img_e = kernel_img_end as u64;
+    if (BUDDY_TX_PUB_VMA as u64) < img_e
+        && ((BUDDY_RX_PUB_VMA + BUDDY_SLAB_BYTES) as u64) > img_s
+    {
+        return Err(MmuError::OverlapsKernelImage);
+    }
+    if (tx_slab_pa < img_e && tx_end > img_s) || (rx_slab_pa < img_e && rx_end > img_s) {
+        return Err(MmuError::OverlapsKernelImage);
+    }
+    let pml4_s = arena.pml4_base;
+    let pml4_e = pml4_s + 4096u64;
+    let pool_s = arena.pool_base;
+    let pool_e = pool_s + (PT_POOL_PAGES as u64) * 4096u64;
+    if (tx_slab_pa < pml4_e && tx_end > pml4_s)
+        || (rx_slab_pa < pml4_e && rx_end > pml4_s)
+        || (tx_slab_pa < pool_e && tx_end > pool_s)
+        || (rx_slab_pa < pool_e && rx_end > pool_s)
+    {
+        return Err(MmuError::OverlapsUnexpectedMapping);
+    }
+
+    proof {
+        assert((BUDDY_TX_PUB_VMA as u64 & 0xfffu64) == 0u64) by (bit_vector);
+        assert((BUDDY_GUARD_VMA as u64 & 0xfffu64) == 0u64) by (bit_vector);
+        assert((BUDDY_RX_PUB_VMA as u64 & 0xfffu64) == 0u64) by (bit_vector);
+    }
+    if !ap_verify_unmapped_range(arena, BUDDY_TX_PUB_VMA as u64, BUDDY_SLAB_PAGES)
+        || !ap_verify_unmapped_range(arena, BUDDY_GUARD_VMA as u64, BUDDY_GUARD_PAGES)
+        || !ap_verify_unmapped_range(arena, BUDDY_RX_PUB_VMA as u64, BUDDY_SLAB_PAGES)
+    {
+        return Err(MmuError::OverlapsUnexpectedMapping);
+    }
+
+    if let Err(e) = map_contiguous_vma_to_phys(
+        arena,
+        BUDDY_TX_PUB_VMA as u64,
+        tx_slab_pa,
+        BUDDY_SLAB_PAGES,
+        true,
+    ) {
+        return Err(e);
+    }
+    let ghost mid = *arena;
+    if let Err(e) = map_contiguous_vma_to_phys(
+        arena,
+        BUDDY_RX_PUB_VMA as u64,
+        rx_slab_pa,
+        BUDDY_SLAB_PAGES,
+        false,
+    ) {
+        return Err(e);
+    }
+    proof {
+        assert forall|va: u64|
+            (BUDDY_TX_PUB_VMA as u64) <= va
+                && (va as int) < (BUDDY_TX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int) implies
+            #[trigger] spec_translate_4level_arena(arena, va) == Some(Translation {
+                phys: ((tx_slab_pa as int) + (va as int) - (BUDDY_TX_PUB_VMA as int)) as u64,
+                writable: true,
+                executable: false,
+                user: false,
+                pwt: false,
+                pcd: false,
+                global: false,
+                is_huge: false,
+            }) by {
+            assert(va < BUDDY_RX_PUB_VMA as u64);
+            assert(spec_translate_4level_arena(arena, va) == spec_translate_4level_arena(&mid, va));
+        }
+        assert forall|va: u64|
+            (BUDDY_GUARD_VMA as u64) <= va && va < (BUDDY_RX_PUB_VMA as u64) implies
+            #[trigger] spec_translate_4level_arena(arena, va) == None::<Translation> by {
+            assert(spec_translate_4level_arena(arena, va) == spec_translate_4level_arena(&mid, va));
+            assert(spec_translate_4level_arena(&mid, va) == spec_translate_4level_arena(old(arena), va));
+        }
+    }
+    Ok(())
+}
+
+fn check_buddy_config_valid_exec(cfg: &BuddyPodConfig) -> (ok: bool)
+    ensures
+        ok ==> spec_buddy_config_valid(cfg),
+{
+    if cfg.num_cores == 0 || cfg.num_cores > MAX_SMP_CORES {
+        return false;
+    }
+    let slab_bytes = BUDDY_SLAB_BYTES as u128;
+    let mut c: usize = 0;
+    while c < cfg.num_cores
+        invariant
+            1 <= cfg.num_cores <= MAX_SMP_CORES,
+            slab_bytes == BUDDY_SLAB_BYTES as u128,
+            0 <= c <= cfg.num_cores,
+            forall|k: int| 0 <= k < c as int ==> {
+                let s = #[trigger] cfg.slab_phys@[k];
+                s != 0
+                    && (s & 0xfffu64) == 0
+                    && (s as int) + (BUDDY_SLAB_BYTES as int) <= (u64::MAX as int) + 1
+            },
+        decreases cfg.num_cores - c,
+    {
+        let s = cfg.slab_phys[c];
+        if s == 0 || (s & 0xfffu64) != 0 || (s as u128) + slab_bytes > (u64::MAX as u128) + 1u128 {
+            return false;
+        }
+        c += 1;
+    }
+
+    let mut c1: usize = 0;
+    while c1 < cfg.num_cores
+        invariant
+            1 <= cfg.num_cores <= MAX_SMP_CORES,
+            slab_bytes == BUDDY_SLAB_BYTES as u128,
+            0 <= c1 <= cfg.num_cores,
+            forall|k: int| 0 <= k < cfg.num_cores as int ==> {
+                let s = #[trigger] cfg.slab_phys@[k];
+                s != 0
+                    && (s & 0xfffu64) == 0
+                    && (s as int) + (BUDDY_SLAB_BYTES as int) <= (u64::MAX as int) + 1
+            },
+            forall|a: int, b: int|
+                0 <= a < c1 as int && 0 <= b < cfg.num_cores as int && a != b ==> (
+                    ((#[trigger] cfg.slab_phys@[a]) as int) + (BUDDY_SLAB_BYTES as int)
+                        <= (#[trigger] cfg.slab_phys@[b]) as int
+                    || (cfg.slab_phys@[b] as int) + (BUDDY_SLAB_BYTES as int)
+                        <= cfg.slab_phys@[a] as int
+                ),
+        decreases cfg.num_cores - c1,
+    {
+        let s1 = cfg.slab_phys[c1] as u128;
+        let e1 = s1 + slab_bytes;
+        let mut c2: usize = 0;
+        while c2 < cfg.num_cores
+            invariant
+                1 <= cfg.num_cores <= MAX_SMP_CORES,
+                slab_bytes == BUDDY_SLAB_BYTES as u128,
+                0 <= c1 < cfg.num_cores,
+                0 <= c2 <= cfg.num_cores,
+                s1 == cfg.slab_phys@[c1 as int] as u128,
+                e1 == s1 + slab_bytes,
+                forall|a: int, b: int|
+                    0 <= a < c1 as int && 0 <= b < cfg.num_cores as int && a != b ==> (
+                        ((#[trigger] cfg.slab_phys@[a]) as int) + (BUDDY_SLAB_BYTES as int)
+                            <= (#[trigger] cfg.slab_phys@[b]) as int
+                        || (cfg.slab_phys@[b] as int) + (BUDDY_SLAB_BYTES as int)
+                            <= cfg.slab_phys@[a] as int
+                    ),
+                forall|b: int|
+                    0 <= b < c2 as int && (c1 as int) != b ==> (
+                        (cfg.slab_phys@[c1 as int] as int) + (BUDDY_SLAB_BYTES as int)
+                            <= (#[trigger] cfg.slab_phys@[b]) as int
+                        || (cfg.slab_phys@[b] as int) + (BUDDY_SLAB_BYTES as int)
+                            <= cfg.slab_phys@[c1 as int] as int
+                    ),
+            decreases cfg.num_cores - c2,
+        {
+            if c1 != c2 {
+                let s2 = cfg.slab_phys[c2] as u128;
+                let e2 = s2 + slab_bytes;
+                if !(e1 <= s2 || e2 <= s1) {
+                    return false;
+                }
+            }
+            c2 += 1;
+        }
+        c1 += 1;
+    }
+
+    if cfg.num_cores % 2 == 1 {
+        let d = cfg.standalone_rx_dummy_pa;
+        if d == 0 || (d & 0xfffu64) != 0 || (d as u128) + slab_bytes > (u64::MAX as u128) + 1u128 {
+            return false;
+        }
+        let ds = d as u128;
+        let de = ds + slab_bytes;
+        let mut k: usize = 0;
+        while k < cfg.num_cores
+            invariant
+                1 <= cfg.num_cores <= MAX_SMP_CORES,
+                slab_bytes == BUDDY_SLAB_BYTES as u128,
+                d == cfg.standalone_rx_dummy_pa,
+                ds == d as u128,
+                de == ds + slab_bytes,
+                0 <= k <= cfg.num_cores,
+                forall|j: int| 0 <= j < k as int ==> (
+                    ((#[trigger] cfg.slab_phys@[j]) as int) + (BUDDY_SLAB_BYTES as int) <= d as int
+                    || (d as int) + (BUDDY_SLAB_BYTES as int) <= cfg.slab_phys@[j] as int
+                ),
+            decreases cfg.num_cores - k,
+        {
+            let sk = cfg.slab_phys[k] as u128;
+            let ek = sk + slab_bytes;
+            if !(ek <= ds || de <= sk) {
+                return false;
+            }
+            k += 1;
+        }
+    }
+    true
+}
+
+fn check_one_slab_disjoint_from_meta_exec(
+    arenas: &[&PageTableArena],
+    slab_base: u64,
+    shared_ro_ranges: &[PhysRange],
+    mmio_ranges: &[PhysRange],
+) -> (ok: bool)
+    requires
+        (slab_base & 0xfffu64) == 0,
+        (slab_base as int) + (BUDDY_SLAB_BYTES as int) <= (u64::MAX as int) + 1,
+        forall|k: int| 0 <= k < arenas@.len() ==> (#[trigger] arenas@[k]).wf(),
+        forall|i: int| 0 <= i < shared_ro_ranges@.len() ==> spec_phys_range_valid(#[trigger] shared_ro_ranges@[i]),
+        forall|i: int| 0 <= i < mmio_ranges@.len() ==> spec_phys_range_valid(#[trigger] mmio_ranges@[i]),
+    ensures
+        ok ==> forall|pa: u64|
+            #[trigger] spec_pa_in_buddy_slab(slab_base, pa) ==> (
+                !spec_is_any_arena_pt_frame(arenas@, pa)
+                    && !spec_phys_ranges_to_set(shared_ro_ranges@).contains(pa)
+                    && !spec_phys_ranges_to_set(mmio_ranges@).contains(pa)
+            ),
+{
+    let s = slab_base as u128;
+    let e = s + (BUDDY_SLAB_BYTES as u128);
+    let mut k: usize = 0;
+    while k < arenas.len()
+        invariant
+            (slab_base & 0xfffu64) == 0,
+            s == slab_base as u128,
+            e == s + (BUDDY_SLAB_BYTES as u128),
+            (slab_base as int) + (BUDDY_SLAB_BYTES as int) <= (u64::MAX as int) + 1,
+            0 <= k <= arenas@.len(),
+            forall|j: int| 0 <= j < arenas@.len() ==> (#[trigger] arenas@[j]).wf(),
+            forall|j: int, pa: u64|
+                0 <= j < k as int && spec_pa_in_buddy_slab(slab_base, pa) ==>
+                    !#[trigger] spec_is_arena_pt_frame(arenas@[j], pa),
+        decreases arenas@.len() - k,
+    {
+        let a = arenas[k];
+        let pml4_s = a.pml4_base as u128;
+        let pml4_e = pml4_s + 4096u128;
+        let pool_s = a.pool_base as u128;
+        let pool_e = pool_s + (PT_POOL_PAGES as u128) * 4096u128;
+        if !(e <= pml4_s || pml4_e <= s) || !(e <= pool_s || pool_e <= s) {
+            return false;
+        }
+        k += 1;
+    }
+
+    let mut ri: usize = 0;
+    while ri < shared_ro_ranges.len()
+        invariant
+            (slab_base & 0xfffu64) == 0,
+            s == slab_base as u128,
+            e == s + (BUDDY_SLAB_BYTES as u128),
+            0 <= ri <= shared_ro_ranges@.len(),
+            forall|i: int| 0 <= i < shared_ro_ranges@.len() ==> spec_phys_range_valid(#[trigger] shared_ro_ranges@[i]),
+            forall|i: int, pa: u64|
+                0 <= i < ri as int && spec_pa_in_buddy_slab(slab_base, pa) ==>
+                    !#[trigger] spec_pa_in_phys_range(shared_ro_ranges@[i], pa),
+        decreases shared_ro_ranges@.len() - ri,
+    {
+        let r = shared_ro_ranges[ri];
+        let rs = r.start_phys as u128;
+        let re = rs + (r.num_pages as u128) * 4096u128;
+        if !(e <= rs || re <= s) {
+            return false;
+        }
+        ri += 1;
+    }
+
+    let mut mi: usize = 0;
+    while mi < mmio_ranges.len()
+        invariant
+            (slab_base & 0xfffu64) == 0,
+            s == slab_base as u128,
+            e == s + (BUDDY_SLAB_BYTES as u128),
+            0 <= mi <= mmio_ranges@.len(),
+            forall|i: int| 0 <= i < mmio_ranges@.len() ==> spec_phys_range_valid(#[trigger] mmio_ranges@[i]),
+            forall|i: int, pa: u64|
+                0 <= i < mi as int && spec_pa_in_buddy_slab(slab_base, pa) ==>
+                    !#[trigger] spec_pa_in_phys_range(mmio_ranges@[i], pa),
+        decreases mmio_ranges@.len() - mi,
+    {
+        let r = mmio_ranges[mi];
+        let rs = r.start_phys as u128;
+        let re = rs + (r.num_pages as u128) * 4096u128;
+        if !(e <= rs || re <= s) {
+            return false;
+        }
+        mi += 1;
+    }
+    true
+}
+
+fn check_buddy_slabs_disjoint_from_meta_exec(
+    arenas: &[&PageTableArena],
+    cfg: &BuddyPodConfig,
+    shared_ro_ranges: &[PhysRange],
+    mmio_ranges: &[PhysRange],
+) -> (ok: bool)
+    requires
+        arenas@.len() == cfg.num_cores as int,
+        spec_buddy_config_valid(cfg),
+        forall|k: int| 0 <= k < arenas@.len() ==> (#[trigger] arenas@[k]).wf(),
+        forall|i: int| 0 <= i < shared_ro_ranges@.len() ==> spec_phys_range_valid(#[trigger] shared_ro_ranges@[i]),
+        forall|i: int| 0 <= i < mmio_ranges@.len() ==> spec_phys_range_valid(#[trigger] mmio_ranges@[i]),
+    ensures
+        ok ==> (
+            (forall|owner: int, pa: u64|
+                0 <= owner < arenas@.len()
+                    && #[trigger] spec_pa_in_buddy_slab(cfg.slab_phys@[owner], pa) ==> (
+                    !spec_is_any_arena_pt_frame(arenas@, pa)
+                        && !spec_phys_ranges_to_set(shared_ro_ranges@).contains(pa)
+                        && !spec_phys_ranges_to_set(mmio_ranges@).contains(pa)
+                ))
+            && ((cfg.num_cores as int) % 2 == 1 ==>
+                forall|pa: u64|
+                    #[trigger] spec_pa_in_buddy_slab(cfg.standalone_rx_dummy_pa, pa) ==> (
+                        !spec_is_any_arena_pt_frame(arenas@, pa)
+                            && !spec_phys_ranges_to_set(shared_ro_ranges@).contains(pa)
+                            && !spec_phys_ranges_to_set(mmio_ranges@).contains(pa)
+                    ))
+        ),
+{
+    let mut owner: usize = 0;
+    while owner < cfg.num_cores
+        invariant
+            arenas@.len() == cfg.num_cores as int,
+            spec_buddy_config_valid(cfg),
+            forall|k: int| 0 <= k < arenas@.len() ==> (#[trigger] arenas@[k]).wf(),
+            forall|i: int| 0 <= i < shared_ro_ranges@.len() ==> spec_phys_range_valid(#[trigger] shared_ro_ranges@[i]),
+            forall|i: int| 0 <= i < mmio_ranges@.len() ==> spec_phys_range_valid(#[trigger] mmio_ranges@[i]),
+            0 <= owner <= cfg.num_cores,
+            forall|o: int, pa: u64|
+                0 <= o < owner as int
+                    && #[trigger] spec_pa_in_buddy_slab(cfg.slab_phys@[o], pa) ==> (
+                    !spec_is_any_arena_pt_frame(arenas@, pa)
+                        && !spec_phys_ranges_to_set(shared_ro_ranges@).contains(pa)
+                        && !spec_phys_ranges_to_set(mmio_ranges@).contains(pa)
+                ),
+        decreases cfg.num_cores - owner,
+    {
+        if !check_one_slab_disjoint_from_meta_exec(arenas, cfg.slab_phys[owner], shared_ro_ranges, mmio_ranges) {
+            return false;
+        }
+        owner += 1;
+    }
+    if cfg.num_cores % 2 == 1 {
+        if !check_one_slab_disjoint_from_meta_exec(arenas, cfg.standalone_rx_dummy_pa, shared_ro_ranges, mmio_ranges) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Per-leaf buddy exclusivity predicate at 4-level path `(i4, i3, i2, i1)` in `CR3[c]`.
+spec fn spec_buddy_leaf_ok(
+    cfg: &BuddyPodConfig,
+    c: int,
+    i4: int,
+    i3: int,
+    i2: int,
+    i1: int,
+    pte: u64,
+) -> bool {
+    let pa = pte & PAGE_MASK;
+    let w = (pte & PTE_WRITABLE) != 0;
+    let x = (pte & PTE_NX) == 0;
+    let pwt = (pte & PTE_PWT) != 0;
+    let pcd = (pte & PTE_PCD) != 0;
+    let in_tx_vma = i4 == 0 && i3 == 5 && i2 == 257 && 0 <= i1 < 70;
+    let in_rx_vma = i4 == 0 && i3 == 5 && i2 == 258 && 0 <= i1 < 70;
+    &&& forall|owner: int|
+        0 <= owner < cfg.num_cores as int
+            && spec_pa_in_buddy_slab(#[trigger] cfg.slab_phys@[owner], pa) ==> {
+            &&& !x
+            &&& !pwt
+            &&& !pcd
+            &&& (c == owner ==> in_tx_vma)
+            &&& (c != owner ==> (spec_same_pod(c, owner) && !w && in_rx_vma))
+        }
+    &&& ((cfg.num_cores as int) % 2 == 1 && spec_pa_in_buddy_slab(cfg.standalone_rx_dummy_pa, pa) ==> {
+        &&& c == (cfg.num_cores as int) - 1
+        &&& !w
+        &&& !x
+        &&& !pwt
+        &&& !pcd
+        &&& in_rx_vma
+    })
+}
+
+fn check_buddy_leaf_exec(
+    cfg: &BuddyPodConfig,
+    c: usize,
+    i4: usize,
+    i3: usize,
+    i2: usize,
+    i1: usize,
+    pte: u64,
+) -> (ok: bool)
+    requires
+        spec_buddy_config_valid(cfg),
+        c < cfg.num_cores,
+    ensures
+        ok ==> spec_buddy_leaf_ok(cfg, c as int, i4 as int, i3 as int, i2 as int, i1 as int, pte),
+{
+    let pa = pte & PAGE_MASK;
+    proof { lemma_pte_mask_aligned(pte); }
+    let w = (pte & PTE_WRITABLE) != 0;
+    let x = (pte & PTE_NX) == 0;
+    let pwt = (pte & PTE_PWT) != 0;
+    let pcd = (pte & PTE_PCD) != 0;
+    let in_tx_vma = i4 == 0 && i3 == 5 && i2 == 257 && i1 < BUDDY_SLAB_PAGES;
+    let in_rx_vma = i4 == 0 && i3 == 5 && i2 == 258 && i1 < BUDDY_SLAB_PAGES;
+    let slab_bytes = BUDDY_SLAB_BYTES as u128;
+
+    let mut owner: usize = 0;
+    while owner < cfg.num_cores
+        invariant
+            spec_buddy_config_valid(cfg),
+            c < cfg.num_cores,
+            pa == (pte & PAGE_MASK),
+            (pa & 0xfffu64) == 0,
+            w == ((pte & PTE_WRITABLE) != 0),
+            x == ((pte & PTE_NX) == 0),
+            pwt == ((pte & PTE_PWT) != 0),
+            pcd == ((pte & PTE_PCD) != 0),
+            in_tx_vma == (i4 == 0 && i3 == 5 && i2 == 257 && i1 < 70),
+            in_rx_vma == (i4 == 0 && i3 == 5 && i2 == 258 && i1 < 70),
+            slab_bytes == BUDDY_SLAB_BYTES as u128,
+            0 <= owner <= cfg.num_cores,
+            forall|o: int|
+                0 <= o < owner as int
+                    && spec_pa_in_buddy_slab(#[trigger] cfg.slab_phys@[o], pa) ==> {
+                    &&& !x
+                    &&& !pwt
+                    &&& !pcd
+                    &&& ((c as int) == o ==> in_tx_vma)
+                    &&& ((c as int) != o ==> (spec_same_pod(c as int, o) && !w && in_rx_vma))
+                },
+        decreases cfg.num_cores - owner,
+    {
+        let sb = cfg.slab_phys[owner];
+        if sb <= pa && (pa as u128) < (sb as u128) + slab_bytes {
+            if x || pwt || pcd {
+                return false;
+            }
+            if c == owner {
+                if !in_tx_vma {
+                    return false;
+                }
+            } else if (c / 2) != (owner / 2) || w || !in_rx_vma {
+                return false;
+            }
+        }
+        owner += 1;
+    }
+
+    if cfg.num_cores % 2 == 1 {
+        let db = cfg.standalone_rx_dummy_pa;
+        if db <= pa && (pa as u128) < (db as u128) + slab_bytes {
+            if c != cfg.num_cores - 1 || w || x || pwt || pcd || !in_rx_vma {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn check_core_buddy_leaves_pt(
+    arena: &PageTableArena,
+    c: usize,
+    cfg: &BuddyPodConfig,
+    i4: usize,
+    i3: usize,
+    i2: usize,
+    pt_idx: usize,
+) -> (ok: bool)
+    requires
+        arena.wf(),
+        spec_buddy_config_valid(cfg),
+        c < cfg.num_cores,
+        pt_idx < arena.pool_used,
+        arena.meta@[pt_idx as int].level == NodeLevel::Pt,
+    ensures
+        ok ==> forall|i1: int|
+            0 <= i1 < PT_ENTRIES
+                && (#[trigger] arena.pool@[pt_idx as int].entries@[i1] & PTE_PRESENT) != 0 ==>
+                spec_buddy_leaf_ok(
+                    cfg,
+                    c as int,
+                    i4 as int,
+                    i3 as int,
+                    i2 as int,
+                    i1,
+                    arena.pool@[pt_idx as int].entries@[i1],
+                ),
+{
+    let mut i1: usize = 0;
+    while i1 < PT_ENTRIES
+        invariant
+            arena.wf(),
+            spec_buddy_config_valid(cfg),
+            c < cfg.num_cores,
+            pt_idx < arena.pool_used,
+            0 <= i1 <= PT_ENTRIES,
+            forall|j1: int|
+                0 <= j1 < i1 as int
+                    && (#[trigger] arena.pool@[pt_idx as int].entries@[j1] & PTE_PRESENT) != 0 ==>
+                    spec_buddy_leaf_ok(
+                        cfg,
+                        c as int,
+                        i4 as int,
+                        i3 as int,
+                        i2 as int,
+                        j1,
+                        arena.pool@[pt_idx as int].entries@[j1],
+                    ),
+        decreases PT_ENTRIES - i1,
+    {
+        let pte = arena.pool[pt_idx].entries[i1];
+        if (pte & PTE_PRESENT) != 0 {
+            if !check_buddy_leaf_exec(cfg, c, i4, i3, i2, i1, pte) {
+                return false;
+            }
+        }
+        i1 += 1;
+    }
+    true
+}
+
+fn check_core_buddy_leaves_pd(
+    arena: &PageTableArena,
+    c: usize,
+    cfg: &BuddyPodConfig,
+    i4: usize,
+    i3: usize,
+    pd_idx: usize,
+) -> (ok: bool)
+    requires
+        arena.wf(),
+        spec_buddy_config_valid(cfg),
+        c < cfg.num_cores,
+        pd_idx < arena.pool_used,
+        arena.meta@[pd_idx as int].level == NodeLevel::Pd,
+    ensures
+        ok ==> forall|i2: int, i1: int|
+            match #[trigger] spec_pd_leaf(arena, pd_idx as int, i2, i1) {
+                Some(pte) => spec_buddy_leaf_ok(cfg, c as int, i4 as int, i3 as int, i2, i1, pte),
+                None => true,
+            },
+{
+    let mut i2: usize = 0;
+    while i2 < PT_ENTRIES
+        invariant
+            arena.wf(),
+            spec_buddy_config_valid(cfg),
+            c < cfg.num_cores,
+            pd_idx < arena.pool_used,
+            arena.meta@[pd_idx as int].level == NodeLevel::Pd,
+            0 <= i2 <= PT_ENTRIES,
+            forall|j2: int, i1: int|
+                0 <= j2 < i2 as int ==>
+                match #[trigger] spec_pd_leaf(arena, pd_idx as int, j2, i1) {
+                    Some(pte) => spec_buddy_leaf_ok(cfg, c as int, i4 as int, i3 as int, j2, i1, pte),
+                    None => true,
+                },
+        decreases PT_ENTRIES - i2,
+    {
+        let e2 = arena.pool[pd_idx].entries[i2];
+        if (e2 & PTE_PRESENT) != 0 {
+            let pt_idx = arena.resolve_pd_child(pd_idx, i2);
+            if !check_core_buddy_leaves_pt(arena, c, cfg, i4, i3, i2, pt_idx) {
+                return false;
+            }
+        }
+        i2 += 1;
+    }
+    true
+}
+
+fn check_core_buddy_leaves_pdpt(
+    arena: &PageTableArena,
+    c: usize,
+    cfg: &BuddyPodConfig,
+    i4: usize,
+    pdpt_idx: usize,
+) -> (ok: bool)
+    requires
+        arena.wf(),
+        spec_buddy_config_valid(cfg),
+        c < cfg.num_cores,
+        pdpt_idx < arena.pool_used,
+        arena.meta@[pdpt_idx as int].level == NodeLevel::Pdpt,
+    ensures
+        ok ==> forall|i3: int, i2: int, i1: int|
+            match #[trigger] spec_pdpt_leaf(arena, pdpt_idx as int, i3, i2, i1) {
+                Some(pte) => spec_buddy_leaf_ok(cfg, c as int, i4 as int, i3, i2, i1, pte),
+                None => true,
+            },
+{
+    let mut i3: usize = 0;
+    while i3 < PT_ENTRIES
+        invariant
+            arena.wf(),
+            spec_buddy_config_valid(cfg),
+            c < cfg.num_cores,
+            pdpt_idx < arena.pool_used,
+            arena.meta@[pdpt_idx as int].level == NodeLevel::Pdpt,
+            0 <= i3 <= PT_ENTRIES,
+            forall|j3: int, i2: int, i1: int|
+                0 <= j3 < i3 as int ==>
+                match #[trigger] spec_pdpt_leaf(arena, pdpt_idx as int, j3, i2, i1) {
+                    Some(pte) => spec_buddy_leaf_ok(cfg, c as int, i4 as int, j3, i2, i1, pte),
+                    None => true,
+                },
+        decreases PT_ENTRIES - i3,
+    {
+        let e3 = arena.pool[pdpt_idx].entries[i3];
+        if (e3 & PTE_PRESENT) != 0 {
+            let pd_idx = arena.resolve_pdpt_child(pdpt_idx, i3);
+            if !check_core_buddy_leaves_pd(arena, c, cfg, i4, i3, pd_idx) {
+                return false;
+            }
+        }
+        i3 += 1;
+    }
+    true
+}
+
+fn check_core_buddy_leaves_pml4(
+    arena: &PageTableArena,
+    c: usize,
+    cfg: &BuddyPodConfig,
+) -> (ok: bool)
+    requires
+        arena.wf(),
+        spec_buddy_config_valid(cfg),
+        c < cfg.num_cores,
+    ensures
+        ok ==> forall|i4: int, i3: int, i2: int, i1: int|
+            match #[trigger] spec_leaf_entry_at(arena, i4, i3, i2, i1) {
+                Some(pte) => spec_buddy_leaf_ok(cfg, c as int, i4, i3, i2, i1, pte),
+                None => true,
+            },
+{
+    let mut i4: usize = 0;
+    while i4 < 256
+        invariant
+            arena.wf(),
+            spec_buddy_config_valid(cfg),
+            c < cfg.num_cores,
+            0 <= i4 <= 256,
+            forall|j4: int, i3: int, i2: int, i1: int|
+                0 <= j4 < i4 as int ==>
+                match #[trigger] spec_leaf_entry_at(arena, j4, i3, i2, i1) {
+                    Some(pte) => spec_buddy_leaf_ok(cfg, c as int, j4, i3, i2, i1, pte),
+                    None => true,
+                },
+        decreases 256 - i4,
+    {
+        let e4 = arena.pml4.entries[i4];
+        if (e4 & PTE_PRESENT) != 0 {
+            let pdpt_idx = arena.resolve_pml4_child(i4);
+            if !check_core_buddy_leaves_pdpt(arena, c, cfg, i4, pdpt_idx) {
+                return false;
+            }
+        }
+        i4 += 1;
+    }
+    true
+}
+
+/// Executable post-build verifier proving [`spec_buddy_pods_isolated`] across all `1..=64`
+/// cores and all `2^48` canonical virtual addresses, discharging the preconditions of
+/// [`theorem_smp_buddy_pod_isolation`] (including `(I-1)..(I-5)` + intra-pod single-writer
+/// discipline + cross-pod non-aliasing + unmapped `1,768 KiB` guard + PT/RO/MMIO disjointness).
+pub fn verify_buddy_pods_isolated_exec(
+    arenas: &[&PageTableArena],
+    cfg: &BuddyPodConfig,
+    shared_ro_ranges: &[PhysRange],
+    single_writer_ranges: &[SingleWriterRange],
+    mmio_ranges: &[PhysRange],
+) -> (ok: bool)
+    requires
+        forall|c: int| 0 <= c < arenas@.len() ==> (#[trigger] arenas@[c]).wf(),
+    ensures
+        ok ==> spec_buddy_pods_isolated(
+            arenas@,
+            cfg,
+            spec_phys_ranges_to_set(shared_ro_ranges@),
+            spec_sw_ranges_to_seq(single_writer_ranges@),
+            spec_phys_ranges_to_set(mmio_ranges@),
+        ),
+{
+    if arenas.len() == 0 || arenas.len() > MAX_SMP_CORES || arenas.len() != cfg.num_cores {
+        return false;
+    }
+    if !check_buddy_config_valid_exec(cfg) {
+        return false;
+    }
+    if !verify_smp_arenas_isolated_exec(arenas, shared_ro_ranges, single_writer_ranges, mmio_ranges) {
+        return false;
+    }
+
+    // Re-validate `shared_ro_ranges` and `mmio_ranges` alignment/bounds for meta-disjointness check.
+    let mut ri: usize = 0;
+    while ri < shared_ro_ranges.len()
+        invariant
+            0 <= ri <= shared_ro_ranges@.len(),
+            forall|k: int| 0 <= k < ri as int ==> spec_phys_range_valid(#[trigger] shared_ro_ranges@[k]),
+        decreases shared_ro_ranges@.len() - ri,
+    {
+        let r = shared_ro_ranges[ri];
+        if (r.start_phys & 0xfffu64) != 0
+            || (r.start_phys as u128) + (r.num_pages as u128) * 4096u128 > (u64::MAX as u128) + 1u128
+        {
+            return false;
+        }
+        ri += 1;
+    }
+    let mut mi: usize = 0;
+    while mi < mmio_ranges.len()
+        invariant
+            0 <= mi <= mmio_ranges@.len(),
+            forall|k: int| 0 <= k < mi as int ==> spec_phys_range_valid(#[trigger] mmio_ranges@[k]),
+        decreases mmio_ranges@.len() - mi,
+    {
+        let r = mmio_ranges[mi];
+        if (r.start_phys & 0xfffu64) != 0
+            || (r.start_phys as u128) + (r.num_pages as u128) * 4096u128 > (u64::MAX as u128) + 1u128
+        {
+            return false;
+        }
+        mi += 1;
+    }
+    if !check_buddy_slabs_disjoint_from_meta_exec(arenas, cfg, shared_ro_ranges, mmio_ranges) {
+        return false;
+    }
+
+    proof {
+        assert((BUDDY_TX_PUB_VMA as u64 & 0xfffu64) == 0u64) by (bit_vector);
+        assert((BUDDY_GUARD_VMA as u64 & 0xfffu64) == 0u64) by (bit_vector);
+        assert((BUDDY_RX_PUB_VMA as u64 & 0xfffu64) == 0u64) by (bit_vector);
+    }
+
+    let mut c: usize = 0;
+    while c < arenas.len()
+        invariant
+            arenas@.len() == cfg.num_cores as int,
+            spec_buddy_config_valid(cfg),
+            forall|k: int| 0 <= k < arenas@.len() ==> (#[trigger] arenas@[k]).wf(),
+            (BUDDY_TX_PUB_VMA as u64 & 0xfffu64) == 0u64,
+            (BUDDY_GUARD_VMA as u64 & 0xfffu64) == 0u64,
+            (BUDDY_RX_PUB_VMA as u64 & 0xfffu64) == 0u64,
+            0 <= c <= arenas@.len(),
+            forall|k: int, va: u64|
+                0 <= k < c as int
+                    && (BUDDY_TX_PUB_VMA as u64) <= va
+                    && (va as int) < (BUDDY_TX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int) ==>
+                    #[trigger] spec_translate_4level_arena(arenas@[k], va) == Some(Translation {
+                        phys: ((cfg.slab_phys@[k] as int) + (va as int) - (BUDDY_TX_PUB_VMA as int)) as u64,
+                        writable: true,
+                        executable: false,
+                        user: false,
+                        pwt: false,
+                        pcd: false,
+                        global: false,
+                        is_huge: false,
+                    }),
+            forall|k: int, va: u64|
+                0 <= k < c as int
+                    && (BUDDY_GUARD_VMA as u64) <= va
+                    && va < (BUDDY_RX_PUB_VMA as u64) ==>
+                    #[trigger] spec_translate_4level_arena(arenas@[k], va) == None::<Translation>,
+            forall|k: int, va: u64|
+                0 <= k < c as int
+                    && (BUDDY_RX_PUB_VMA as u64) <= va
+                    && (va as int) < (BUDDY_RX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int) ==>
+                    #[trigger] spec_translate_4level_arena(arenas@[k], va) == Some(Translation {
+                        phys: ((spec_core_rx_slab_pa(cfg, k) as int) + (va as int) - (BUDDY_RX_PUB_VMA as int)) as u64,
+                        writable: false,
+                        executable: false,
+                        user: false,
+                        pwt: false,
+                        pcd: false,
+                        global: false,
+                        is_huge: false,
+                    }),
+            forall|k: int, i4: int, i3: int, i2: int, i1: int|
+                0 <= k < c as int ==>
+                match #[trigger] spec_leaf_entry_at(arenas@[k], i4, i3, i2, i1) {
+                    Some(pte) => spec_buddy_leaf_ok(cfg, k, i4, i3, i2, i1, pte),
+                    None => true,
+                },
+        decreases arenas@.len() - c,
+    {
+        let peer = if c % 2 != 1 { c + 1 } else { c - 1 };
+        let rx_pa = if peer < cfg.num_cores {
+            cfg.slab_phys[peer]
+        } else {
+            cfg.standalone_rx_dummy_pa
+        };
+        if !verify_vma_range_maps_to_phys(
+            arenas[c],
+            BUDDY_TX_PUB_VMA as u64,
+            cfg.slab_phys[c],
+            BUDDY_SLAB_PAGES,
+            true,
+        ) {
+            return false;
+        }
+        if !ap_verify_unmapped_range(arenas[c], BUDDY_GUARD_VMA as u64, BUDDY_GUARD_PAGES) {
+            return false;
+        }
+        if !verify_vma_range_maps_to_phys(
+            arenas[c],
+            BUDDY_RX_PUB_VMA as u64,
+            rx_pa,
+            BUDDY_SLAB_PAGES,
+            false,
+        ) {
+            return false;
+        }
+        if !check_core_buddy_leaves_pml4(arenas[c], c, cfg) {
+            return false;
+        }
+        c += 1;
+    }
+
+    // Lift leaf-level buddy exclusivity to all 48-bit canonical virtual addresses.
+    proof {
+        assert forall|k: int, owner: int, va: u64|
+            0 <= k < arenas@.len()
+                && 0 <= owner < arenas@.len()
+                && spec_is_canonical_48(va) implies
+                match #[trigger] spec_translate_4level_arena(arenas@[k], va) {
+                    Some(tr) => spec_pa_in_buddy_slab(#[trigger] cfg.slab_phys@[owner], tr.phys & PAGE_MASK) ==> {
+                        &&& !tr.executable
+                        &&& !tr.pwt
+                        &&& !tr.pcd
+                        &&& (k == owner ==> (
+                            (BUDDY_TX_PUB_VMA as u64) <= va
+                                && (va as int) < (BUDDY_TX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int)
+                        ))
+                        &&& (k != owner ==> (
+                            spec_same_pod(k, owner)
+                                && !tr.writable
+                                && (BUDDY_RX_PUB_VMA as u64) <= va
+                                && (va as int) < (BUDDY_RX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int)
+                        ))
+                    },
+                    None => true,
+                } by {
+            if spec_translate_4level_arena(arenas@[k], va).is_some() {
+                lemma_translate_to_leaf_entry(arenas@[k], va);
+                lemma_buddy_tx_indices_iff(va);
+                lemma_buddy_rx_indices_iff(va);
+                let i4 = spec_pml4_idx(va);
+                let i3 = spec_pdpt_idx(va);
+                let i2 = spec_pd_idx(va);
+                let i1 = spec_pt_idx(va);
+                let pte = spec_leaf_entry_at(arenas@[k], i4, i3, i2, i1).unwrap();
+                assert(spec_buddy_leaf_ok(cfg, k, i4, i3, i2, i1, pte));
+            }
+        }
+
+        if (cfg.num_cores as int) % 2 == 1 {
+            assert forall|k: int, va: u64|
+                0 <= k < arenas@.len() && spec_is_canonical_48(va) implies
+                    match #[trigger] spec_translate_4level_arena(arenas@[k], va) {
+                        Some(tr) => spec_pa_in_buddy_slab(cfg.standalone_rx_dummy_pa, tr.phys & PAGE_MASK) ==> {
+                            &&& k == arenas@.len() - 1
+                            &&& !tr.writable
+                            &&& !tr.executable
+                            &&& !tr.pwt
+                            &&& !tr.pcd
+                            &&& (BUDDY_RX_PUB_VMA as u64) <= va
+                            &&& (va as int) < (BUDDY_RX_PUB_VMA as int) + (BUDDY_SLAB_BYTES as int)
+                        },
+                        None => true,
+                    } by {
+                if spec_translate_4level_arena(arenas@[k], va).is_some() {
+                    lemma_translate_to_leaf_entry(arenas@[k], va);
+                    lemma_buddy_rx_indices_iff(va);
+                    let i4 = spec_pml4_idx(va);
+                    let i3 = spec_pdpt_idx(va);
+                    let i2 = spec_pd_idx(va);
+                    let i1 = spec_pt_idx(va);
+                    let pte = spec_leaf_entry_at(arenas@[k], i4, i3, i2, i1).unwrap();
+                    assert(spec_buddy_leaf_ok(cfg, k, i4, i3, i2, i1, pte));
+                }
             }
         }
     }

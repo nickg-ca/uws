@@ -76,24 +76,30 @@ pub use pe::{
 #[cfg(verus_only)]
 pub use pe::{spec_is_pe32_plus_header_page, spec_read_u16_le, spec_read_u32_le};
 pub use smp::{
-    ApFixedMappings, ApRemapEntry, MAX_SMP_CORES, PhysRange, SingleWriterPage, SingleWriterRange,
-    SmpVmaKind, build_ap_page_tables, lock_vma_range_ro, unmap_vma_range,
+    ApFixedMappings, ApRemapEntry, BuddyPodConfig, MAX_SMP_CORES, PhysRange, SingleWriterPage,
+    SingleWriterRange, SmpVmaKind, build_ap_page_tables, lock_vma_range_ro,
+    map_buddy_slabs_checked, unmap_vma_range, verify_buddy_pods_isolated_exec,
     verify_smp_arenas_isolated_exec,
 };
 #[cfg(verus_only)]
 pub use smp::{
-    spec_arena_ad_preset, spec_is_any_arena_pt_frame, spec_is_arena_pt_frame,
-    spec_phys_ranges_to_set, spec_smp_arenas_isolated, spec_sw_ranges_to_seq,
+    spec_arena_ad_preset, spec_buddy_config_valid, spec_buddy_core_paired, spec_buddy_peer,
+    spec_buddy_pods_isolated, spec_core_rx_slab_pa, spec_is_any_arena_pt_frame,
+    spec_is_arena_pt_frame, spec_pa_in_buddy_slab, spec_phys_ranges_to_set, spec_same_pod,
+    spec_smp_arenas_isolated, spec_sw_ranges_to_seq, theorem_smp_buddy_pod_isolation,
     theorem_smp_same_vma_cr3_isolation,
 };
 pub use walk::{
-    BOOT_SCRATCH_BASE, BOOT_SEED_BASE, CANONICAL_LOWER_LIMIT, CANONICAL_UPPER_START,
-    CORE0_CTRL_READ_BASE, CORE0_CTRL_WRITE_BASE, INTER_BASE_FLAGS, INTER_FLAGS, MAX_PHYS_BITS,
-    MIN_PHYS_BITS, MMIO_ISR_BASE, MMIO_LAPIC_BASE, MMIO_NOTIFY_BASE, MMIO_NOTIFY_LEN, MmuError,
-    PAGE_MASK, PAGE_SIZE, PD_HUGE_MASK, PD_HUGE_PAT_BIT, PD_HUGE_RSVD_MASK,
-    PD_HUGE_RSVD_OR_PAT_MASK, PDPT_HUGE_MASK, PDPT_HUGE_RSVD_MASK, PT_ENTRIES, PT_POOL_PAGES,
-    PTE_ACCESSED, PTE_DIRTY, PTE_GLOBAL, PTE_NX, PTE_PAT_4K, PTE_PCD, PTE_PRESENT, PTE_PS, PTE_PWT,
-    PTE_USER, PTE_WRITABLE, PageTable, Translation,
+    AP_ARENA_AUDIT_BASE, BOOT_SCRATCH_BASE, BOOT_SEED_BASE, BUDDY_CT_PAGES, BUDDY_GUARD_PAGES,
+    BUDDY_GUARD_VMA, BUDDY_PUB_PAGES, BUDDY_RX_CT_VMA, BUDDY_RX_PUB_VMA, BUDDY_RX_SEC_VMA,
+    BUDDY_SEC_PAGES, BUDDY_SLAB_BYTES, BUDDY_SLAB_PAGES, BUDDY_TX_CT_VMA, BUDDY_TX_PUB_VMA,
+    BUDDY_TX_SEC_VMA, CANONICAL_LOWER_LIMIT, CANONICAL_UPPER_START, CORE0_CTRL_READ_BASE,
+    CORE0_CTRL_WRITE_BASE, INTER_BASE_FLAGS, INTER_FLAGS, MAX_PHYS_BITS, MIN_PHYS_BITS,
+    MMIO_ISR_BASE, MMIO_LAPIC_BASE, MMIO_NOTIFY_BASE, MMIO_NOTIFY_LEN, MmuError, PAGE_MASK,
+    PAGE_SIZE, PD_HUGE_MASK, PD_HUGE_PAT_BIT, PD_HUGE_RSVD_MASK, PD_HUGE_RSVD_OR_PAT_MASK,
+    PDPT_HUGE_MASK, PDPT_HUGE_RSVD_MASK, PT_ENTRIES, PT_POOL_PAGES, PTE_ACCESSED, PTE_DIRTY,
+    PTE_GLOBAL, PTE_NX, PTE_PAT_4K, PTE_PCD, PTE_PRESENT, PTE_PS, PTE_PWT, PTE_USER, PTE_WRITABLE,
+    PageTable, Translation,
 };
 #[cfg(verus_only)]
 pub use walk::{

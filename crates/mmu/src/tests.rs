@@ -1045,6 +1045,8 @@ fn build_smp_cluster(num_cores: usize, interleaved_private: bool) -> SmpClusterF
             bsp_arena_pages: 1 + PT_POOL_PAGES,
             mmap_buf_va,
             mmap_buf_pages,
+            buddy_tx_slab_pa: 0,
+            buddy_rx_slab_pa: 0,
         };
         let mut ap = alloc_empty_arena();
         let ap_summary = build_ap_page_tables(
@@ -1345,6 +1347,468 @@ fn smp_isolation_negative_tests() {
         let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
         assert!(!verify_smp_arenas_isolated_exec(
             &refs, &shared_ro, &sw, &mmio
+        ));
+    }
+}
+
+type BuddyClusterFixture = (
+    std::vec::Vec<Box<PageTableArena>>,
+    crate::BuddyPodConfig,
+    std::vec::Vec<crate::PhysRange>,
+    std::vec::Vec<crate::SingleWriterRange>,
+    std::vec::Vec<crate::PhysRange>,
+    KernelMemoryLayout,
+);
+
+#[inline(never)]
+fn build_buddy_cluster(num_cores: usize) -> BuddyClusterFixture {
+    use crate::{
+        ApFixedMappings, ApRemapEntry, BOOT_SEED_BASE, BUDDY_CT_PAGES, BUDDY_GUARD_PAGES,
+        BUDDY_GUARD_VMA, BUDDY_PUB_PAGES, BUDDY_RX_CT_VMA, BUDDY_RX_PUB_VMA, BUDDY_RX_SEC_VMA,
+        BUDDY_SEC_PAGES, BUDDY_SLAB_BYTES, BUDDY_SLAB_PAGES, BUDDY_TX_CT_VMA, BUDDY_TX_PUB_VMA,
+        BUDDY_TX_SEC_VMA, BuddyPodConfig, CORE0_CTRL_READ_BASE, CORE0_CTRL_WRITE_BASE,
+        MAX_SMP_CORES, MMIO_LAPIC_BASE, PhysRange, SingleWriterPage, SingleWriterRange,
+        build_ap_page_tables, lock_vma_range_ro, map_buddy_slabs_checked,
+    };
+
+    assert_eq!(BUDDY_PUB_PAGES, 4);
+    assert_eq!(BUDDY_SEC_PAGES, 2);
+    assert_eq!(BUDDY_CT_PAGES, 64);
+    assert_eq!(BUDDY_SLAB_PAGES, 70);
+    assert_eq!(BUDDY_SLAB_BYTES, 70 * PAGE_SIZE);
+    assert_eq!(BUDDY_TX_PUB_VMA, 0x1_6020_0000);
+    assert_eq!(BUDDY_TX_SEC_VMA, 0x1_6020_4000);
+    assert_eq!(BUDDY_TX_CT_VMA, 0x1_6020_6000);
+    assert_eq!(BUDDY_GUARD_VMA, 0x1_6024_6000);
+    assert_eq!(BUDDY_GUARD_PAGES, 442);
+    assert_eq!(BUDDY_RX_PUB_VMA, 0x1_6040_0000);
+    assert_eq!(BUDDY_RX_SEC_VMA, 0x1_6040_4000);
+    assert_eq!(BUDDY_RX_CT_VMA, 0x1_6040_6000);
+
+    let (layout, sections) = sample_layout_and_sections();
+    let bsp_pml4_pa = (layout.df_stack_usable_start + 4 * PAGE_SIZE) as u64;
+    let bsp_pool_pa = bsp_pml4_pa + PAGE_SIZE as u64;
+    let mmap_buf_va = bsp_pool_pa + (PT_POOL_PAGES as u64) * (PAGE_SIZE as u64);
+    let mmap_buf_pages = 2usize;
+
+    let boot_seed_pa = 0x2000_0000u64;
+    let core0_ctrl_pa = 0x2000_1000u64;
+    let lapic_pa = 0xfee0_0000u64;
+    let notify_pa = 0xfe00_4000u64;
+    let isr_pa = 0xfe00_2000u64;
+
+    let ro_flags = PTE_PRESENT | PTE_ACCESSED | PTE_NX;
+    let rw_flags = PTE_PRESENT | PTE_WRITABLE | PTE_ACCESSED | PTE_DIRTY | PTE_NX;
+    let uc_rw_flags =
+        PTE_PRESENT | PTE_WRITABLE | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_DIRTY | PTE_NX;
+
+    let mut slab_phys = [0u64; MAX_SMP_CORES];
+    for (c, slot) in slab_phys.iter_mut().enumerate().take(num_cores) {
+        *slot = 0x5000_0000u64 + (c as u64) * 0x0010_0000u64;
+    }
+    let standalone_rx_dummy_pa = if num_cores % 2 == 1 {
+        0x5f00_0000u64
+    } else {
+        0u64
+    };
+    let rx_for = |c: usize| -> u64 {
+        let peer = c ^ 1;
+        if peer < num_cores {
+            slab_phys[peer]
+        } else {
+            standalone_rx_dummy_pa
+        }
+    };
+
+    // Build Core 0 (BSP) arena + map buddy slabs (+2 PT pages: PD[257] & PD[258]).
+    let mut bsp = alloc_empty_arena();
+    bsp.init(bsp_pml4_pa, bsp_pool_pa, 46).unwrap();
+    let summary = bsp.build_kernel_page_tables(&layout, &sections).unwrap();
+    bsp.map_notify_page_fixed_checked(
+        notify_pa as usize,
+        PAGE_SIZE,
+        true,
+        summary.image_start,
+        summary.image_end,
+        layout.k_guard,
+        layout.k_top_guard,
+        layout.df_guard,
+    )
+    .unwrap();
+    bsp.map_isr_page_fixed_checked(
+        isr_pa as usize,
+        PAGE_SIZE,
+        true,
+        summary.image_start,
+        summary.image_end,
+        layout.k_guard,
+        layout.k_top_guard,
+        layout.df_guard,
+    )
+    .unwrap();
+    bsp.map_page_4k(MMIO_LAPIC_BASE as u64, lapic_pa, uc_rw_flags)
+        .unwrap();
+    bsp.map_page_4k(BOOT_SEED_BASE as u64, boot_seed_pa, ro_flags)
+        .unwrap();
+    bsp.map_page_4k(CORE0_CTRL_READ_BASE as u64, core0_ctrl_pa, ro_flags)
+        .unwrap();
+    bsp.map_page_4k(CORE0_CTRL_WRITE_BASE as u64, core0_ctrl_pa, rw_flags)
+        .unwrap();
+
+    // MMIO BARs overlapping buddy slab VMAs must be rejected.
+    assert_eq!(
+        bsp.map_mmio_checked(
+            BUDDY_TX_PUB_VMA,
+            PAGE_SIZE,
+            summary.image_start,
+            summary.image_end
+        ),
+        Err(MmuError::OverlapsUnexpectedMapping)
+    );
+    assert_eq!(
+        bsp.map_mmio_checked(
+            BUDDY_RX_CT_VMA,
+            PAGE_SIZE,
+            summary.image_start,
+            summary.image_end
+        ),
+        Err(MmuError::OverlapsUnexpectedMapping)
+    );
+
+    let pool_before_buddy = bsp.pool_used;
+    map_buddy_slabs_checked(
+        &mut bsp,
+        slab_phys[0],
+        rx_for(0),
+        summary.image_start,
+        summary.image_end,
+    )
+    .unwrap();
+    assert_eq!(bsp.pool_used, pool_before_buddy + 2);
+    assert!(bsp.pool_used <= 21);
+    lock_vma_range_ro(&mut bsp, bsp_pml4_pa, 1 + PT_POOL_PAGES).unwrap();
+
+    let mut arenas = std::vec::Vec::new();
+    arenas.push(bsp);
+
+    // Build AP arenas `1..num_cores` via `build_ap_page_tables` with buddy slabs enabled.
+    let bss_start = sections[2].start as u64;
+    let bss_pages = sections[2].len / PAGE_SIZE;
+    for (c, &tx_pa) in slab_phys.iter().enumerate().take(num_cores).skip(1) {
+        let ap_base = 0x3000_0000u64 + (c as u64) * 0x0100_0000u64;
+        let ap_pml4_pa = ap_base;
+        let ap_pool_pa = ap_base + PAGE_SIZE as u64;
+        let ap_dummy_ctrl_pa = ap_base + ((1 + PT_POOL_PAGES) as u64) * (PAGE_SIZE as u64);
+        let ap_priv_base = ap_dummy_ctrl_pa + PAGE_SIZE as u64;
+
+        let mut remaps = std::vec::Vec::new();
+        for p in 0..bss_pages {
+            let va = bss_start + (p as u64) * (PAGE_SIZE as u64);
+            if va == layout.k_guard as u64
+                || va == layout.k_top_guard as u64
+                || va == layout.df_guard as u64
+                || (va >= bsp_pml4_pa
+                    && va < bsp_pml4_pa + ((1 + PT_POOL_PAGES) as u64) * (PAGE_SIZE as u64))
+                || (va >= mmap_buf_va
+                    && va < mmap_buf_va + (mmap_buf_pages as u64) * (PAGE_SIZE as u64))
+            {
+                continue;
+            }
+            remaps.push(ApRemapEntry {
+                vaddr: va,
+                phys: ap_priv_base + (p as u64) * (PAGE_SIZE as u64),
+                flags: rw_flags,
+            });
+        }
+
+        let fixed = ApFixedMappings {
+            boot_seed_pa,
+            core0_ctrl_read_pa: core0_ctrl_pa,
+            core0_ctrl_write_dummy_pa: ap_dummy_ctrl_pa,
+            notify_pa,
+            notify_uncacheable: true,
+            isr_pa,
+            isr_uncacheable: true,
+            lapic_pa,
+            bsp_arena_va: bsp_pml4_pa,
+            bsp_arena_pages: 1 + PT_POOL_PAGES,
+            mmap_buf_va,
+            mmap_buf_pages,
+            buddy_tx_slab_pa: tx_pa,
+            buddy_rx_slab_pa: rx_for(c),
+        };
+        let mut ap = alloc_empty_arena();
+        let ap_summary = build_ap_page_tables(
+            &mut ap, ap_pml4_pa, ap_pool_pa, 46, &layout, &sections, &remaps, &fixed,
+        )
+        .unwrap();
+        assert!(ap_summary.pool_used <= 21);
+        arenas.push(ap);
+    }
+
+    let shared_ro = std::vec![
+        PhysRange {
+            start_phys: layout.image_base as u64,
+            num_pages: 1,
+        },
+        PhysRange {
+            start_phys: sections[0].start as u64,
+            num_pages: sections[0].len / PAGE_SIZE,
+        },
+        PhysRange {
+            start_phys: sections[1].start as u64,
+            num_pages: sections[1].len / PAGE_SIZE,
+        },
+        PhysRange {
+            start_phys: boot_seed_pa,
+            num_pages: 1,
+        },
+    ];
+    let mut single_writer: std::vec::Vec<SingleWriterRange> = std::vec![
+        SingleWriterPage {
+            owner_core: 0,
+            phys_page: core0_ctrl_pa,
+        }
+        .as_range(),
+    ];
+    for &sp in slab_phys.iter().take(num_cores) {
+        single_writer.push(SingleWriterRange {
+            owner_core: single_writer.len() - 1,
+            start_phys: sp,
+            num_pages: BUDDY_SLAB_PAGES,
+        });
+    }
+    let mmio = std::vec![
+        PhysRange {
+            start_phys: lapic_pa,
+            num_pages: 1,
+        },
+        PhysRange {
+            start_phys: notify_pa,
+            num_pages: 1,
+        },
+        PhysRange {
+            start_phys: isr_pa,
+            num_pages: 1,
+        },
+    ];
+    let cfg = BuddyPodConfig {
+        num_cores,
+        slab_phys,
+        standalone_rx_dummy_pa,
+    };
+    (arenas, cfg, shared_ro, single_writer, mmio, layout)
+}
+
+#[test]
+fn buddy_pod_isolation_positive_1_2_3_and_4_cores() {
+    use crate::{
+        BUDDY_GUARD_VMA, BUDDY_RX_CT_VMA, BUDDY_RX_PUB_VMA, BUDDY_RX_SEC_VMA, BUDDY_SLAB_BYTES,
+        BUDDY_TX_CT_VMA, BUDDY_TX_PUB_VMA, BUDDY_TX_SEC_VMA, verify_buddy_pods_isolated_exec,
+    };
+
+    for num_cores in [1usize, 2, 3, 4] {
+        let (arenas, cfg, shared_ro, sw, mmio, _layout) = build_buddy_cluster(num_cores);
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(
+            verify_buddy_pods_isolated_exec(&refs, &cfg, &shared_ro, &sw, &mmio),
+            "expected buddy pod isolation to pass for {num_cores} cores"
+        );
+
+        for (c, arena) in arenas.iter().enumerate() {
+            assert!(arena.pool_used <= 21);
+            // TX pub/sec/ct map RW- | NX to slab_phys[c].
+            let tx_pub = arena.lookup_effective(BUDDY_TX_PUB_VMA as u64).unwrap();
+            assert_eq!(tx_pub.phys, cfg.slab_phys[c]);
+            assert!(tx_pub.writable && !tx_pub.executable && !tx_pub.pwt && !tx_pub.pcd);
+
+            let tx_sec = arena.lookup_effective(BUDDY_TX_SEC_VMA as u64).unwrap();
+            assert_eq!(tx_sec.phys, cfg.slab_phys[c] + 0x4000);
+            assert!(tx_sec.writable && !tx_sec.executable);
+
+            let tx_ct = arena.lookup_effective(BUDDY_TX_CT_VMA as u64).unwrap();
+            assert_eq!(tx_ct.phys, cfg.slab_phys[c] + 0x6000);
+            assert!(tx_ct.writable && !tx_ct.executable);
+
+            // Guard (1,768 KiB) strictly unmapped at both boundaries.
+            assert!(arena.lookup_effective(BUDDY_GUARD_VMA as u64).is_none());
+            assert!(
+                arena
+                    .lookup_effective((BUDDY_RX_PUB_VMA - PAGE_SIZE) as u64)
+                    .is_none()
+            );
+
+            // RX pub/sec/ct map R-- | NX to buddy's slab (or standalone dummy).
+            let expected_rx = if (c ^ 1) < num_cores {
+                cfg.slab_phys[c ^ 1]
+            } else {
+                cfg.standalone_rx_dummy_pa
+            };
+            let rx_pub = arena.lookup_effective(BUDDY_RX_PUB_VMA as u64).unwrap();
+            assert_eq!(rx_pub.phys, expected_rx);
+            assert!(!rx_pub.writable && !rx_pub.executable && !rx_pub.pwt && !rx_pub.pcd);
+
+            let rx_sec = arena.lookup_effective(BUDDY_RX_SEC_VMA as u64).unwrap();
+            assert_eq!(rx_sec.phys, expected_rx + 0x4000);
+            assert!(!rx_sec.writable && !rx_sec.executable);
+
+            let rx_ct = arena
+                .lookup_effective((BUDDY_RX_PUB_VMA + BUDDY_SLAB_BYTES - PAGE_SIZE) as u64)
+                .unwrap();
+            assert_eq!(
+                rx_ct.phys,
+                expected_rx + (BUDDY_SLAB_BYTES - PAGE_SIZE) as u64
+            );
+            assert!(!rx_ct.writable && !rx_ct.executable);
+            let _ = BUDDY_RX_CT_VMA;
+        }
+    }
+}
+
+#[test]
+fn buddy_pod_isolation_negative_tests() {
+    use crate::{
+        BUDDY_GUARD_VMA, BUDDY_RX_PUB_VMA, BUDDY_TX_PUB_VMA, map_buddy_slabs_checked,
+        verify_buddy_pods_isolated_exec,
+    };
+
+    let ro_flags = PTE_PRESENT | PTE_ACCESSED | PTE_NX;
+    let rw_flags = PTE_PRESENT | PTE_WRITABLE | PTE_ACCESSED | PTE_DIRTY | PTE_NX;
+    let rx_flags = PTE_PRESENT | PTE_ACCESSED;
+
+    // Negative 1: Cross-pod read leak (`CR3[2]` in pod 1 reading `slab_phys[0]` from pod 0)!
+    {
+        let (mut arenas, cfg, shared_ro, sw, mmio, _) = build_buddy_cluster(4);
+        arenas[2]
+            .map_page_4k(0x2_0000_0000, cfg.slab_phys[0], ro_flags)
+            .unwrap();
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(!verify_buddy_pods_isolated_exec(
+            &refs, &cfg, &shared_ro, &sw, &mmio
+        ));
+    }
+
+    // Negative 2: Writable RX buddy slab (`CR3[1]` writing `slab_phys[0]`)!
+    {
+        let (mut arenas, cfg, shared_ro, sw, mmio, _) = build_buddy_cluster(2);
+        arenas[1]
+            .map_page_4k(BUDDY_RX_PUB_VMA as u64, cfg.slab_phys[0], rw_flags)
+            .unwrap();
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(!verify_buddy_pods_isolated_exec(
+            &refs, &cfg, &shared_ro, &sw, &mmio
+        ));
+    }
+
+    // Negative 3a: Executable TX buddy slab!
+    {
+        let (mut arenas, cfg, shared_ro, sw, mmio, _) = build_buddy_cluster(2);
+        arenas[0]
+            .map_page_4k(BUDDY_TX_PUB_VMA as u64, cfg.slab_phys[0], rx_flags)
+            .unwrap();
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(!verify_buddy_pods_isolated_exec(
+            &refs, &cfg, &shared_ro, &sw, &mmio
+        ));
+    }
+
+    // Negative 3b: Executable RX buddy slab!
+    {
+        let (mut arenas, cfg, shared_ro, sw, mmio, _) = build_buddy_cluster(2);
+        arenas[1]
+            .map_page_4k(BUDDY_RX_PUB_VMA as u64, cfg.slab_phys[0], rx_flags)
+            .unwrap();
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(!verify_buddy_pods_isolated_exec(
+            &refs, &cfg, &shared_ro, &sw, &mmio
+        ));
+    }
+
+    // Negative 4: Guard page inside `0x1_6024_6000..0x1_6040_0000` mapped!
+    {
+        let (mut arenas, cfg, shared_ro, sw, mmio, _) = build_buddy_cluster(2);
+        arenas[1]
+            .map_page_4k(BUDDY_GUARD_VMA as u64 + 4096, 0x6200_0000, ro_flags)
+            .unwrap();
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(!verify_buddy_pods_isolated_exec(
+            &refs, &cfg, &shared_ro, &sw, &mmio
+        ));
+    }
+
+    // Negative 5a: Slab aliasing kernel image / BSP PT pool or AP PT pool rejected by `map_buddy_slabs_checked`!
+    {
+        let (layout, sections) = sample_layout_and_sections();
+        let pool_base = (layout.df_stack_usable_start + 5 * PAGE_SIZE) as u64;
+        let mut arena = new_arena(pool_base, 46);
+        let summary = arena.build_kernel_page_tables(&layout, &sections).unwrap();
+        // BSP pool lives inside kernel `.bss` image -> rejected as `OverlapsKernelImage`.
+        assert_eq!(
+            map_buddy_slabs_checked(
+                &mut arena,
+                pool_base,
+                0x5100_0000,
+                summary.image_start,
+                summary.image_end,
+            ),
+            Err(MmuError::OverlapsKernelImage)
+        );
+        // External AP-style pool outside kernel image -> rejected as `OverlapsUnexpectedMapping`.
+        let mut ext_arena = new_arena(0x3000_1000, 46);
+        assert_eq!(
+            map_buddy_slabs_checked(
+                &mut ext_arena,
+                0x3000_1000,
+                0x5100_0000,
+                summary.image_start,
+                summary.image_end,
+            ),
+            Err(MmuError::OverlapsUnexpectedMapping)
+        );
+        // Overlapping TX & RX slabs also rejected by `map_buddy_slabs_checked`.
+        assert_eq!(
+            map_buddy_slabs_checked(
+                &mut arena,
+                0x5000_0000,
+                0x5000_1000,
+                summary.image_start,
+                summary.image_end,
+            ),
+            Err(MmuError::OverlapsUnexpectedMapping)
+        );
+    }
+
+    // Negative 5b: Slab aliasing a peer core's PT frame rejected by `verify_buddy_pods_isolated_exec`!
+    {
+        let (arenas, mut cfg, shared_ro, sw, mmio, _) = build_buddy_cluster(2);
+        cfg.slab_phys[1] = arenas[1].pml4_base;
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(!verify_buddy_pods_isolated_exec(
+            &refs, &cfg, &shared_ro, &sw, &mmio
+        ));
+    }
+
+    // Negative 6: Extra non-buddy VMA alias of own TX slab rejected!
+    {
+        let (mut arenas, cfg, shared_ro, sw, mmio, _) = build_buddy_cluster(2);
+        arenas[0]
+            .map_page_4k(0x2_0000_0000, cfg.slab_phys[0], ro_flags)
+            .unwrap();
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(!verify_buddy_pods_isolated_exec(
+            &refs, &cfg, &shared_ro, &sw, &mmio
+        ));
+    }
+
+    // Negative 7: Core 0 in a 3-core cluster mapping standalone core 2's dummy RX slab rejected!
+    {
+        let (mut arenas, cfg, shared_ro, sw, mmio, _) = build_buddy_cluster(3);
+        arenas[0]
+            .map_page_4k(0x2_0000_0000, cfg.standalone_rx_dummy_pa, ro_flags)
+            .unwrap();
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(!verify_buddy_pods_isolated_exec(
+            &refs, &cfg, &shared_ro, &sw, &mmio
         ));
     }
 }

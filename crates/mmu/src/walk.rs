@@ -58,8 +58,48 @@ pub const CORE0_CTRL_READ_BASE: usize = 0x1_6000_5000;
 pub const CORE0_CTRL_WRITE_BASE: usize = 0x1_6000_6000;
 
 /// Fixed virtual address for the temporary boot-only AP cloning scratch window
-/// (`0x1_6010_0000..+520 KiB`), unmapped before entering `serve_loop`.
+/// (`0x1_6010_0000..+520 KiB`, inside `PD[256]`), unmapped before entering `serve_loop`.
 pub const BOOT_SCRATCH_BASE: usize = 0x1_6010_0000;
+
+/// Number of 4 KiB pages in each buddy slab's public header/control slice (`16 KiB`).
+pub const BUDDY_PUB_PAGES: usize = 4;
+/// Number of 4 KiB pages in each buddy slab's secret key/state slice (`8 KiB`).
+pub const BUDDY_SEC_PAGES: usize = 2;
+/// Number of 4 KiB pages in each buddy slab's ciphertext/DMA ring slice (`256 KiB`).
+pub const BUDDY_CT_PAGES: usize = 64;
+/// Total contiguous 4 KiB pages per core's buddy slab (`4 + 2 + 64 = 70` pages = `280 KiB`).
+pub const BUDDY_SLAB_PAGES: usize = 70;
+/// Total contiguous byte length of one core's buddy slab (`280 KiB` = `0x4_6000`).
+pub const BUDDY_SLAB_BYTES: usize = 0x4_6000;
+
+/// Fixed virtual address for a core's writable Buddy TX public slice
+/// (`PML4[0] -> PDPT[5] -> PD[257]`, `16 KiB` = 4 pages, `RW- | NX`).
+pub const BUDDY_TX_PUB_VMA: usize = 0x1_6020_0000;
+/// Fixed virtual address for a core's writable Buddy TX secret slice (`8 KiB` = 2 pages, `RW- | NX`).
+pub const BUDDY_TX_SEC_VMA: usize = 0x1_6020_4000;
+/// Fixed virtual address for a core's writable Buddy TX ciphertext/DMA slice
+/// (`256 KiB` = 64 pages, `RW- | NX`).
+pub const BUDDY_TX_CT_VMA: usize = 0x1_6020_6000;
+
+/// Start of the `1,768 KiB` (`442`-page) unmapped guard region separating TX and RX buddy slabs
+/// (`0x1_6024_6000..0x1_6040_0000`, remaining entries of `PD[257]`).
+pub const BUDDY_GUARD_VMA: usize = 0x1_6024_6000;
+/// Number of unmapped 4 KiB guard pages between TX and RX buddy slabs (`512 - 70 = 442` pages).
+pub const BUDDY_GUARD_PAGES: usize = 442;
+
+/// Fixed virtual address for a core's read-only Buddy RX public slice
+/// (`PML4[0] -> PDPT[5] -> PD[258]`, `16 KiB` = 4 pages, `R-- | NX`).
+pub const BUDDY_RX_PUB_VMA: usize = 0x1_6040_0000;
+/// Fixed virtual address for a core's read-only Buddy RX secret slice (`8 KiB` = 2 pages, `R-- | NX`).
+pub const BUDDY_RX_SEC_VMA: usize = 0x1_6040_4000;
+/// Fixed virtual address for a core's read-only Buddy RX ciphertext/DMA slice
+/// (`256 KiB` = 64 pages, `R-- | NX`).
+pub const BUDDY_RX_CT_VMA: usize = 0x1_6040_6000;
+
+/// Fixed virtual address base for Core 0's read-only AP `PageTableArena` audit aliases
+/// (`PML4[0] -> PDPT[5] -> PD[259]`), strictly disjoint from `BOOT_SCRATCH_BASE` (`PD[256]`)
+/// and both buddy slabs (`PD[257]`/`PD[258]`).
+pub const AP_ARENA_AUDIT_BASE: usize = 0x1_6060_0000;
 
 /// Exclusive upper bound of lower-half canonical 48-bit virtual addresses (`1 << 47`).
 /// Addresses in `[0x0000_8000_0000_0000, 0xffff_7fff_ffff_ffff]` are non-canonical

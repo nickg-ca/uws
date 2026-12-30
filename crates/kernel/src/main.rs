@@ -378,16 +378,14 @@ extern "sysv64" fn kernel_post_ebs(usable_bytes: u64, regions: usize) -> ! {
 
     let (lapic_enabled, lapic_ticks_per_ms) = arch::init_timer_interrupt(lapic_mapped);
     if seed_rw_mapped {
-        // SAFETY: `BOOT_SEED_BASE` is temporarily mapped `RW- | NX` during single-threaded boot.
+        // SAFETY: `BOOT_SEED_BASE` stays temporarily mapped `RW- | NX` on single-threaded Core 0
+        // until `smp::bring_up_aps` records public buddy slab topology (`num_pods`, `slab_phys`)
+        // and locks `BOOT_SEED_BASE` strictly `R-- | NX` before SIPI / `ARENA` lock-down.
         unsafe {
             let seed = &mut *(uws_mmu::BOOT_SEED_BASE as *mut acpi::BootSeedPage);
             seed.lapic_ticks_per_ms = lapic_ticks_per_ms;
             seed.lapic_enabled = lapic_enabled as u32;
         }
-        assert!(
-            mmu::lock_fixed_vma_page_ro(uws_mmu::BOOT_SEED_BASE),
-            "failed to lock BOOT_SEED_BASE read-only"
-        );
     }
     println!(
         "uws: timer active: lapic=",
@@ -449,7 +447,14 @@ extern "sysv64" fn kernel_post_ebs(usable_bytes: u64, regions: usize) -> ! {
         let live_nic = (*addr_of_mut!(LIVE_NIC)).0.assume_init_mut();
         let map_size = PRE_EBS_MMAP_SIZE;
         let desc_size = PRE_EBS_DESC_SIZE;
-        smp::bring_up_aps(live_nic, acpi_info, lapic_mapped, map_size, desc_size);
+        smp::bring_up_aps(
+            live_nic,
+            acpi_info,
+            lapic_mapped,
+            seed_rw_mapped,
+            map_size,
+            desc_size,
+        );
     }
     // 3. Enter M2/M3-certified `uws_enter_serve_loop -> serve_loop` with full 512 KiB stack.
     // SAFETY: `ARENA` locked `R--`, `verify_smp_arenas_isolated_exec` passed, `LIVE_NIC` &

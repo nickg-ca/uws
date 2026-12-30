@@ -13,10 +13,11 @@ use core::ptr::{
 use core::sync::atomic::{Ordering, fence};
 
 use uws_mmu::{
-    ApFixedMappings, ApRemapEntry, BOOT_SCRATCH_BASE, BOOT_SEED_BASE, CORE0_CTRL_READ_BASE,
-    CORE0_CTRL_WRITE_BASE, MAX_PE_SECTIONS, MAX_SMP_CORES, MMIO_NOTIFY_BASE, PAGE_SIZE,
-    PTE_ACCESSED, PTE_DIRTY, PTE_NX, PTE_PCD, PTE_PRESENT, PTE_PWT, PTE_WRITABLE, PageTableArena,
-    PhysRange, SingleWriterRange, build_ap_page_tables, verify_smp_arenas_isolated_exec,
+    AP_ARENA_AUDIT_BASE, ApFixedMappings, ApRemapEntry, BOOT_SCRATCH_BASE, BOOT_SEED_BASE,
+    BUDDY_SLAB_PAGES, BuddyPodConfig, CORE0_CTRL_READ_BASE, CORE0_CTRL_WRITE_BASE, MAX_PE_SECTIONS,
+    MAX_SMP_CORES, MMIO_NOTIFY_BASE, PAGE_SIZE, PTE_ACCESSED, PTE_DIRTY, PTE_NX, PTE_PCD,
+    PTE_PRESENT, PTE_PWT, PTE_WRITABLE, PageTableArena, PhysRange, SingleWriterRange,
+    build_ap_page_tables, verify_buddy_pods_isolated_exec, verify_smp_arenas_isolated_exec,
 };
 use uws_net::{VIRTIO_QUEUE_MEM_BYTES, VIRTIO_RX_POOL_BYTES, VIRTIO_TX_POOL_BYTES};
 
@@ -525,17 +526,47 @@ extern "sysv64" fn ap_rust_init(core_id: u64) -> ! {
     unsafe { crate::uws_ap_enter_serve_loop() }
 }
 
-/// Build `shared_ro_ranges`, `single_writer_ranges`, and `mmio_ranges` and invoke Verus-verified
-/// `uws_mmu::verify_smp_arenas_isolated_exec` across all `arenas[0..num_online_cores]`.
+/// Publish public buddy pod topology (`num_cores`, `num_pods`, `slab_phys`) into `BootSeedPage`
+/// and lock `BOOT_SEED_BASE` strictly `R-- | NX` before SIPI or `ARENA` lock-down.
+fn finalize_and_lock_boot_seed(
+    seed_rw_mapped: bool,
+    online_cores: usize,
+    slab_phys: &[u64; MAX_SMP_CORES],
+) {
+    if !seed_rw_mapped {
+        return;
+    }
+    // SAFETY: `BOOT_SEED_BASE` is temporarily mapped `RW- | NX` on single-threaded Core 0.
+    unsafe {
+        let seed = &mut *(BOOT_SEED_BASE as *mut BootSeedPage);
+        seed.num_cores = online_cores as u32;
+        seed.num_pods = (online_cores / 2) as u32;
+        seed._pad_buddy = 0;
+        let mut copy = [0u64; MAX_SMP_CORES];
+        for (dst, &src) in copy.iter_mut().zip(slab_phys.iter()).take(online_cores) {
+            *dst = src;
+        }
+        seed.slab_phys = copy;
+    }
+    assert!(
+        mmu::lock_fixed_vma_page_ro(BOOT_SEED_BASE),
+        "failed to lock BOOT_SEED_BASE read-only"
+    );
+}
+
+/// Build `shared_ro_ranges`, `single_writer_ranges` (including all `slab_phys[0..num_online_cores]`),
+/// and `mmio_ranges` and invoke Verus-verified `verify_buddy_pods_isolated_exec` (or
+/// `verify_smp_arenas_isolated_exec` if buddy slabs were unavailable) across all `arenas[0..num_online_cores]`.
 /// Fails closed (scrubs secrets + halts/reboots) if verification fails!
 fn verify_and_assert_smp_isolation(
     num_online_cores: usize,
-    ap_arena_scratch_base: u64,
+    ap_arena_audit_base: u64,
     boot_mmu: &mmu::BootMmuInfo,
     acpi_info: &PreEbsAcpiInfo,
     lapic_mapped: bool,
     extra_mmio_pages: &[u64],
-) {
+    buddy_cfg: Option<&BuddyPodConfig>,
+) -> (usize, usize) {
     let mut shared_ro = [PhysRange {
         start_phys: 0,
         num_pages: 0,
@@ -569,12 +600,12 @@ fn verify_and_assert_smp_isolation(
         ro_len += 1;
     }
 
-    // Single-writer frames: `core0_ctrl_pa` owned strictly by Core 0.
+    // Single-writer frames: `core0_ctrl_pa` owned strictly by Core 0 + each core's `slab_phys[c]`.
     let mut sw = [SingleWriterRange {
         owner_core: 0,
         start_phys: 0,
         num_pages: 0,
-    }; 2];
+    }; MAX_SMP_CORES + 2];
     let mut sw_len = 0usize;
     if acpi_info.pages_ok && acpi_info.core0_ctrl_pa != 0 {
         sw[sw_len] = SingleWriterRange {
@@ -583,6 +614,18 @@ fn verify_and_assert_smp_isolation(
             num_pages: 1,
         };
         sw_len += 1;
+    }
+    if let Some(cfg) = buddy_cfg {
+        for c in 0..cfg.num_cores.min(num_online_cores) {
+            if sw_len < sw.len() {
+                sw[sw_len] = SingleWriterRange {
+                    owner_core: c,
+                    start_phys: cfg.slab_phys[c],
+                    num_pages: BUDDY_SLAB_PAGES,
+                };
+                sw_len += 1;
+            }
+        }
     }
 
     // Uncacheable MMIO frames (`PWT | PCD | NX`).
@@ -623,46 +666,85 @@ fn verify_and_assert_smp_isolation(
     }
 
     // Build `&PageTableArena` slice: index 0 = Core 0's `ARENA`, indices 1..N = read-only aliases
-    // of `ap_arena[1..N]` mapped at `ap_arena_scratch_base`.
+    // of `ap_arena[1..N]` mapped at `ap_arena_audit_base` (`PD[259]`, disjoint from buddy slabs).
     // SAFETY: Core 0's `ARENA` is locked `R-- | NX`; `ap_arena[1..N]` are mapped `R-- | NX` at
-    // `ap_arena_scratch_base + (c - 1) * size_of::<PageTableArena>()`.
+    // `ap_arena_audit_base + (c - 1) * size_of::<PageTableArena>()`.
     let core0_arena = unsafe { mmu::arena_ref() };
     let mut arena_refs: [&PageTableArena; MAX_SMP_CORES] = [core0_arena; MAX_SMP_CORES];
+    let core0_pool_used = core0_arena.pool_used;
+    let mut max_pool_used = core0_pool_used;
     for (c, slot) in arena_refs
         .iter_mut()
         .enumerate()
         .take(num_online_cores)
         .skip(1)
     {
-        let va = ap_arena_scratch_base + ((c - 1) * size_of::<PageTableArena>()) as u64;
+        let va = ap_arena_audit_base + ((c - 1) * size_of::<PageTableArena>()) as u64;
         // SAFETY: `va` is mapped `R-- | NX` to AP `c`'s initialized `PageTableArena`.
-        *slot = unsafe { &*(va as *const PageTableArena) };
+        let ap_ref = unsafe { &*(va as *const PageTableArena) };
+        if ap_ref.pool_used > max_pool_used {
+            max_pool_used = ap_ref.pool_used;
+        }
+        *slot = ap_ref;
     }
 
-    let ok = verify_smp_arenas_isolated_exec(
-        &arena_refs[..num_online_cores],
-        &shared_ro[..ro_len],
-        &sw[..sw_len],
-        &mmio[..mmio_len],
-    );
+    let ok = if let Some(cfg) = buddy_cfg {
+        verify_buddy_pods_isolated_exec(
+            &arena_refs[..num_online_cores],
+            cfg,
+            &shared_ro[..ro_len],
+            &sw[..sw_len],
+            &mmio[..mmio_len],
+        )
+    } else {
+        verify_smp_arenas_isolated_exec(
+            &arena_refs[..num_online_cores],
+            &shared_ro[..ro_len],
+            &sw[..sw_len],
+            &mmio[..mmio_len],
+        )
+    };
     if !ok {
         println!(
-            "uws: FATAL: verify_smp_arenas_isolated_exec REJECTED SMP page tables (cores=",
+            "uws: FATAL: verify_buddy_pods_isolated_exec REJECTED SMP page tables (cores=",
             num_online_cores, "); scrubbing secrets and halting"
         );
         crate::scrub_live_secrets();
         arch::fatal_reboot_or_halt();
     }
+    (core0_pool_used, max_pool_used)
 }
 
-/// Lock Core 0's `ARENA` read-only and run `verify_smp_arenas_isolated_exec` in single-core mode
-/// (`num_online_cores == 1`).
+/// Lock Core 0's `ARENA` read-only, map Core 0's standalone buddy TX + dummy RX slabs, lock
+/// `BOOT_SEED_BASE` `R--`, and run `verify_buddy_pods_isolated_exec` in single-core mode (`1` core).
 fn lock_down_single_core(
     nic: &VirtioNet,
     boot_mmu: &mmu::BootMmuInfo,
     acpi_info: &PreEbsAcpiInfo,
     lapic_mapped: bool,
+    seed_rw_mapped: bool,
+    alloc: &mut BootFrameAlloc,
 ) {
+    let mut slab_phys = [0u64; MAX_SMP_CORES];
+    let mut buddy_cfg_opt: Option<BuddyPodConfig> = None;
+    if let (Some(tx_pa), Some(rx_dummy_pa)) = (
+        alloc.alloc_contiguous_below_4g(BUDDY_SLAB_PAGES),
+        alloc.alloc_contiguous_below_4g(BUDDY_SLAB_PAGES),
+    ) && zero_phys_pages_via_scratch(tx_pa, BUDDY_SLAB_PAGES)
+        && zero_phys_pages_via_scratch(rx_dummy_pa, BUDDY_SLAB_PAGES)
+    {
+        assert!(
+            mmu::map_core0_buddy_slabs(tx_pa, rx_dummy_pa),
+            "failed to map Core 0 standalone buddy slabs"
+        );
+        slab_phys[0] = tx_pa;
+        buddy_cfg_opt = Some(BuddyPodConfig {
+            num_cores: 1,
+            slab_phys,
+            standalone_rx_dummy_pa: rx_dummy_pa,
+        });
+    }
+    finalize_and_lock_boot_seed(seed_rw_mapped, 1, &slab_phys);
     assert!(
         mmu::unmap_boot_mmio_ranges(),
         "failed to unmap boot MMIO ranges"
@@ -671,16 +753,29 @@ fn lock_down_single_core(
         mmu::lock_arena_ro_and_flush(),
         "failed to lock Core 0 ARENA read-only"
     );
-    verify_and_assert_smp_isolation(1, 0, boot_mmu, acpi_info, lapic_mapped, &[]);
+    let (core0_pool_used, _) = verify_and_assert_smp_isolation(
+        1,
+        0,
+        boot_mmu,
+        acpi_info,
+        lapic_mapped,
+        &[],
+        buddy_cfg_opt.as_ref(),
+    );
     println!(
-        "uws: SMP: 1 core online (active_pairs=1, mq=",
+        "uws: SMP: 1 core online (active_pairs=1, pods=0, buddy_slabs=",
+        buddy_cfg_opt.is_some() as u8,
+        ", mq=",
         nic.mq_negotiated() as u8,
-        "), CR3 isolation verified, ARENA locked R--"
+        ", pool=",
+        core0_pool_used,
+        "/128), buddy slabs verified, CR3 isolation verified, ARENA locked R--"
     );
 }
 
-/// Post-`boot_phase` SMP bring-up, AP cloning, SIPI boot, `ARENA` read-only lock-down, and
-/// runtime Verus-verified `verify_smp_arenas_isolated_exec` gate.
+/// Post-`boot_phase` SMP bring-up, AP cloning, SIPI boot, Stage 2 Buddy Slab allocation & mapping,
+/// `BOOT_SEED_BASE` + `ARENA` read-only lock-down, and runtime Verus-verified
+/// `verify_buddy_pods_isolated_exec` gate.
 ///
 /// Runs strictly on Core 0 between `serve::boot_phase` and `uws_enter_serve_loop -> serve_loop`.
 #[inline(never)]
@@ -688,6 +783,7 @@ pub fn bring_up_aps(
     nic: &mut VirtioNet,
     acpi_info: PreEbsAcpiInfo,
     lapic_mapped: bool,
+    seed_rw_mapped: bool,
     mmap_size: usize,
     desc_size: usize,
 ) {
@@ -700,13 +796,8 @@ pub fn bring_up_aps(
         1
     };
 
-    // Single-core fast path (or fallback when LAPIC / ACPI control pages are unavailable).
-    if madt_cores <= 1 || !lapic_mapped || !arch::lapic_is_active() || !acpi_info.pages_ok {
-        lock_down_single_core(nic, &boot_mmu, &acpi_info, lapic_mapped);
-        return;
-    }
-
-    // Build physical frame allocator from persisted `MMAP_BUF`.
+    // Build physical frame allocator from persisted `MMAP_BUF` (used in both 1-core and N-core modes
+    // so Core 0 always carves contiguous `< 4 GiB` 70-page zeroed buddy slabs!).
     let excludes = [
         (boot_mmu.image_start as u64, boot_mmu.image_end as u64),
         (
@@ -727,9 +818,31 @@ pub fn bring_up_aps(
     let mut alloc =
         BootFrameAlloc::from_uefi_mmap(mmap_slice, desc_size, boot_mmu.max_phys_bits, &excludes);
 
+    // Single-core fast path (or fallback when LAPIC / ACPI control pages are unavailable).
+    if madt_cores <= 1 || !lapic_mapped || !arch::lapic_is_active() || !acpi_info.pages_ok {
+        alloc.exclude_below_1mib();
+        lock_down_single_core(
+            nic,
+            &boot_mmu,
+            &acpi_info,
+            lapic_mapped,
+            seed_rw_mapped,
+            &mut alloc,
+        );
+        return;
+    }
+
     let Some(trampoline_pa) = alloc.alloc_low_trampoline_frame() else {
         println!("uws: SMP: no low < 1 MiB trampoline frame available; falling back to 1 core");
-        lock_down_single_core(nic, &boot_mmu, &acpi_info, lapic_mapped);
+        alloc.exclude_below_1mib();
+        lock_down_single_core(
+            nic,
+            &boot_mmu,
+            &acpi_info,
+            lapic_mapped,
+            seed_rw_mapped,
+            &mut alloc,
+        );
         return;
     };
     alloc.exclude_below_1mib();
@@ -788,13 +901,22 @@ pub fn bring_up_aps(
             "uws: SMP: per-AP writable page count ",
             total_remaps_per_ap, " exceeds MAX_AP_REMAPS; falling back to 1 core"
         );
-        lock_down_single_core(nic, &boot_mmu, &acpi_info, lapic_mapped);
+        lock_down_single_core(
+            nic,
+            &boot_mmu,
+            &acpi_info,
+            lapic_mapped,
+            seed_rw_mapped,
+            &mut alloc,
+        );
         return;
     }
 
-    let pages_per_ap = total_remaps_per_ap + ARENA_PAGES + 4; // + dummy_ctrl + dummy_notify slack
+    // Reserve Core 0's TX slab + possible odd standalone RX dummy slab before sizing APs.
+    let buddy_reserve_pages = 2 * BUDDY_SLAB_PAGES;
+    let pages_per_ap = total_remaps_per_ap + ARENA_PAGES + BUDDY_SLAB_PAGES + 4; // + dummy_ctrl + dummy_notify slack
     let free_pages = alloc.free_pages_below_4g();
-    let max_aps_by_ram = free_pages / pages_per_ap;
+    let max_aps_by_ram = free_pages.saturating_sub(buddy_reserve_pages) / pages_per_ap;
     let target_cores = madt_cores.min(1 + max_aps_by_ram);
     let active_pairs = active_pairs_target.min(target_cores);
     if target_cores <= 1 {
@@ -802,7 +924,54 @@ pub fn bring_up_aps(
             "uws: SMP: insufficient <4G RAM (",
             free_pages, " pages < ", pages_per_ap, " needed per AP); falling back to 1 core"
         );
-        lock_down_single_core(nic, &boot_mmu, &acpi_info, lapic_mapped);
+        lock_down_single_core(
+            nic,
+            &boot_mmu,
+            &acpi_info,
+            lapic_mapped,
+            seed_rw_mapped,
+            &mut alloc,
+        );
+        return;
+    }
+
+    // Pre-carve contiguous `< 4 GiB` 70-page (`280 KiB`) zeroed `slab_phys[0..target_cores]`
+    // (plus one zeroed 70-page dummy RX slab when `target_cores` is odd) BEFORE building AP
+    // page tables so even-indexed cores `2p` already know `slab_phys[2p + 1]` for `BUDDY_RX_*_VMA`.
+    let mut slab_phys = [0u64; MAX_SMP_CORES];
+    let mut slabs_ok = true;
+    for slot in slab_phys.iter_mut().take(target_cores) {
+        let Some(pa) = alloc.alloc_contiguous_below_4g(BUDDY_SLAB_PAGES) else {
+            slabs_ok = false;
+            break;
+        };
+        if !zero_phys_pages_via_scratch(pa, BUDDY_SLAB_PAGES) {
+            slabs_ok = false;
+            break;
+        }
+        *slot = pa;
+    }
+    let extra_dummy_slab_pa = if slabs_ok && (target_cores % 2 == 1) {
+        match alloc.alloc_contiguous_below_4g(BUDDY_SLAB_PAGES) {
+            Some(pa) if zero_phys_pages_via_scratch(pa, BUDDY_SLAB_PAGES) => pa,
+            _ => {
+                slabs_ok = false;
+                0
+            }
+        }
+    } else {
+        0
+    };
+    if !slabs_ok {
+        println!("uws: SMP: failed to allocate 280 KiB buddy slabs; falling back to 1 core");
+        lock_down_single_core(
+            nic,
+            &boot_mmu,
+            &acpi_info,
+            lapic_mapped,
+            seed_rw_mapped,
+            &mut alloc,
+        );
         return;
     }
 
@@ -815,7 +984,14 @@ pub fn bring_up_aps(
         ap_rust_init as *const () as u64,
     ) {
         println!("uws: SMP: failed to write SIPI trampoline; falling back to 1 core");
-        lock_down_single_core(nic, &boot_mmu, &acpi_info, lapic_mapped);
+        lock_down_single_core(
+            nic,
+            &boot_mmu,
+            &acpi_info,
+            lapic_mapped,
+            seed_rw_mapped,
+            &mut alloc,
+        );
         return;
     }
 
@@ -1053,6 +1229,11 @@ pub fn bring_up_aps(
         }
         let ap_pml4_pa = ap_arena_pa + (offset_of!(PageTableArena, pml4) as u64);
         let ap_pool_pa = ap_arena_pa + (offset_of!(PageTableArena, pool) as u64);
+        let ap_buddy_rx_pa = if (c ^ 1) < target_cores {
+            slab_phys[c ^ 1]
+        } else {
+            extra_dummy_slab_pa
+        };
         let fixed = ApFixedMappings {
             boot_seed_pa: acpi_info.boot_seed_pa,
             core0_ctrl_read_pa: acpi_info.core0_ctrl_pa,
@@ -1066,6 +1247,8 @@ pub fn bring_up_aps(
             bsp_arena_pages: arena_pages,
             mmap_buf_va: mmap_va,
             mmap_buf_pages: mmap_pages,
+            buddy_tx_slab_pa: slab_phys[c],
+            buddy_rx_slab_pa: ap_buddy_rx_pa,
         };
         // SAFETY: `BOOT_SCRATCH_BASE` maps `ap_arena_pa` (`ARENA_PAGES` zeroed pages) `RW- | NX`.
         let build_ok = unsafe {
@@ -1122,9 +1305,25 @@ pub fn bring_up_aps(
 
     if built_cores <= 1 {
         let _ = zero_phys_pages_via_scratch(trampoline_pa, 1);
-        lock_down_single_core(nic, &boot_mmu, &acpi_info, lapic_mapped);
+        lock_down_single_core(
+            nic,
+            &boot_mmu,
+            &acpi_info,
+            lapic_mapped,
+            seed_rw_mapped,
+            &mut alloc,
+        );
         return;
     }
+
+    // 4b. Map Core 0's TX (`slab_phys[0]`, RW- | NX) and RX (`slab_phys[1]`, R-- | NX) buddy slabs,
+    //     record public buddy topology (`num_cores`, `num_pods`, `slab_phys`) in `BootSeedPage`,
+    //     and lock `BOOT_SEED_BASE` strictly `R-- | NX` BEFORE sending SIPI to APs!
+    assert!(
+        mmu::map_core0_buddy_slabs(slab_phys[0], slab_phys[1]),
+        "failed to map Core 0 buddy slabs"
+    );
+    finalize_and_lock_boot_seed(seed_rw_mapped, built_cores, &slab_phys);
 
     // 5. Boot each prepared AP `c in 1..built_cores` sequentially via INIT -> 10 ms -> SIPI -> 200 us -> SIPI.
     let sipi_vec = (trampoline_pa >> 12) as u8;
@@ -1218,11 +1417,12 @@ pub fn bring_up_aps(
         "failed to unmap boot MMIO ranges from Core 0 CR3"
     );
 
-    //    (7c) Map `ap_arena[1..online_cores]` strictly `R-- | NX` at `BOOT_SCRATCH_BASE` so
-    //         `verify_smp_arenas_isolated_exec` verifies the exact final immutable tables with
+    //    (7c) Map `ap_arena[1..online_cores]` strictly `R-- | NX` at `AP_ARENA_AUDIT_BASE`
+    //         (`0x1_6060_0000`, `PD[259]` — completely disjoint from `PD[257]`/`PD[258]` buddy slabs!)
+    //         so `verify_buddy_pods_isolated_exec` verifies the exact final immutable tables with
     //         ZERO writable page-table mappings on ANY core `(I-2)`.
     for (c, &ap_arena_pa) in ap_arena_pas.iter().enumerate().take(online_cores).skip(1) {
-        let ro_va = (BOOT_SCRATCH_BASE as u64) + ((c - 1) * size_of::<PageTableArena>()) as u64;
+        let ro_va = (AP_ARENA_AUDIT_BASE as u64) + ((c - 1) * size_of::<PageTableArena>()) as u64;
         assert!(
             mmu::map_scratch_range(ro_va, ap_arena_pa, ARENA_PAGES, false),
             "failed to map AP arena R-- for isolation audit"
@@ -1235,15 +1435,39 @@ pub fn bring_up_aps(
         "failed to lock Core 0 ARENA read-only"
     );
 
-    //    (7e) Run Verus-verified `verify_smp_arenas_isolated_exec` (`theorem_smp_same_vma_cr3_isolation`,
-    //         checking `(I-1)..(I-5)` across ALL `0..online_cores`!) — fail closed on rejection!
-    verify_and_assert_smp_isolation(
+    //    (7e) Run Verus-verified `verify_buddy_pods_isolated_exec` (`theorem_smp_buddy_pod_isolation`,
+    //         checking `(I-1)..(I-5)` + intra-pod single-writer + cross-pod non-aliasing + unmapped
+    //         `1,768 KiB` guard + PT/RO/MMIO disjointness across ALL `0..online_cores`!) — fail closed!
+    let mut active_slab_phys = [0u64; MAX_SMP_CORES];
+    for (dst, &src) in active_slab_phys
+        .iter_mut()
+        .zip(slab_phys.iter())
+        .take(online_cores)
+    {
+        *dst = src;
+    }
+    let standalone_rx_dummy_pa = if online_cores % 2 == 1 {
+        if online_cores < target_cores {
+            slab_phys[online_cores]
+        } else {
+            extra_dummy_slab_pa
+        }
+    } else {
+        0
+    };
+    let buddy_cfg = BuddyPodConfig {
+        num_cores: online_cores,
+        slab_phys: active_slab_phys,
+        standalone_rx_dummy_pa,
+    };
+    let (core0_pool_used, max_pool_used) = verify_and_assert_smp_isolation(
         online_cores,
-        BOOT_SCRATCH_BASE as u64,
+        AP_ARENA_AUDIT_BASE as u64,
         &boot_mmu,
         &acpi_info,
         lapic_mapped,
         &extra_mmio_pages[..extra_mmio_len],
+        Some(&buddy_cfg),
     );
 
     //    (7f) Publish `SMP_ENTER_SERVE_LOOP = 1` into `CORE0_CTRL_WRITE_BASE` so all APs
@@ -1261,10 +1485,16 @@ pub fn bring_up_aps(
         online_cores,
         " cores online (active_pairs=",
         final_active_pairs,
+        ", pods=",
+        online_cores / 2,
         ", mq=",
         nic.mq_negotiated() as u8,
-        ", trampoline=",
+        ", pool=",
+        core0_pool_used,
+        "/",
+        max_pool_used,
+        "/128, trampoline=",
         serial::Hex(trampoline_pa),
-        " unmapped+zeroed), CR3 isolation verified, ARENA locked R--"
+        " unmapped+zeroed), buddy slabs verified, CR3 isolation verified, ARENA locked R--"
     );
 }

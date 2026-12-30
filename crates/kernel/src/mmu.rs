@@ -697,3 +697,36 @@ pub fn lock_fixed_vma_page_ro(vaddr: usize) -> bool {
         true
     }
 }
+
+/// Map Core 0's fixed-VMA Stage 2 Buddy TX (`RW- | NX`, 70 pages at `BUDDY_TX_PUB_VMA`) and
+/// RX (`R-- | NX`, 70 pages at `BUDDY_RX_PUB_VMA`) slabs via Verus-verified
+/// `uws_mmu::map_buddy_slabs_checked`, flushing TLB entries for both slabs.
+pub fn map_core0_buddy_slabs(tx_slab_pa: u64, rx_slab_pa: u64) -> bool {
+    // SAFETY: single-threaded Core 0 boot before `ARENA` is locked read-only.
+    unsafe {
+        if !MMU_ACTIVE {
+            return false;
+        }
+        let arena = &mut *addr_of_mut!(ARENA);
+        if uws_mmu::map_buddy_slabs_checked(
+            arena,
+            tx_slab_pa,
+            rx_slab_pa,
+            KERNEL_IMAGE_START,
+            KERNEL_IMAGE_END,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        invlpg_range(
+            uws_mmu::BUDDY_TX_PUB_VMA,
+            uws_mmu::BUDDY_TX_PUB_VMA + uws_mmu::BUDDY_SLAB_BYTES,
+        );
+        invlpg_range(
+            uws_mmu::BUDDY_RX_PUB_VMA,
+            uws_mmu::BUDDY_RX_PUB_VMA + uws_mmu::BUDDY_SLAB_BYTES,
+        );
+        true
+    }
+}

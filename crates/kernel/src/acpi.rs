@@ -50,6 +50,13 @@ pub struct BootSeedPage {
     pub lapic_ticks_per_ms: u32,
     pub lapic_enabled: u32,
     pub apic_ids: [u32; MAX_CORES],
+    /// Number of paired 2-core Stage 2 buddy pods (`online_cores / 2`, strictly public).
+    pub num_pods: u32,
+    pub _pad_buddy: u32,
+    /// Per-core contiguous `280 KiB` (`70`-page) buddy slab guest-physical base addresses
+    /// (`slab_phys[c]` for `c in 0..online_cores`, `0` otherwise; strictly public, 0 secrets).
+    /// S2.2/S2.3 compute `buddy_rx_ct_dma_phys = slab_phys[c ^ 1] + 0x6000`.
+    pub slab_phys: [u64; MAX_CORES],
 }
 
 pub const BOOT_SEED_MAGIC: u64 = 0x5557_5342_5345_4544; // "UWSBSEED"
@@ -432,6 +439,9 @@ pub fn parse_acpi_and_alloc_pages_pre_ebs(st: &uefi::SystemTable) -> PreEbsAcpiI
             seed.lapic_ticks_per_ms = 0;
             seed.lapic_enabled = 0;
             seed.apic_ids = topology.apic_ids;
+            seed.num_pods = 0;
+            seed._pad_buddy = 0;
+            seed.slab_phys = [0u64; MAX_CORES];
         }
     }
 
