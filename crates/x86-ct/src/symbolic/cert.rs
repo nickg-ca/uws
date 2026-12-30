@@ -685,7 +685,7 @@ pub proof fn lemma_in_pub_ranges_implies_not_dma(
         assert(rd != r);
         assert(spec_region_wf(regions[r], nodes.len() as int));
         assert(spec_region_wf(regions[rd], nodes.len() as int));
-        assert(regions[rd].kind == RegionKind::BufferRw);
+        assert(regions[rd].kind == RegionKind::BufferRw || regions[rd].kind == RegionKind::StackArgRo);
         assert(!spec_regions_may_overlap(regions[r].kind, regions[rd].kind));
         assert(spec_ranges_disjoint(
             spec_region_base(nodes, regions[r], env),
@@ -1320,7 +1320,7 @@ pub proof fn lemma_in_region_mask_implies_not_dma(
         assert(rd != r);
         assert(spec_region_wf(regions[r], nodes.len() as int));
         assert(spec_region_wf(regions[rd], nodes.len() as int));
-        assert(regions[rd].kind == RegionKind::BufferRw);
+        assert(regions[rd].kind == RegionKind::BufferRw || regions[rd].kind == RegionKind::StackArgRo);
         assert(!spec_regions_may_overlap(regions[r].kind, regions[rd].kind));
         assert(spec_ranges_disjoint(
             spec_region_base(nodes, regions[r], env),

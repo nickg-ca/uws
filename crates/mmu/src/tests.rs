@@ -906,3 +906,440 @@ fn pe32_plus_header_page_and_section_parsing() {
         Err(MmuError::AddressOverflow)
     );
 }
+
+#[inline(never)]
+fn alloc_empty_arena() -> Box<PageTableArena> {
+    Box::new(PageTableArena::empty())
+}
+
+type SmpClusterFixture = (
+    std::vec::Vec<Box<PageTableArena>>,
+    KernelMemoryLayout,
+    [PeSectionSpec; 4],
+    std::vec::Vec<crate::PhysRange>,
+    std::vec::Vec<crate::SingleWriterRange>,
+    std::vec::Vec<crate::PhysRange>,
+    u64, // core0_ctrl_pa
+    u64, // boot_seed_pa
+    u64, // lapic_pa
+);
+
+#[inline(never)]
+fn build_smp_cluster(num_cores: usize, interleaved_private: bool) -> SmpClusterFixture {
+    use crate::{
+        ApFixedMappings, ApRemapEntry, BOOT_SEED_BASE, CORE0_CTRL_READ_BASE, CORE0_CTRL_WRITE_BASE,
+        MMIO_LAPIC_BASE, PhysRange, SingleWriterPage, SingleWriterRange, build_ap_page_tables,
+        lock_vma_range_ro,
+    };
+
+    let (layout, sections) = sample_layout_and_sections();
+    // Place Core 0's ARENA (PML4 + PT_POOL = 129 pages) inside `.bss` after `df_stack`.
+    let bsp_pml4_pa = (layout.df_stack_usable_start + 4 * PAGE_SIZE) as u64;
+    let bsp_pool_pa = bsp_pml4_pa + PAGE_SIZE as u64;
+    let mmap_buf_va = bsp_pool_pa + (PT_POOL_PAGES as u64) * (PAGE_SIZE as u64);
+    let mmap_buf_pages = 2usize;
+
+    let boot_seed_pa = 0x2000_0000u64;
+    let core0_ctrl_pa = 0x2000_1000u64;
+    let lapic_pa = 0xfee0_0000u64;
+    let notify_pa = 0xfe00_4000u64;
+    let isr_pa = 0xfe00_2000u64;
+
+    let ro_flags = PTE_PRESENT | PTE_ACCESSED | PTE_NX;
+    let rw_flags = PTE_PRESENT | PTE_WRITABLE | PTE_ACCESSED | PTE_DIRTY | PTE_NX;
+    let uc_rw_flags =
+        PTE_PRESENT | PTE_WRITABLE | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_DIRTY | PTE_NX;
+
+    // Build Core 0 (BSP) arena.
+    let mut bsp = alloc_empty_arena();
+    bsp.init(bsp_pml4_pa, bsp_pool_pa, 46).unwrap();
+    let summary = bsp.build_kernel_page_tables(&layout, &sections).unwrap();
+    bsp.map_notify_page_fixed_checked(
+        notify_pa as usize,
+        PAGE_SIZE,
+        true,
+        summary.image_start,
+        summary.image_end,
+        layout.k_guard,
+        layout.k_top_guard,
+        layout.df_guard,
+    )
+    .unwrap();
+    bsp.map_isr_page_fixed_checked(
+        isr_pa as usize,
+        PAGE_SIZE,
+        true,
+        summary.image_start,
+        summary.image_end,
+        layout.k_guard,
+        layout.k_top_guard,
+        layout.df_guard,
+    )
+    .unwrap();
+    bsp.map_page_4k(MMIO_LAPIC_BASE as u64, lapic_pa, uc_rw_flags)
+        .unwrap();
+    bsp.map_page_4k(BOOT_SEED_BASE as u64, boot_seed_pa, ro_flags)
+        .unwrap();
+    bsp.map_page_4k(CORE0_CTRL_READ_BASE as u64, core0_ctrl_pa, ro_flags)
+        .unwrap();
+    bsp.map_page_4k(CORE0_CTRL_WRITE_BASE as u64, core0_ctrl_pa, rw_flags)
+        .unwrap();
+    // Lock Core 0's ARENA (PML4 + 128 PT pool pages = 129 pages) read-only for (I-2).
+    lock_vma_range_ro(&mut bsp, bsp_pml4_pa, 1 + PT_POOL_PAGES).unwrap();
+
+    let mut arenas = std::vec::Vec::new();
+    arenas.push(bsp);
+
+    // Build AP arenas `1..num_cores`.
+    let bss_start = sections[2].start as u64;
+    let bss_pages = sections[2].len / PAGE_SIZE;
+    for c in 1..num_cores {
+        let ap_base = 0x3000_0000u64 + (c as u64) * 0x0100_0000u64;
+        let ap_pml4_pa = ap_base;
+        let ap_pool_pa = ap_base + PAGE_SIZE as u64;
+        let ap_dummy_ctrl_pa = ap_base + ((1 + PT_POOL_PAGES) as u64) * (PAGE_SIZE as u64);
+        let ap_priv_base = ap_dummy_ctrl_pa + PAGE_SIZE as u64;
+
+        let mut remaps = std::vec::Vec::new();
+        for p in 0..bss_pages {
+            let va = bss_start + (p as u64) * (PAGE_SIZE as u64);
+            if va == layout.k_guard as u64
+                || va == layout.k_top_guard as u64
+                || va == layout.df_guard as u64
+                || (va >= bsp_pml4_pa
+                    && va < bsp_pml4_pa + ((1 + PT_POOL_PAGES) as u64) * (PAGE_SIZE as u64))
+                || (va >= mmap_buf_va
+                    && va < mmap_buf_va + (mmap_buf_pages as u64) * (PAGE_SIZE as u64))
+            {
+                continue;
+            }
+            let phys = if interleaved_private {
+                // Interleave physical frames across cores so bounding boxes overlap
+                // (exercising the exact leaf-by-leaf pairwise disjointness fallback!).
+                0x4000_0000u64 + ((p * num_cores + c) as u64) * (PAGE_SIZE as u64)
+            } else {
+                ap_priv_base + (p as u64) * (PAGE_SIZE as u64)
+            };
+            remaps.push(ApRemapEntry {
+                vaddr: va,
+                phys,
+                flags: rw_flags,
+            });
+        }
+
+        let fixed = ApFixedMappings {
+            boot_seed_pa,
+            core0_ctrl_read_pa: core0_ctrl_pa,
+            core0_ctrl_write_dummy_pa: ap_dummy_ctrl_pa,
+            notify_pa,
+            notify_uncacheable: true,
+            isr_pa,
+            isr_uncacheable: true,
+            lapic_pa,
+            bsp_arena_va: bsp_pml4_pa,
+            bsp_arena_pages: 1 + PT_POOL_PAGES,
+            mmap_buf_va,
+            mmap_buf_pages,
+        };
+        let mut ap = alloc_empty_arena();
+        let ap_summary = build_ap_page_tables(
+            &mut ap, ap_pml4_pa, ap_pool_pa, 46, &layout, &sections, &remaps, &fixed,
+        )
+        .unwrap();
+        assert_eq!(ap_summary.rx_pages, 4);
+        assert!(ap_summary.pool_used <= PT_POOL_PAGES);
+        // Verify AP guards, BSP ARENA, and MMAP_BUF are unmapped.
+        assert!(ap.lookup_effective(0).is_none());
+        assert!(ap.lookup_effective(layout.k_guard as u64).is_none());
+        assert!(ap.lookup_effective(layout.k_top_guard as u64).is_none());
+        assert!(
+            ap.lookup_effective(layout.k_top_guard as u64 + 0x123)
+                .is_none()
+        );
+        assert!(ap.lookup_effective(layout.df_guard as u64).is_none());
+        assert!(ap.lookup_effective(bsp_pml4_pa).is_none());
+        assert!(ap.lookup_effective(bsp_pool_pa).is_none());
+        assert!(ap.lookup_effective(mmap_buf_va).is_none());
+        arenas.push(ap);
+    }
+
+    let shared_ro = std::vec![
+        PhysRange {
+            start_phys: layout.image_base as u64,
+            num_pages: 1,
+        },
+        PhysRange {
+            start_phys: sections[0].start as u64,
+            num_pages: sections[0].len / PAGE_SIZE,
+        },
+        PhysRange {
+            start_phys: sections[1].start as u64,
+            num_pages: sections[1].len / PAGE_SIZE,
+        },
+        PhysRange {
+            start_phys: boot_seed_pa,
+            num_pages: 1,
+        },
+    ];
+    let single_writer: std::vec::Vec<SingleWriterRange> = std::vec![
+        SingleWriterPage {
+            owner_core: 0,
+            phys_page: core0_ctrl_pa,
+        }
+        .as_range(),
+    ];
+    let mmio = std::vec![
+        PhysRange {
+            start_phys: lapic_pa,
+            num_pages: 1,
+        },
+        PhysRange {
+            start_phys: notify_pa,
+            num_pages: 1,
+        },
+        PhysRange {
+            start_phys: isr_pa,
+            num_pages: 1,
+        },
+    ];
+
+    (
+        arenas,
+        layout,
+        sections,
+        shared_ro,
+        single_writer,
+        mmio,
+        core0_ctrl_pa,
+        boot_seed_pa,
+        lapic_pa,
+    )
+}
+
+#[test]
+fn lock_vma_range_ro_locks_arena_and_preserves_other_mappings() {
+    use crate::lock_vma_range_ro;
+
+    let (layout, sections) = sample_layout_and_sections();
+    let pool_base = (layout.df_stack_usable_start + 5 * PAGE_SIZE) as u64;
+    let pml4_base = pool_base - PAGE_SIZE as u64;
+    let mut arena = new_arena(pool_base, 46);
+    arena.build_kernel_page_tables(&layout, &sections).unwrap();
+
+    // Initially PML4 and PT_POOL are RW- | NX.
+    assert!(arena.lookup_effective(pml4_base).unwrap().writable);
+    assert!(arena.lookup_effective(pool_base).unwrap().writable);
+
+    // Unaligned and unmapped ranges fail atomically.
+    assert_eq!(
+        lock_vma_range_ro(&mut arena, pml4_base + 1, 1),
+        Err(MmuError::UnalignedAddress)
+    );
+    assert_eq!(
+        lock_vma_range_ro(&mut arena, layout.k_guard as u64, 2),
+        Err(MmuError::OverlapsUnexpectedMapping)
+    );
+    assert!(arena.lookup_effective(pml4_base).unwrap().writable);
+
+    // Lock the entire 129-page ARENA (PML4 + PT_POOL) R-- | NX.
+    lock_vma_range_ro(&mut arena, pml4_base, 1 + PT_POOL_PAGES).unwrap();
+    for p in 0..(1 + PT_POOL_PAGES) {
+        let va = pml4_base + (p as u64) * (PAGE_SIZE as u64);
+        let tr = arena.lookup_effective(va + 0x42).unwrap();
+        assert_eq!(tr.phys, va + 0x42);
+        assert!(!tr.writable && !tr.executable && !tr.user && !tr.pwt && !tr.pcd && !tr.is_huge);
+    }
+
+    // Surrounding mappings (.text, .rdata, stack, guards) are completely preserved.
+    let txt = arena.lookup_effective(sections[0].start as u64).unwrap();
+    assert!(!txt.writable && txt.executable);
+    let stk = arena
+        .lookup_effective(layout.k_stack_usable_start as u64)
+        .unwrap();
+    assert!(stk.writable && !stk.executable);
+    assert!(arena.lookup_effective(layout.k_guard as u64).is_none());
+}
+
+#[test]
+fn smp_two_core_and_four_core_isolation_positive_and_stage2_buddy_slabs() {
+    use crate::{SingleWriterRange, verify_smp_arenas_isolated_exec};
+
+    // 1. Positive 2-core contiguous private RAM.
+    let (arenas2, _l, _s, shared_ro, sw, mmio, _, _, _) = build_smp_cluster(2, false);
+    let refs2: std::vec::Vec<&PageTableArena> = arenas2.iter().map(|a| a.as_ref()).collect();
+    assert!(verify_smp_arenas_isolated_exec(
+        &refs2, &shared_ro, &sw, &mmio
+    ));
+
+    // 2. Positive 4-core contiguous private RAM + Stage 2 buddy-slab single-writer ranges.
+    let (mut arenas4, _l, _s, shared_ro, mut sw4, mmio, _, _, _) = build_smp_cluster(4, false);
+    let rw_flags = PTE_PRESENT | PTE_WRITABLE | PTE_ACCESSED | PTE_DIRTY | PTE_NX;
+    let ro_flags = PTE_PRESENT | PTE_ACCESSED | PTE_NX;
+    let buddy_tx_vma = 0x1_6020_0000u64;
+    let buddy_rx_vma = 0x1_6040_0000u64;
+    let slab_pages = 4usize;
+    let slab_phys = [
+        0x5000_0000u64,
+        0x5001_0000u64,
+        0x5002_0000u64,
+        0x5003_0000u64,
+    ];
+    for c in 0..4usize {
+        sw4.push(SingleWriterRange {
+            owner_core: c,
+            start_phys: slab_phys[c],
+            num_pages: slab_pages,
+        });
+        for p in 0..slab_pages {
+            let off = (p as u64) * (PAGE_SIZE as u64);
+            arenas4[c]
+                .map_page_4k(buddy_tx_vma + off, slab_phys[c] + off, rw_flags)
+                .unwrap();
+            arenas4[c]
+                .map_page_4k(buddy_rx_vma + off, slab_phys[c ^ 1] + off, ro_flags)
+                .unwrap();
+        }
+    }
+    let refs4: std::vec::Vec<&PageTableArena> = arenas4.iter().map(|a| a.as_ref()).collect();
+    assert!(verify_smp_arenas_isolated_exec(
+        &refs4, &shared_ro, &sw4, &mmio
+    ));
+
+    // 3. Positive 4-core with interleaved/fragmented private RAM (exercises slow-path fallback!).
+    let (arenas4_frag, _l, _s, shared_ro, sw, mmio, _, _, _) = build_smp_cluster(4, true);
+    let refs4_frag: std::vec::Vec<&PageTableArena> =
+        arenas4_frag.iter().map(|a| a.as_ref()).collect();
+    assert!(verify_smp_arenas_isolated_exec(
+        &refs4_frag,
+        &shared_ro,
+        &sw,
+        &mmio
+    ));
+}
+
+#[test]
+fn smp_isolation_negative_tests() {
+    use crate::{CORE0_CTRL_WRITE_BASE, SingleWriterRange, verify_smp_arenas_isolated_exec};
+
+    let rw_flags = PTE_PRESENT | PTE_WRITABLE | PTE_ACCESSED | PTE_DIRTY | PTE_NX;
+    let rx_flags = PTE_PRESENT | PTE_ACCESSED;
+
+    // Negative 1: writable shared-RO frame (I-3) caught!
+    {
+        let (mut arenas, _l, _s, shared_ro, sw, mmio, _, boot_seed_pa, _) =
+            build_smp_cluster(2, false);
+        arenas[1]
+            .map_page_4k(0x2_0000_0000, boot_seed_pa, rw_flags)
+            .unwrap();
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(!verify_smp_arenas_isolated_exec(
+            &refs, &shared_ro, &sw, &mmio
+        ));
+    }
+
+    // Negative 2a: Core 0 leaves its own ARENA writable (violates I-2 self-immutability)!
+    {
+        let (mut arenas, _l, _s, shared_ro, sw, mmio, _, _, _) = build_smp_cluster(2, false);
+        let bsp_pml4 = arenas[0].pml4_base;
+        arenas[0].map_page_4k(bsp_pml4, bsp_pml4, rw_flags).unwrap();
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(!verify_smp_arenas_isolated_exec(
+            &refs, &shared_ro, &sw, &mmio
+        ));
+    }
+
+    // Negative 2b: Core 0 maps AP 1's peer PML4 frame writable (violates I-2)!
+    {
+        let (mut arenas, _l, _s, shared_ro, sw, mmio, _, _, _) = build_smp_cluster(2, false);
+        let ap_pml4 = arenas[1].pml4_base;
+        arenas[0]
+            .map_page_4k(0x2_0000_0000, ap_pml4, rw_flags)
+            .unwrap();
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(!verify_smp_arenas_isolated_exec(
+            &refs, &shared_ro, &sw, &mmio
+        ));
+    }
+
+    // Negative 3a: AP 1 maps `core0_ctrl_pa` writable at CORE0_CTRL_WRITE_BASE (violates I-4)!
+    {
+        let (mut arenas, _l, _s, shared_ro, sw, mmio, core0_ctrl_pa, _, _) =
+            build_smp_cluster(2, false);
+        arenas[1]
+            .map_page_4k(CORE0_CTRL_WRITE_BASE as u64, core0_ctrl_pa, rw_flags)
+            .unwrap();
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(!verify_smp_arenas_isolated_exec(
+            &refs, &shared_ro, &sw, &mmio
+        ));
+    }
+
+    // Negative 3b: Core 0 maps `core0_ctrl_pa` executable (violates I-4 !executable)!
+    {
+        let (mut arenas, _l, _s, shared_ro, sw, mmio, core0_ctrl_pa, _, _) =
+            build_smp_cluster(2, false);
+        arenas[0]
+            .map_page_4k(0x2_0000_0000, core0_ctrl_pa, rx_flags)
+            .unwrap();
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(!verify_smp_arenas_isolated_exec(
+            &refs, &shared_ro, &sw, &mmio
+        ));
+    }
+
+    // Negative 3c: Conflicting owners in `single_writer_ranges` rejected!
+    {
+        let (arenas, _l, _s, shared_ro, mut sw, mmio, core0_ctrl_pa, _, _) =
+            build_smp_cluster(2, false);
+        sw.push(SingleWriterRange {
+            owner_core: 1,
+            start_phys: core0_ctrl_pa,
+            num_pages: 1,
+        });
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(!verify_smp_arenas_isolated_exec(
+            &refs, &shared_ro, &sw, &mmio
+        ));
+    }
+
+    // Negative 4: Aliased private RAM across Core 0 and AP 1 (violates I-5)!
+    {
+        let (mut arenas, layout, _s, shared_ro, sw, mmio, _, _, _) = build_smp_cluster(2, false);
+        let bsp_stack_pa = layout.k_stack_usable_start as u64;
+        arenas[1]
+            .map_page_4k(0x2_0000_0000, bsp_stack_pa, rw_flags)
+            .unwrap();
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(!verify_smp_arenas_isolated_exec(
+            &refs, &shared_ro, &sw, &mmio
+        ));
+    }
+
+    // Negative 5: Non-UC MMIO mapping rejected!
+    {
+        let (mut arenas, _l, _s, shared_ro, sw, mmio, _, _, lapic_pa) = build_smp_cluster(2, false);
+        arenas[1]
+            .map_page_4k(0x2_0000_0000, lapic_pa, rw_flags) // missing PWT|PCD!
+            .unwrap();
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(!verify_smp_arenas_isolated_exec(
+            &refs, &shared_ro, &sw, &mmio
+        ));
+    }
+
+    // Negative 6: Missing PTE_DIRTY on a writable leaf rejected (violates I-1 A/D preset)!
+    {
+        let (mut arenas, _l, _s, shared_ro, sw, mmio, _, _, _) = build_smp_cluster(2, false);
+        arenas[1]
+            .map_page_4k(
+                0x2_0000_0000,
+                0x6000_0000,
+                PTE_PRESENT | PTE_WRITABLE | PTE_ACCESSED | PTE_NX, // missing PTE_DIRTY!
+            )
+            .unwrap();
+        let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+        assert!(!verify_smp_arenas_isolated_exec(
+            &refs, &shared_ro, &sw, &mmio
+        ));
+    }
+}

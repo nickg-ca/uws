@@ -1101,7 +1101,7 @@ impl PageTableArena {
         ((phys - self.pool_base) / 4096u64) as usize
     }
 
-    fn resolve_pml4_child(&self, i4: usize) -> (idx: usize)
+    pub(crate) fn resolve_pml4_child(&self, i4: usize) -> (idx: usize)
         requires
             self.wf(),
             i4 < PT_ENTRIES,
@@ -1116,7 +1116,7 @@ impl PageTableArena {
         self.phys_to_idx_exec(e)
     }
 
-    fn resolve_pdpt_child(&self, pdpt_idx: usize, i3: usize) -> (idx: usize)
+    pub(crate) fn resolve_pdpt_child(&self, pdpt_idx: usize, i3: usize) -> (idx: usize)
         requires
             self.wf(),
             pdpt_idx < self.pool_used,
@@ -1136,7 +1136,7 @@ impl PageTableArena {
         self.phys_to_idx_exec(e)
     }
 
-    fn resolve_pd_child(&self, pd_idx: usize, i2: usize) -> (idx: usize)
+    pub(crate) fn resolve_pd_child(&self, pd_idx: usize, i2: usize) -> (idx: usize)
         requires
             self.wf(),
             pd_idx < self.pool_used,
@@ -2321,7 +2321,7 @@ impl PageTableArena {
     }
 
     /// Proof helper: any `va` outside `[base, base + 4096)` has a different 4 KiB page index.
-    proof fn lemma_outside_aligned_page_shift(va: u64, base: u64)
+    pub(crate) proof fn lemma_outside_aligned_page_shift(va: u64, base: u64)
         requires
             base % 4096u64 == 0u64,
             base <= u64::MAX - 4096u64,
@@ -3307,7 +3307,7 @@ impl PageTableArena {
     }
 
     /// Helper: certify universal `W^X`, supervisor-only, and non-huge properties from `self.wf()`.
-    proof fn lemma_global_policy(&self)
+    pub(crate) proof fn lemma_global_policy(&self)
         requires
             self.wf(),
         ensures

@@ -2269,7 +2269,7 @@ proof fn lemma_m3_term_call_entry_single_addr_matches(
                 a,
             );
         assert(spec_region_wf(caller_regions[hdma], caller_nodes.len() as int));
-        assert(caller_regions[hdma].kind == RegionKind::BufferRw);
+        assert(caller_regions[hdma].kind == RegionKind::BufferRw || caller_regions[hdma].kind == RegionKind::StackArgRo);
         if hdma != hr {
             assert(!spec_regions_may_overlap(caller_regions[hdma].kind, h_reg.kind));
             assert(spec_ranges_disjoint(

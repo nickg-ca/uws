@@ -33,7 +33,31 @@ pub const MMIO_NOTIFY_BASE: usize = 0x1_6000_0000;
 /// Fixed virtual address for the 4 KiB Virtio-net read-to-clear ISR status page,
 /// immediately after [`MMIO_NOTIFY_BASE`] so both share the exact same
 /// PML4/PDPT/PD/PT page (0 extra `PT_POOL_PAGES`).
+///
+/// Note: `0x1_6000_2000` is reserved for Stage 1.4 (`S1.4`), which will expand
+/// [`MMIO_NOTIFY_BASE`] to `8 KiB` (RX + TX queue doorbells) and shift
+/// [`MMIO_ISR_BASE`] to `0x1_6000_2000`.
 pub const MMIO_ISR_BASE: usize = 0x1_6000_1000;
+
+/// Fixed virtual address for the 4 KiB Local APIC MMIO page (`RW- | UC | NX`),
+/// sharing the same `PML4[0] -> PDPT[5] -> PD[0] -> PT` page as the Virtio MMIO pages.
+pub const MMIO_LAPIC_BASE: usize = 0x1_6000_3000;
+
+/// Fixed virtual address for the 4 KiB read-only public boot-seed page
+/// (`R-- | NX`, containing zero secrets).
+pub const BOOT_SEED_BASE: usize = 0x1_6000_4000;
+
+/// Fixed virtual address for Core 0's read-only broadcast control page (`R-- | NX`),
+/// readable by all cores via a lock-free seqlock.
+pub const CORE0_CTRL_READ_BASE: usize = 0x1_6000_5000;
+
+/// Fixed virtual address for Core 0's writable broadcast control alias (`RW- | NX`);
+/// APs map an isolated per-core dummy page or leave this page unmapped.
+pub const CORE0_CTRL_WRITE_BASE: usize = 0x1_6000_6000;
+
+/// Fixed virtual address for the temporary boot-only AP cloning scratch window
+/// (`0x1_6010_0000..+520 KiB`), unmapped before entering `serve_loop`.
+pub const BOOT_SCRATCH_BASE: usize = 0x1_6010_0000;
 
 /// Exclusive upper bound of lower-half canonical 48-bit virtual addresses (`1 << 47`).
 /// Addresses in `[0x0000_8000_0000_0000, 0xffff_7fff_ffff_ffff]` are non-canonical

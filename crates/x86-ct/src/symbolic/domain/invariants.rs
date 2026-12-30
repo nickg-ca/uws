@@ -618,7 +618,7 @@ pub proof fn lemma_apply_dma_preserves_rel_and_invs(
                 && (#[trigger] regions[rdma]).is_dma
                 && spec_region_contains(spec_region_base(nodes, regions[rdma], env), spec_region_len(nodes, regions[rdma], env), a);
             assert(spec_region_wf(regions[rdma], nodes.len() as int));
-            assert(regions[rdma].kind == RegionKind::BufferRw);
+            assert(regions[rdma].kind == RegionKind::BufferRw || regions[rdma].kind == RegionKind::StackArgRo);
             if r != rdma {
                 assert(!spec_regions_may_overlap(regions[r].kind, regions[rdma].kind));
                 assert(spec_ranges_disjoint(
@@ -750,7 +750,7 @@ proof fn lemma_apply_dma_preserves_single_state_invs(
                         && (#[trigger] regions[rdma]).is_dma
                         && spec_region_contains(spec_region_base(nodes, regions[rdma], env), spec_region_len(nodes, regions[rdma], env), ak);
                     assert(spec_region_wf(regions[rdma], nodes.len() as int));
-                    assert(regions[rdma].kind == RegionKind::BufferRw);
+                    assert(regions[rdma].kind == RegionKind::BufferRw || regions[rdma].kind == RegionKind::StackArgRo);
                     assert(rdma != inv.region_idx as int);
                     assert(!spec_regions_may_overlap(reg.kind, regions[rdma].kind));
                     assert(spec_ranges_disjoint(rbase, rlen as nat, spec_region_base(nodes, regions[rdma], env), spec_region_len(nodes, regions[rdma], env) as nat));

@@ -2889,7 +2889,7 @@ pub(crate) fn check_call_region_invs_exec(
                                         ak,
                                     );
                                 assert(spec_region_wf(func.regions@[rdma], caller_nodes@.len() as int));
-                                assert(func.regions@[rdma].kind == RegionKind::BufferRw);
+                                assert(func.regions@[rdma].kind == RegionKind::BufferRw || func.regions@[rdma].kind == RegionKind::StackArgRo);
                                 assert(rdma != (hr as int));
                                 assert(!spec_regions_may_overlap(func.regions@[hr as int].kind, func.regions@[rdma].kind));
                                 assert(spec_ranges_disjoint(

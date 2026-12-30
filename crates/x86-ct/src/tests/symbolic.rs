@@ -6228,3 +6228,293 @@ fn test_simd_leaf_end_to_end_m1_bundle_and_negatives() {
         SENTINEL_RIP,
     ));
 }
+
+#[test]
+fn test_stack_arg_ro_dma_load_succeeds_store_and_sink_rejected() {
+    use crate::symbolic::domain::check_region_wf;
+
+    // 1. Direct `check_region_wf` checks for `StackArgRo + is_dma`.
+    let ro_dma_ok = MemRegionSpec {
+        kind: RegionKind::StackArgRo,
+        base_node: 3,
+        len_node: 4,
+        default_class: RegionDefault::PubUnknown,
+        is_sink: false,
+        is_dma: true,
+    };
+    assert!(check_region_wf(ro_dma_ok, 5));
+    // `is_sink: true` on `StackArgRo` MUST remain rejected (with or without `is_dma`).
+    assert!(!check_region_wf(
+        MemRegionSpec {
+            is_sink: true,
+            ..ro_dma_ok
+        },
+        5
+    ));
+    assert!(!check_region_wf(
+        MemRegionSpec {
+            is_sink: true,
+            is_dma: false,
+            ..ro_dma_ok
+        },
+        5
+    ));
+    // `is_dma: true` with `Secret` default class MUST remain rejected.
+    assert!(!check_region_wf(
+        MemRegionSpec {
+            default_class: RegionDefault::Secret,
+            ..ro_dma_ok
+        },
+        5
+    ));
+    // `PublicRo` with `is_dma: true` MUST remain rejected.
+    assert!(!check_region_wf(
+        MemRegionSpec {
+            kind: RegionKind::PublicRo,
+            ..ro_dma_ok
+        },
+        5
+    ));
+
+    // 2. Positive end-to-end M1 cert: load from `StackArgRo + is_dma + PubUnknown`
+    //    (`mov rax, [rcx]; ret`) succeeds and yields a fresh unconstrained public value.
+    let load_code: [u8; 4] = [0x48, 0x8b, 0x01, 0xc3];
+    let rdata = [0u8; 16];
+    let func_nodes = [
+        SymNode::Const(SENTINEL_RIP), // 0
+        SymNode::Var(0),              // 1: rsp
+        SymNode::Const(8),            // 2: ret slot len
+        SymNode::Var(1),              // 3: rcx (StackArgRo + is_dma)
+        SymNode::Const(64),           // 4: len
+        SymNode::AddrVal {
+            base: Some(1),
+            index: None,
+            scale: 1,
+            disp: 8,
+            mask: u64::MAX,
+        }, // 5: rsp + 8
+    ];
+    let block_nodes = [
+        func_nodes[0],
+        func_nodes[1],
+        func_nodes[2],
+        func_nodes[3],
+        func_nodes[4],
+        func_nodes[5],
+        SymNode::Var(2), // 6: fresh unconstrained public load result
+    ];
+    let regions = [
+        MemRegionSpec {
+            kind: RegionKind::StackRetAddr { ret_node: 0 },
+            base_node: 1,
+            len_node: 2,
+            default_class: RegionDefault::Secret,
+            is_sink: false,
+            is_dma: false,
+        },
+        ro_dma_ok,
+    ];
+    let preconds = [
+        Constraint::RegionValid { base: 1, len: 2 },
+        Constraint::RegionValid { base: 3, len: 4 },
+        Constraint::Disjoint {
+            b1: 1,
+            l1: 2,
+            b2: 3,
+            l2: 4,
+        },
+    ];
+    let precond_steps = premise_steps(&preconds);
+    let mut entry_regs = [AbsByte::Secret; 128];
+    set_reg_w64(&mut entry_regs, 4, 1); // rsp
+    set_reg_w64(&mut entry_regs, 1, 3); // rcx
+    let mut exit_regs = [AbsByte::Secret; 128];
+    set_reg_w64(&mut exit_regs, 4, 5); // rsp + 8
+    let entry_core = SymCoreState {
+        regs: entry_regs,
+        flags: default_sym_flags(),
+        rip: CODE_BASE,
+    };
+    let exit_core = SymCoreState {
+        regs: exit_regs,
+        flags: default_sym_flags(),
+        rip: 0,
+    };
+    let mut h_load = empty_hint();
+    h_load.mem_src = Some(MemAccessCert {
+        base_node: Some(3),
+        index_node: None,
+        raw_addr_node: 3,
+        addr_node: 3,
+        addr_eq_step: None,
+        region_idx: 1,
+        const_off: Some(0),
+        off_node: 0,
+        off_add_node: 3,
+        off_eq_step: None,
+        wb_add_node: 0,
+        no_ovf_step: None,
+        bound_step: None,
+        load_pub_node: Some(6),
+        sub_range: None,
+        stride_slot: None,
+        inv_val_cert: None,
+    });
+    let load_hints = [h_load];
+    let fresh = [FreshVarDecl::Unconstrained];
+    let reg_eq = [None; 128];
+    let load_blk = BlockCert {
+        num_vars: 3,
+        num_entry_vars: 2,
+        num_entry_assumptions: preconds.len() as u16,
+        fresh_vars: &fresh,
+        entry_node_len: func_nodes.len() as u16,
+        nodes: &block_nodes,
+        assumptions: &preconds,
+        entry_core,
+        entry_overrides: &[],
+        steps: &precond_steps,
+        inst_hints: &load_hints,
+        term: BlockTermCert::Ret {
+            use_alt_exit: false,
+            rsp_hint: PubOpHint {
+                node: 1,
+                eq_step: None,
+            },
+            ret_mem: ret_mem_cert(1),
+            ret_val_eq_step: None,
+            new_rsp_raw_node: 5,
+            new_rsp_node: 5,
+            new_rsp_eq_step: None,
+            exit_extra_var_subst: &[],
+            exit_extra_node_map: &[],
+            exit_postcond_proofs: &[],
+            exit_reg_eq_steps: &reg_eq,
+            exit_flag_eq_steps: [None; 8],
+            exit_ov_eq_steps: &[],
+        },
+    };
+    let load_blocks = [load_blk];
+    let load_func = FuncCert {
+        entry_rip: CODE_BASE,
+        expected_irq_rip: None,
+        isr_frame_region: None,
+        num_func_vars: 2,
+        num_exit_vars: 2,
+        entry_func_node_len: func_nodes.len() as u16,
+        ret_addr_node: 0,
+        func_nodes: &func_nodes,
+        preconditions: &preconds,
+        precond_steps: &precond_steps,
+        postconditions: &[],
+        regions: &regions,
+        region_invs: &[],
+        entry_core,
+        entry_overrides: &[],
+        exit_core,
+        exit_overrides: &[],
+        alt_exit: None,
+        uses_simd: false,
+        block_entry_ymms: &[],
+        exit_ymm: None,
+        blocks: &load_blocks,
+    };
+    let load_funcs = [load_func];
+    assert!(check_m1_cert_bundle(
+        &CertBundle {
+            funcs: &load_funcs,
+            irq_cert_idx: None,
+            m3_funcs: None,
+        },
+        &load_code,
+        CODE_BASE,
+        &rdata,
+        RDATA_BASE,
+        SENTINEL_RIP,
+    ));
+
+    // 3. Negative: store to `StackArgRo + is_dma` (`mov [rcx], rax; ret`) MUST be rejected!
+    let store_code: [u8; 4] = [0x48, 0x89, 0x01, 0xc3];
+    let mut store_entry_regs = entry_regs;
+    set_reg_const_u64(&mut store_entry_regs, 0, 0x1234);
+    let store_entry_core = SymCoreState {
+        regs: store_entry_regs,
+        flags: default_sym_flags(),
+        rip: CODE_BASE,
+    };
+    let mut h_store = empty_hint();
+    h_store.mem_dst = Some(MemAccessCert {
+        base_node: Some(3),
+        index_node: None,
+        raw_addr_node: 3,
+        addr_node: 3,
+        addr_eq_step: None,
+        region_idx: 1,
+        const_off: Some(0),
+        off_node: 0,
+        off_add_node: 3,
+        off_eq_step: None,
+        wb_add_node: 0,
+        no_ovf_step: None,
+        bound_step: None,
+        load_pub_node: None,
+        sub_range: None,
+        stride_slot: None,
+        inv_val_cert: None,
+    });
+    let store_hints = [h_store];
+    let store_blk = BlockCert {
+        num_vars: 2,
+        num_entry_vars: 2,
+        fresh_vars: &[],
+        nodes: &func_nodes,
+        entry_core: store_entry_core,
+        inst_hints: &store_hints,
+        ..load_blk
+    };
+    let store_blocks = [store_blk];
+    let store_func = FuncCert {
+        entry_core: store_entry_core,
+        blocks: &store_blocks,
+        ..load_func
+    };
+    let store_funcs = [store_func];
+    assert!(!check_m1_cert_bundle(
+        &CertBundle {
+            funcs: &store_funcs,
+            irq_cert_idx: None,
+            m3_funcs: None,
+        },
+        &store_code,
+        CODE_BASE,
+        &rdata,
+        RDATA_BASE,
+        SENTINEL_RIP,
+    ));
+
+    // 4. Negative: `StackArgRo` with `is_sink: true` MUST be rejected in `check_m1_cert_bundle`.
+    let sink_regions = [
+        regions[0],
+        MemRegionSpec {
+            is_sink: true,
+            ..ro_dma_ok
+        },
+    ];
+    let sink_func = FuncCert {
+        regions: &sink_regions,
+        ..load_func
+    };
+    let sink_funcs = [sink_func];
+    assert!(!check_m1_cert_bundle(
+        &CertBundle {
+            funcs: &sink_funcs,
+            irq_cert_idx: None,
+            m3_funcs: None,
+        },
+        &load_code,
+        CODE_BASE,
+        &rdata,
+        RDATA_BASE,
+        SENTINEL_RIP,
+    ));
+}

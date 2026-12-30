@@ -442,7 +442,8 @@ pub open spec fn spec_region_wf(r: MemRegionSpec, num_nodes: int) -> bool {
             RegionKind::StackRetAddr { ret_node } => (ret_node as int) < num_nodes,
             _ => true,
         }
-        && ((r.is_sink || r.is_dma) ==> r.kind == RegionKind::BufferRw)
+        && (r.is_sink ==> r.kind == RegionKind::BufferRw)
+        && (r.is_dma ==> (r.kind == RegionKind::BufferRw || r.kind == RegionKind::StackArgRo))
         && (r.is_dma ==> r.default_class == RegionDefault::PubUnknown)
         && (!spec_region_uses_overrides(r.kind) ==> r.default_class == RegionDefault::Secret)
         && match r.default_class {
@@ -461,8 +462,14 @@ pub fn check_region_wf(r: MemRegionSpec, num_nodes: usize) -> (ok: bool)
         RegionKind::StackRetAddr { ret_node } => (ret_node as usize) < num_nodes,
         _ => true,
     };
-    let sink_dma_ok = if r.is_sink || r.is_dma {
+    let sink_ok = if r.is_sink {
         region_kind_eq_exec(r.kind, RegionKind::BufferRw)
+    } else {
+        true
+    };
+    let dma_kind_ok = if r.is_dma {
+        region_kind_eq_exec(r.kind, RegionKind::BufferRw)
+            || region_kind_eq_exec(r.kind, RegionKind::StackArgRo)
     } else {
         true
     };
@@ -486,7 +493,8 @@ pub fn check_region_wf(r: MemRegionSpec, num_nodes: usize) -> (ok: bool)
     (r.base_node as usize) < num_nodes
         && (r.len_node as usize) < num_nodes
         && k_ok
-        && sink_dma_ok
+        && sink_ok
+        && dma_kind_ok
         && dma_pub_ok
         && non_ov_ok
         && dc_ok
