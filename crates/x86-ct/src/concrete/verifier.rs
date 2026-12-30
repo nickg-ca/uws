@@ -6365,5 +6365,2471 @@ pub proof fn lemma_trace_ct_noninterference(
     }
 }
 
+// ============================================================================
+// Verus-Verified Concrete `x86_64` Instruction Evaluator (`eval_inst_ext_exec`)
+// ============================================================================
+
+/// Executable mirror of [`ExtStepInput`] for a single concrete instruction step.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ExtStepInputExec {
+    pub port_in_val: u32,
+    pub cpuid_out: (u32, u32, u32, u32),
+    pub rdtsc_val: u64,
+    pub rng_ok: bool,
+    pub irq_deliver: bool,
+    pub undef_flags: ArchFlags,
+    pub undef_val: u64,
+}
+
+impl ExtStepInputExec {
+    pub open spec fn spec_view(&self) -> ExtStepInput {
+        ExtStepInput {
+            port_in_val: self.port_in_val,
+            cpuid_out: self.cpuid_out,
+            rdtsc_val: self.rdtsc_val,
+            rng_ok: self.rng_ok,
+            irq_deliver: self.irq_deliver,
+            dma_writes: Seq::empty(),
+            undef_flags: self.undef_flags,
+            undef_val: self.undef_val,
+        }
+    }
+
+    pub fn default_exec() -> (e: Self)
+        ensures
+            e.spec_view() == spec_default_ext_input(),
+    {
+        ExtStepInputExec {
+            port_in_val: 0,
+            cpuid_out: (0, 0, 0, 0),
+            rdtsc_val: 0,
+            rng_ok: true,
+            irq_deliver: false,
+            undef_flags: ArchFlags {
+                cf: false,
+                pf: false,
+                af: false,
+                zf: false,
+                sf: false,
+                of: false,
+                df: false,
+            },
+            undef_val: 0,
+        }
+    }
+}
+
+/// Concrete executable `x86_64` machine state backed by a single flat memory window
+/// `[mem_base, mem_base + mem.len())` with byte permissions (`0` = unmapped, `1` = RO,
+/// `3` = RW; non-sink, non-DMA) and a slice-backed hardware RNG tape.
+pub struct ConcreteExecState<'a> {
+    pub regs: [u8; 128],
+    pub ymm: [u8; 512],
+    pub flags: ArchFlags,
+    pub if_flag: bool,
+    pub rip: u64,
+    pub irq_handler_rip: u64,
+    pub mem_base: u64,
+    pub mem: &'a mut [u8],
+    pub mem_perm: &'a [u8],
+    pub rng_tape: &'a [u64],
+    pub rng_pos: usize,
+}
+
+pub open spec fn spec_flat_mem_map(mem_base: u64, mem: Seq<u8>) -> Map<u64, u8> {
+    Map::new(
+        spec_all_u64_set(),
+        |a: u64| if mem_base <= a && (a as int) < (mem_base as int) + (mem.len() as int) {
+            mem[(a - mem_base) as int]
+        } else {
+            0u8
+        },
+    )
+}
+
+pub open spec fn spec_flat_perm_map(mem_base: u64, mem_perm: Seq<u8>, need_write: bool) -> Map<u64, bool> {
+    Map::new(
+        spec_all_u64_set(),
+        |a: u64| if mem_base <= a && (a as int) < (mem_base as int) + (mem_perm.len() as int) {
+            let p = mem_perm[(a - mem_base) as int];
+            if need_write { p == 3u8 } else { p == 1u8 || p == 3u8 }
+        } else {
+            false
+        },
+    )
+}
+
+pub open spec fn spec_flat_false_map() -> Map<u64, bool> {
+    Map::new(spec_all_u64_set(), |_a: u64| false)
+}
+
+pub open spec fn spec_flat_rng_map(rng_tape: Seq<u64>) -> Map<nat, u64> {
+    Map::new(
+        Seq::new(rng_tape.len(), |i: int| i as nat).to_set(),
+        |i: nat| if i < rng_tape.len() { rng_tape[i as int] } else { 0u64 },
+    )
+}
+
+impl<'a> ConcreteExecState<'a> {
+    pub open spec fn spec_mem_in_bounds(&self, a: u64) -> bool {
+        self.mem_base <= a && (a as int) < (self.mem_base as int) + (self.mem@.len() as int)
+    }
+
+    pub open spec fn wf(&self) -> bool {
+        self.mem@.len() == self.mem_perm@.len()
+            && self.mem@.len() <= 0x4000_0000
+            && (self.mem_base as int) + (self.mem@.len() as int) <= (u64::MAX as int)
+            && self.rng_pos <= self.rng_tape@.len()
+            && (forall|i: int| 0 <= i < self.mem_perm@.len() ==> (
+                #[trigger] self.mem_perm@[i] == 0u8
+                || self.mem_perm@[i] == 1u8
+                || self.mem_perm@[i] == 3u8
+            ))
+    }
+
+    pub open spec fn spec_mem_map(&self) -> Map<u64, u8> {
+        spec_flat_mem_map(self.mem_base, self.mem@)
+    }
+
+    pub open spec fn spec_perm_map(&self, need_write: bool) -> Map<u64, bool> {
+        spec_flat_perm_map(self.mem_base, self.mem_perm@, need_write)
+    }
+
+    pub open spec fn spec_view(&self) -> SpecConcreteState {
+        SpecConcreteState {
+            regs: self.regs@,
+            ymm: self.ymm@,
+            flags: self.flags,
+            if_flag: self.if_flag,
+            rip: self.rip,
+            irq_handler_rip: self.irq_handler_rip,
+            mem_readable: spec_flat_perm_map(self.mem_base, self.mem_perm@, false),
+            mem_writable: spec_flat_perm_map(self.mem_base, self.mem_perm@, true),
+            mem_sink: spec_flat_false_map(),
+            mem_dma: spec_flat_false_map(),
+            mem: spec_flat_mem_map(self.mem_base, self.mem@),
+            rng_tape: spec_flat_rng_map(self.rng_tape@),
+            rng_pos: self.rng_pos as nat,
+        }
+    }
+
+    pub fn check_wf(&self) -> (ok: bool)
+        ensures
+            ok == self.wf(),
+    {
+        if self.mem.len() != self.mem_perm.len()
+            || self.mem.len() > 0x4000_0000
+            || self.rng_pos > self.rng_tape.len()
+        {
+            return false;
+        }
+        let mlen = self.mem.len() as u64;
+        if self.mem_base > u64::MAX - mlen {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < self.mem_perm.len()
+            invariant
+                0 <= i <= self.mem_perm@.len(),
+                forall|j: int| 0 <= j < i ==> (
+                    #[trigger] self.mem_perm@[j] == 0u8
+                    || self.mem_perm@[j] == 1u8
+                    || self.mem_perm@[j] == 3u8
+                ),
+            decreases self.mem_perm@.len() - i,
+        {
+            let p = self.mem_perm[i];
+            if p != 0 && p != 1 && p != 3 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+fn obs_base_exec(rip: u64, next_rip: u64) -> (obs: SpecObs)
+    ensures
+        obs == spec_obs_base(rip, next_rip),
+{
+    SpecObs {
+        rip,
+        next_rip,
+        mem_read: None,
+        mem_write: None,
+        dyn_shift: None,
+        var_time_operands: None,
+        rep_active: None,
+        port_io: None,
+        sink_write: None,
+    }
+}
+
+proof fn lemma_flat_false_map_at(a: u64)
+    ensures
+        spec_flat_false_map()[a] == false,
+{
+    lemma_all_u64_set_contains(a);
+}
+
+proof fn lemma_flat_mem_map_at(mem_base: u64, mem: Seq<u8>, a: u64)
+    ensures
+        spec_flat_mem_map(mem_base, mem)[a] == (
+            if mem_base <= a && (a as int) < (mem_base as int) + (mem.len() as int) {
+                mem[(a - mem_base) as int]
+            } else {
+                0u8
+            }
+        ),
+{
+    lemma_all_u64_set_contains(a);
+}
+
+proof fn lemma_flat_perm_map_at(mem_base: u64, mem_perm: Seq<u8>, need_write: bool, a: u64)
+    ensures
+        spec_flat_perm_map(mem_base, mem_perm, need_write)[a] == (
+            if mem_base <= a && (a as int) < (mem_base as int) + (mem_perm.len() as int) {
+                let p = mem_perm[(a - mem_base) as int];
+                if need_write { p == 3u8 } else { p == 1u8 || p == 3u8 }
+            } else {
+                false
+            }
+        ),
+{
+    lemma_all_u64_set_contains(a);
+}
+
+proof fn lemma_attach_sink_false_map(
+    post_mem: Map<u64, u8>,
+    obs: SpecObs,
+)
+    requires
+        obs.sink_write.is_none(),
+    ensures
+        spec_attach_sink_obs_concrete(spec_flat_false_map(), post_mem, obs) == obs,
+{
+    reveal(spec_sink_write_obs);
+    if let Some((ea, len)) = obs.mem_write {
+        if let Some(w) = spec_width_from_u8_obs(len) {
+            lemma_flat_false_map_at(ea);
+            let a1 = #[verifier::truncate] ((ea + 1) as u64);
+            let a2 = #[verifier::truncate] ((ea + 2) as u64);
+            let a3 = #[verifier::truncate] ((ea + 3) as u64);
+            let a4 = #[verifier::truncate] ((ea + 4) as u64);
+            let a5 = #[verifier::truncate] ((ea + 5) as u64);
+            let a6 = #[verifier::truncate] ((ea + 6) as u64);
+            let a7 = #[verifier::truncate] ((ea + 7) as u64);
+            lemma_flat_false_map_at(a1);
+            lemma_flat_false_map_at(a2);
+            lemma_flat_false_map_at(a3);
+            lemma_flat_false_map_at(a4);
+            lemma_flat_false_map_at(a5);
+            lemma_flat_false_map_at(a6);
+            lemma_flat_false_map_at(a7);
+            assert(spec_sink_write_obs(spec_flat_false_map(), ea, w, spec_post_mem_word_concrete(post_mem, ea, w)).is_none()) by {
+                let m = spec_flat_false_map();
+                assert(!m[ea] && !m[a1] && !m[a2] && !m[a3] && !m[a4] && !m[a5] && !m[a6] && !m[a7]);
+                assert((0u8 | 0u8 | 0u8 | 0u8 | 0u8 | 0u8 | 0u8 | 0u8) == 0u8) by (bit_vector);
+            };
+        }
+    }
+}
+
+#[verifier::rlimit(35)]
+proof fn lemma_raw_obs_no_sink(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInput,
+    s: SpecConcreteState,
+    s_post: SpecConcreteState,
+    obs: SpecObs,
+)
+    requires
+        !matches!(inst, X86Inst::Simd(_)),
+        eval_inst_raw_spec_or_ext(inst, inst_len, ext, s) == Some((s_post, obs)),
+    ensures
+        obs.sink_write.is_none(),
+{
+    match inst {
+        X86Inst::Nop | X86Inst::Lfence | X86Inst::Cld | X86Inst::Std | X86Inst::Cli | X86Inst::Sti
+        | X86Inst::Mov { .. } | X86Inst::Movzx { .. } => {
+            reveal(eval_inst_raw_spec);
+            reveal(eval_mov_basic_spec);
+        }
+        X86Inst::Movsx { .. } | X86Inst::Cdqe { .. } | X86Inst::Cqo { .. } | X86Inst::Lea { .. } => {
+            reveal(eval_inst_raw_spec);
+            reveal(eval_sext_lea_spec);
+        }
+        X86Inst::AluBin { .. } => {
+            reveal(eval_alu_bin_spec);
+        }
+        X86Inst::AluUnary { .. } => {
+            reveal(eval_inst_raw_spec);
+            reveal(eval_alu_unary_spec);
+        }
+        X86Inst::Shift { .. } => {
+            reveal(eval_shift_spec);
+        }
+        X86Inst::DoubleShift { .. } | X86Inst::BitTest { .. } => {
+            reveal(eval_dshift_bt_spec);
+        }
+        X86Inst::Mul { .. } | X86Inst::Div { .. } => {
+            reveal(eval_mul_div_spec);
+        }
+        X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. } => {
+            reveal(eval_inst_raw_spec);
+            reveal(eval_bmi2_adx_spec);
+        }
+        X86Inst::Bswap { .. } | X86Inst::Setcc { .. } | X86Inst::Cmovcc { .. } => {
+            reveal(eval_inst_raw_spec);
+            reveal(eval_misc_cond_spec);
+        }
+        X86Inst::Push { .. } | X86Inst::Pop { .. } | X86Inst::Leave
+        | X86Inst::Jmp { .. } | X86Inst::Jcc { .. } | X86Inst::Call { .. } | X86Inst::Ret => {
+            reveal(eval_inst_raw_spec);
+            reveal(eval_stack_branch_spec);
+        }
+        X86Inst::RepMovs { .. } | X86Inst::RepStos { .. } => {
+            reveal(eval_inst_raw_spec);
+            reveal(eval_rep_spec);
+        }
+        X86Inst::PortIn { .. } | X86Inst::PortOut { .. } => {
+            reveal(eval_port_io_spec);
+        }
+        X86Inst::Rdrand { .. } | X86Inst::Rdseed { .. } => {
+            reveal(eval_hw_rng_spec);
+        }
+        X86Inst::Xchg { .. } | X86Inst::Xadd { .. } | X86Inst::Cmpxchg { .. } => {
+            reveal(eval_inst_raw_spec);
+            reveal(eval_rmw_spec);
+        }
+        X86Inst::Cpuid | X86Inst::Rdtsc => {
+            reveal(eval_cpuid_rdtsc_spec);
+        }
+        X86Inst::Hlt | X86Inst::Iretq => {
+            reveal(eval_hlt_iret_spec);
+        }
+        X86Inst::Ud2 | X86Inst::Simd(_) => {
+            reveal(eval_inst_raw_spec);
+        }
+    }
+}
+
+spec fn eval_inst_raw_spec_or_ext(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInput,
+    s: SpecConcreteState,
+) -> Option<(SpecConcreteState, SpecObs)> {
+    match inst {
+        X86Inst::AluBin { .. } => eval_alu_bin_spec(inst, inst_len, ext, s),
+        X86Inst::Shift { .. } => eval_shift_spec(inst, inst_len, ext, s),
+        X86Inst::DoubleShift { .. } | X86Inst::BitTest { .. } => eval_dshift_bt_spec(inst, inst_len, ext, s),
+        X86Inst::Mul { .. } | X86Inst::Div { .. } => eval_mul_div_spec(inst, inst_len, ext, s),
+        X86Inst::PortIn { .. } | X86Inst::PortOut { .. } => eval_port_io_spec(inst, inst_len, ext, s),
+        X86Inst::Rdrand { .. } | X86Inst::Rdseed { .. } => eval_hw_rng_spec(inst, inst_len, ext, s),
+        X86Inst::Cpuid | X86Inst::Rdtsc => eval_cpuid_rdtsc_spec(inst, inst_len, ext, s),
+        X86Inst::Hlt | X86Inst::Iretq => eval_hlt_iret_spec(inst, inst_len, ext, s),
+        _ => eval_inst_raw_spec(inst, inst_len, s),
+    }
+}
+
+pub fn read_reg_concrete_exec(regs: &[u8; 128], reg: u8, w: Width, has_rex: bool) -> (val: u64)
+    requires
+        reg < 16u8,
+    ensures
+        val == spec_read_reg_concrete(regs@, reg, w, has_rex),
+{
+    proof { reveal(spec_read_reg_concrete); }
+    let i0 = reg_byte_index_exec(reg, w, has_rex, 0);
+    let nb = width_u8_exec(w);
+    let base = (reg as usize) * 8;
+    let b0 = regs[i0];
+    let b1 = if nb >= 2 { regs[base + 1] } else { 0u8 };
+    let b2 = if nb >= 4 { regs[base + 2] } else { 0u8 };
+    let b3 = if nb >= 4 { regs[base + 3] } else { 0u8 };
+    let b4 = if nb >= 8 { regs[base + 4] } else { 0u8 };
+    let b5 = if nb >= 8 { regs[base + 5] } else { 0u8 };
+    let b6 = if nb >= 8 { regs[base + 6] } else { 0u8 };
+    let b7 = if nb >= 8 { regs[base + 7] } else { 0u8 };
+    pack_u64(b0, b1, b2, b3, b4, b5, b6, b7)
+}
+
+pub fn write_reg_concrete_exec(regs: &mut [u8; 128], reg: u8, w: Width, has_rex: bool, val: u64)
+    requires
+        reg < 16u8,
+    ensures
+        final(regs)@ == spec_write_reg_concrete(old(regs)@, reg, w, has_rex, val),
+{
+    proof { reveal(spec_write_reg_concrete); }
+    let base = (reg as usize) * 8;
+    match w {
+        Width::W8 => {
+            let i0 = reg_byte_index_exec(reg, Width::W8, has_rex, 0);
+            regs[i0] = extract_byte(val, 0);
+        }
+        Width::W16 => {
+            regs[base] = extract_byte(val, 0);
+            regs[base + 1] = extract_byte(val, 1);
+        }
+        Width::W32 => {
+            regs[base] = extract_byte(val, 0);
+            regs[base + 1] = extract_byte(val, 1);
+            regs[base + 2] = extract_byte(val, 2);
+            regs[base + 3] = extract_byte(val, 3);
+            regs[base + 4] = 0u8;
+            regs[base + 5] = 0u8;
+            regs[base + 6] = 0u8;
+            regs[base + 7] = 0u8;
+        }
+        Width::W64 => {
+            regs[base] = extract_byte(val, 0);
+            regs[base + 1] = extract_byte(val, 1);
+            regs[base + 2] = extract_byte(val, 2);
+            regs[base + 3] = extract_byte(val, 3);
+            regs[base + 4] = extract_byte(val, 4);
+            regs[base + 5] = extract_byte(val, 5);
+            regs[base + 6] = extract_byte(val, 6);
+            regs[base + 7] = extract_byte(val, 7);
+        }
+    }
+}
+
+fn eval_cond_exec(f: ArchFlags, cc: u8) -> (b: bool)
+    ensures
+        b == spec_eval_cond(f, cc),
+{
+    let low = cc & 0xfu8;
+    if low == 0x0 {
+        f.of
+    } else if low == 0x1 {
+        !f.of
+    } else if low == 0x2 {
+        f.cf
+    } else if low == 0x3 {
+        !f.cf
+    } else if low == 0x4 {
+        f.zf
+    } else if low == 0x5 {
+        !f.zf
+    } else if low == 0x6 {
+        f.cf || f.zf
+    } else if low == 0x7 {
+        !f.cf && !f.zf
+    } else if low == 0x8 {
+        f.sf
+    } else if low == 0x9 {
+        !f.sf
+    } else if low == 0xa {
+        f.pf
+    } else if low == 0xb {
+        !f.pf
+    } else if low == 0xc {
+        f.sf != f.of
+    } else if low == 0xd {
+        f.sf == f.of
+    } else if low == 0xe {
+        f.zf || (f.sf != f.of)
+    } else {
+        !f.zf && (f.sf == f.of)
+    }
+}
+
+fn bswap_concrete_exec(w: Width, v: u64) -> (out: u64)
+    ensures
+        out == spec_bswap_concrete(w, v),
+{
+    match w {
+        Width::W32 => pack_u64(
+            extract_byte(v, 3),
+            extract_byte(v, 2),
+            extract_byte(v, 1),
+            extract_byte(v, 0),
+            0, 0, 0, 0,
+        ),
+        _ => pack_u64(
+            extract_byte(v, 7),
+            extract_byte(v, 6),
+            extract_byte(v, 5),
+            extract_byte(v, 4),
+            extract_byte(v, 3),
+            extract_byte(v, 2),
+            extract_byte(v, 1),
+            extract_byte(v, 0),
+        ),
+    }
+}
+
+fn pack_rflags_exec(f: ArchFlags, if_flag: bool) -> (rf: u64)
+    ensures
+        rf == spec_pack_rflags(f, if_flag),
+{
+    0x0002u64
+        | (if f.cf { 0x0001u64 } else { 0u64 })
+        | (if f.pf { 0x0004u64 } else { 0u64 })
+        | (if f.af { 0x0010u64 } else { 0u64 })
+        | (if f.zf { 0x0040u64 } else { 0u64 })
+        | (if f.sf { 0x0080u64 } else { 0u64 })
+        | (if if_flag { 0x0200u64 } else { 0u64 })
+        | (if f.df { 0x0400u64 } else { 0u64 })
+        | (if f.of { 0x0800u64 } else { 0u64 })
+}
+
+fn unpack_rflags_exec(rflags: u64) -> (out: (ArchFlags, bool))
+    ensures
+        out == spec_unpack_rflags(rflags),
+{
+    (
+        ArchFlags {
+            cf: (rflags & 0x0001u64) != 0u64,
+            pf: (rflags & 0x0004u64) != 0u64,
+            af: (rflags & 0x0010u64) != 0u64,
+            zf: (rflags & 0x0040u64) != 0u64,
+            sf: (rflags & 0x0080u64) != 0u64,
+            of: (rflags & 0x0800u64) != 0u64,
+            df: (rflags & 0x0400u64) != 0u64,
+        },
+        (rflags & 0x0200u64) != 0u64,
+    )
+}
+
+fn check_perm_range_concrete(
+    mem_base: u64,
+    mem_perm: &[u8],
+    addr: u64,
+    nb: usize,
+    need_write: bool,
+) -> (ok: bool)
+    requires
+        mem_perm@.len() <= 0x4000_0000,
+        (mem_base as int) + (mem_perm@.len() as int) <= (u64::MAX as int),
+        nb == 1 || nb == 2 || nb == 4 || nb == 8,
+    ensures
+        ok <==> (
+            (addr as int) + (nb as int) <= (u64::MAX as int) + 1
+            && addr >= mem_base
+            && (addr - mem_base) + (nb as int) <= mem_perm@.len()
+            && (forall|k: int| 0 <= k < (nb as int) ==> {
+                let p = #[trigger] mem_perm@[(addr - mem_base) + k];
+                if need_write { p == 3u8 } else { p == 1u8 || p == 3u8 }
+            })
+        ),
+{
+    if addr < mem_base {
+        return false;
+    }
+    let off = addr - mem_base;
+    let mlen = mem_perm.len() as u64;
+    if off > mlen || (nb as u64) > mlen - off {
+        return false;
+    }
+    let off_u = off as usize;
+    let mut k: usize = 0;
+    while k < nb
+        invariant
+            0 <= k <= nb,
+            nb == 1 || nb == 2 || nb == 4 || nb == 8,
+            off_u as int == (addr - mem_base) as int,
+            (off_u as int) + (nb as int) <= mem_perm@.len(),
+            mem_perm@.len() <= 0x4000_0000,
+            forall|j: int| 0 <= j < k ==> {
+                let p = #[trigger] mem_perm@[(addr - mem_base) + j];
+                if need_write { p == 3u8 } else { p == 1u8 || p == 3u8 }
+            },
+        decreases nb - k,
+    {
+        let p = mem_perm[off_u + k];
+        if need_write {
+            if p != 3u8 {
+                return false;
+            }
+        } else {
+            if p != 1u8 && p != 3u8 {
+                return false;
+            }
+        }
+        k += 1;
+    }
+    true
+}
+
+fn read_mem_concrete_exec<'a>(
+    s: &ConcreteExecState<'a>,
+    addr: u64,
+    w: Width,
+) -> (res: Option<u64>)
+    requires
+        s.wf(),
+    ensures
+        res == spec_read_mem_concrete(s.spec_view(), addr, w),
+{
+    proof { reveal(spec_read_mem_concrete); }
+    let nb = width_u8_exec(w) as usize;
+    let ok = check_perm_range_concrete(s.mem_base, s.mem_perm, addr, nb, false);
+    if !ok {
+        assert(!spec_mem_range_ok(s.spec_view().mem_readable, addr, w)) by {
+            if spec_mem_range_ok(s.spec_view().mem_readable, addr, w) {
+                let a0 = (addr + 0int) as u64;
+                assert(s.spec_view().mem_readable[a0]);
+                lemma_flat_perm_map_at(s.mem_base, s.mem_perm@, false, a0);
+                let al = (addr + (nb as int - 1int)) as u64;
+                assert(s.spec_view().mem_readable[al]);
+                lemma_flat_perm_map_at(s.mem_base, s.mem_perm@, false, al);
+                assert(addr >= s.mem_base);
+                assert((addr - s.mem_base) + (nb as int) <= s.mem_perm@.len());
+                assert forall|k: int| 0 <= k < nb as int implies ({
+                    let p = #[trigger] s.mem_perm@[(addr - s.mem_base) + k];
+                    p == 1u8 || p == 3u8
+                }) by {
+                    let ak = (addr + k) as u64;
+                    assert(s.spec_view().mem_readable[ak]);
+                    lemma_flat_perm_map_at(s.mem_base, s.mem_perm@, false, ak);
+                    assert((ak - s.mem_base) as int == (addr - s.mem_base) + k);
+                }
+            }
+        };
+        return None;
+    }
+    assert(spec_mem_range_ok(s.spec_view().mem_readable, addr, w)) by {
+        assert forall|k: int| 0 <= k < w.spec_bytes() implies #[trigger] s.spec_view().mem_readable[(addr + k) as u64] by {
+            let ak = (addr + k) as u64;
+            lemma_flat_perm_map_at(s.mem_base, s.mem_perm@, false, ak);
+            assert((ak - s.mem_base) as int == (addr - s.mem_base) + k);
+            let p = s.mem_perm@[(addr - s.mem_base) + k];
+            assert(p == 1u8 || p == 3u8);
+        }
+    };
+    let off = (addr - s.mem_base) as usize;
+    proof {
+        lemma_flat_mem_map_at(s.mem_base, s.mem@, addr);
+        if nb >= 2 { lemma_flat_mem_map_at(s.mem_base, s.mem@, (addr + 1) as u64); }
+        if nb >= 4 {
+            lemma_flat_mem_map_at(s.mem_base, s.mem@, (addr + 2) as u64);
+            lemma_flat_mem_map_at(s.mem_base, s.mem@, (addr + 3) as u64);
+        }
+        if nb >= 8 {
+            lemma_flat_mem_map_at(s.mem_base, s.mem@, (addr + 4) as u64);
+            lemma_flat_mem_map_at(s.mem_base, s.mem@, (addr + 5) as u64);
+            lemma_flat_mem_map_at(s.mem_base, s.mem@, (addr + 6) as u64);
+            lemma_flat_mem_map_at(s.mem_base, s.mem@, (addr + 7) as u64);
+        }
+    }
+    let b0 = s.mem[off];
+    let b1 = if nb >= 2 { s.mem[off + 1] } else { 0u8 };
+    let b2 = if nb >= 4 { s.mem[off + 2] } else { 0u8 };
+    let b3 = if nb >= 4 { s.mem[off + 3] } else { 0u8 };
+    let b4 = if nb >= 8 { s.mem[off + 4] } else { 0u8 };
+    let b5 = if nb >= 8 { s.mem[off + 5] } else { 0u8 };
+    let b6 = if nb >= 8 { s.mem[off + 6] } else { 0u8 };
+    let b7 = if nb >= 8 { s.mem[off + 7] } else { 0u8 };
+    Some(pack_u64(b0, b1, b2, b3, b4, b5, b6, b7))
+}
+
+proof fn lemma_flat_mem_map_update(mem_base: u64, mem: Seq<u8>, addr: u64, b: u8)
+    requires
+        mem.len() <= 0x4000_0000,
+        (mem_base as int) + (mem.len() as int) <= (u64::MAX as int),
+        mem_base <= addr,
+        (addr - mem_base) < mem.len(),
+    ensures
+        spec_flat_mem_map(mem_base, mem.update((addr - mem_base) as int, b))
+            == spec_flat_mem_map(mem_base, mem).insert(addr, b),
+{
+    let lhs = spec_flat_mem_map(mem_base, mem.update((addr - mem_base) as int, b));
+    let rhs = spec_flat_mem_map(mem_base, mem).insert(addr, b);
+    assert(lhs.dom() =~= rhs.dom()) by {
+        assert forall|a: u64| #[trigger] lhs.dom().contains(a) <==> #[trigger] rhs.dom().contains(a) by {
+            lemma_all_u64_set_contains(a);
+            lemma_all_u64_set_contains(addr);
+        }
+    };
+    assert(lhs =~= rhs) by {
+        assert forall|a: u64| #[trigger] lhs.dom().contains(a) implies lhs[a] == rhs[a] by {
+            lemma_flat_mem_map_at(mem_base, mem.update((addr - mem_base) as int, b), a);
+            lemma_flat_mem_map_at(mem_base, mem, a);
+        }
+    };
+}
+
+#[verifier::rlimit(35)]
+fn write_mem_concrete_exec<'a>(
+    s: &mut ConcreteExecState<'a>,
+    addr: u64,
+    w: Width,
+    val: u64,
+) -> (ok: bool)
+    requires
+        old(s).wf(),
+    ensures
+        final(s).wf(),
+        final(s).regs == old(s).regs,
+        final(s).ymm == old(s).ymm,
+        final(s).flags == old(s).flags,
+        final(s).if_flag == old(s).if_flag,
+        final(s).rip == old(s).rip,
+        final(s).irq_handler_rip == old(s).irq_handler_rip,
+        final(s).mem_base == old(s).mem_base,
+        final(s).mem_perm == old(s).mem_perm,
+        final(s).rng_tape == old(s).rng_tape,
+        final(s).rng_pos == old(s).rng_pos,
+        ok ==> (
+            spec_write_mem_concrete(old(s).spec_view(), addr, w, val) == Some(final(s).spec_view().mem)
+            && final(s).spec_view() == SpecConcreteState { mem: final(s).spec_view().mem, ..old(s).spec_view() }
+        ),
+        !ok ==> (
+            spec_write_mem_concrete(old(s).spec_view(), addr, w, val).is_none()
+            && final(s).spec_view() == old(s).spec_view()
+        ),
+{
+    proof { reveal(spec_write_mem_concrete); }
+    let nb = width_u8_exec(w) as usize;
+    let can_w = check_perm_range_concrete(s.mem_base, s.mem_perm, addr, nb, true);
+    if !can_w {
+        assert(!spec_mem_range_ok(s.spec_view().mem_writable, addr, w)) by {
+            if spec_mem_range_ok(s.spec_view().mem_writable, addr, w) {
+                let a0 = (addr + 0int) as u64;
+                assert(s.spec_view().mem_writable[a0]);
+                lemma_flat_perm_map_at(s.mem_base, s.mem_perm@, true, a0);
+                let al = (addr + (nb as int - 1int)) as u64;
+                assert(s.spec_view().mem_writable[al]);
+                lemma_flat_perm_map_at(s.mem_base, s.mem_perm@, true, al);
+                assert(addr >= s.mem_base);
+                assert((addr - s.mem_base) + (nb as int) <= s.mem_perm@.len());
+                assert forall|k: int| 0 <= k < nb as int implies
+                    #[trigger] s.mem_perm@[(addr - s.mem_base) + k] == 3u8
+                by {
+                    let ak = (addr + k) as u64;
+                    assert(s.spec_view().mem_writable[ak]);
+                    lemma_flat_perm_map_at(s.mem_base, s.mem_perm@, true, ak);
+                    assert((ak - s.mem_base) as int == (addr - s.mem_base) + k);
+                }
+            }
+        };
+        return false;
+    }
+    assert(spec_mem_range_ok(old(s).spec_view().mem_writable, addr, w)) by {
+        assert forall|k: int| 0 <= k < w.spec_bytes() implies #[trigger] old(s).spec_view().mem_writable[(addr + k) as u64] by {
+            let ak = (addr + k) as u64;
+            lemma_flat_perm_map_at(old(s).mem_base, old(s).mem_perm@, true, ak);
+            assert((ak - old(s).mem_base) as int == (addr - old(s).mem_base) + k);
+            assert(old(s).mem_perm@[(addr - old(s).mem_base) + k] == 3u8);
+        }
+    };
+    let off = (addr - s.mem_base) as usize;
+    let ghost m0 = s.mem@;
+    match w {
+        Width::W8 => {
+            s.mem[off] = extract_byte(val, 0);
+            proof {
+                lemma_flat_mem_map_update(s.mem_base, m0, addr, spec_extract_byte(val, 0));
+            }
+        }
+        Width::W16 => {
+            s.mem[off] = extract_byte(val, 0);
+            let ghost m1 = s.mem@;
+            s.mem[off + 1] = extract_byte(val, 1);
+            proof {
+                lemma_flat_mem_map_update(s.mem_base, m0, addr, spec_extract_byte(val, 0));
+                lemma_flat_mem_map_update(s.mem_base, m1, (addr + 1) as u64, spec_extract_byte(val, 1));
+            }
+        }
+        Width::W32 => {
+            s.mem[off] = extract_byte(val, 0);
+            let ghost m1 = s.mem@;
+            s.mem[off + 1] = extract_byte(val, 1);
+            let ghost m2 = s.mem@;
+            s.mem[off + 2] = extract_byte(val, 2);
+            let ghost m3 = s.mem@;
+            s.mem[off + 3] = extract_byte(val, 3);
+            proof {
+                lemma_flat_mem_map_update(s.mem_base, m0, addr, spec_extract_byte(val, 0));
+                lemma_flat_mem_map_update(s.mem_base, m1, (addr + 1) as u64, spec_extract_byte(val, 1));
+                lemma_flat_mem_map_update(s.mem_base, m2, (addr + 2) as u64, spec_extract_byte(val, 2));
+                lemma_flat_mem_map_update(s.mem_base, m3, (addr + 3) as u64, spec_extract_byte(val, 3));
+            }
+        }
+        Width::W64 => {
+            s.mem[off] = extract_byte(val, 0);
+            let ghost m1 = s.mem@;
+            s.mem[off + 1] = extract_byte(val, 1);
+            let ghost m2 = s.mem@;
+            s.mem[off + 2] = extract_byte(val, 2);
+            let ghost m3 = s.mem@;
+            s.mem[off + 3] = extract_byte(val, 3);
+            let ghost m4 = s.mem@;
+            s.mem[off + 4] = extract_byte(val, 4);
+            let ghost m5 = s.mem@;
+            s.mem[off + 5] = extract_byte(val, 5);
+            let ghost m6 = s.mem@;
+            s.mem[off + 6] = extract_byte(val, 6);
+            let ghost m7 = s.mem@;
+            s.mem[off + 7] = extract_byte(val, 7);
+            proof {
+                lemma_flat_mem_map_update(s.mem_base, m0, addr, spec_extract_byte(val, 0));
+                lemma_flat_mem_map_update(s.mem_base, m1, (addr + 1) as u64, spec_extract_byte(val, 1));
+                lemma_flat_mem_map_update(s.mem_base, m2, (addr + 2) as u64, spec_extract_byte(val, 2));
+                lemma_flat_mem_map_update(s.mem_base, m3, (addr + 3) as u64, spec_extract_byte(val, 3));
+                lemma_flat_mem_map_update(s.mem_base, m4, (addr + 4) as u64, spec_extract_byte(val, 4));
+                lemma_flat_mem_map_update(s.mem_base, m5, (addr + 5) as u64, spec_extract_byte(val, 5));
+                lemma_flat_mem_map_update(s.mem_base, m6, (addr + 6) as u64, spec_extract_byte(val, 6));
+                lemma_flat_mem_map_update(s.mem_base, m7, (addr + 7) as u64, spec_extract_byte(val, 7));
+            }
+        }
+    }
+    assert(s.spec_view().mem == spec_write_mem_concrete(old(s).spec_view(), addr, w, val).unwrap());
+    assert(s.spec_view() == SpecConcreteState { mem: s.spec_view().mem, ..old(s).spec_view() });
+    true
+}
+
+fn eval_addr_concrete_exec<'a>(
+    s: &ConcreteExecState<'a>,
+    addr: MemAddr,
+    next_rip: u64,
+) -> (ea: Option<u64>)
+    ensures
+        ea == spec_eval_addr_concrete(s.spec_view(), addr, next_rip),
+{
+    let disp_u64 = addr.disp as u64;
+    if addr.rip_rel {
+        Some(next_rip.wrapping_add(disp_u64))
+    } else {
+        let bv = match addr.base {
+            None => 0u64,
+            Some(b) => {
+                if b >= 16u8 {
+                    return None;
+                }
+                read_reg_concrete_exec(&s.regs, b, Width::W64, true)
+            }
+        };
+        let iv = match addr.index {
+            None => 0u64,
+            Some((ix, sc)) => {
+                if ix >= 16u8 || (sc != 1u8 && sc != 2u8 && sc != 4u8 && sc != 8u8) {
+                    return None;
+                }
+                read_reg_concrete_exec(&s.regs, ix, Width::W64, true).wrapping_mul(sc as u64)
+            }
+        };
+        Some(bv.wrapping_add(iv).wrapping_add(disp_u64))
+    }
+}
+
+fn resolve_rm_concrete_exec<'a>(
+    s: &ConcreteExecState<'a>,
+    rm: RegOrMem,
+    w: Width,
+    next_rip: u64,
+) -> (res: Option<(DstLoc, Option<(u64, u8)>)>)
+    ensures
+        res == spec_resolve_rm_concrete(s.spec_view(), rm, w, next_rip),
+{
+    proof { reveal(spec_resolve_rm_concrete); }
+    match rm {
+        RegOrMem::Reg(r) => {
+            if r < 16u8 {
+                Some((DstLoc::RegLoc(r), None))
+            } else {
+                None
+            }
+        }
+        RegOrMem::Mem(addr) => match eval_addr_concrete_exec(s, addr, next_rip) {
+            Some(ea) => Some((DstLoc::MemLoc(ea), Some((ea, width_u8_exec(w))))),
+            None => None,
+        },
+    }
+}
+
+fn read_loc_concrete_exec<'a>(
+    s: &ConcreteExecState<'a>,
+    loc: DstLoc,
+    w: Width,
+    has_rex: bool,
+) -> (res: Option<u64>)
+    requires
+        s.wf(),
+        match loc { DstLoc::RegLoc(r) => r < 16u8, DstLoc::MemLoc(_) => true },
+    ensures
+        res == spec_read_loc_concrete(s.spec_view(), loc, w, has_rex),
+{
+    proof { reveal(spec_read_loc_concrete); }
+    match loc {
+        DstLoc::RegLoc(r) => Some(read_reg_concrete_exec(&s.regs, r, w, has_rex)),
+        DstLoc::MemLoc(ea) => read_mem_concrete_exec(s, ea, w),
+    }
+}
+
+fn read_operand_concrete_exec<'a>(
+    s: &ConcreteExecState<'a>,
+    op: Operand,
+    w: Width,
+    has_rex: bool,
+    next_rip: u64,
+) -> (res: Option<(u64, Option<(u64, u8)>)>)
+    requires
+        s.wf(),
+    ensures
+        res == spec_read_operand_concrete(s.spec_view(), op, w, has_rex, next_rip),
+{
+    proof { reveal(spec_read_operand_concrete); }
+    match op {
+        Operand::Reg(r) => {
+            if r < 16u8 {
+                Some((read_reg_concrete_exec(&s.regs, r, w, has_rex), None))
+            } else {
+                None
+            }
+        }
+        Operand::Imm(v) => Some((v & width_mask(w), None)),
+        Operand::Mem(addr) => match eval_addr_concrete_exec(s, addr, next_rip) {
+            Some(ea) => match read_mem_concrete_exec(s, ea, w) {
+                Some(v) => Some((v, Some((ea, width_u8_exec(w))))),
+                None => None,
+            },
+            None => None,
+        },
+    }
+}
+
+fn write_loc_concrete_exec<'a>(
+    s: &mut ConcreteExecState<'a>,
+    loc: DstLoc,
+    w: Width,
+    has_rex: bool,
+    val: u64,
+    f_out: ArchFlags,
+    next_rip: u64,
+) -> (ok: bool)
+    requires
+        old(s).wf(),
+        match loc { DstLoc::RegLoc(r) => r < 16u8, DstLoc::MemLoc(_) => true },
+    ensures
+        final(s).wf(),
+        ok ==> spec_write_loc_concrete(old(s).spec_view(), loc, w, has_rex, val, f_out, next_rip) == Some(final(s).spec_view()),
+        !ok ==> (
+            spec_write_loc_concrete(old(s).spec_view(), loc, w, has_rex, val, f_out, next_rip).is_none()
+            && final(s).spec_view() == old(s).spec_view()
+        ),
+{
+    proof { reveal(spec_write_loc_concrete); }
+    match loc {
+        DstLoc::RegLoc(r) => {
+            write_reg_concrete_exec(&mut s.regs, r, w, has_rex, val);
+            s.flags = f_out;
+            s.rip = next_rip;
+            assert(s.spec_view() == spec_write_loc_concrete(old(s).spec_view(), loc, w, has_rex, val, f_out, next_rip).unwrap());
+            true
+        }
+        DstLoc::MemLoc(ea) => {
+            if write_mem_concrete_exec(s, ea, w, val) {
+                s.flags = f_out;
+                s.rip = next_rip;
+                assert(s.spec_view() == spec_write_loc_concrete(old(s).spec_view(), loc, w, has_rex, val, f_out, next_rip).unwrap());
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+#[verifier::rlimit(25)]
+fn eval_mov_basic_exec<'a>(
+    inst: X86Inst,
+    inst_len: u64,
+    s: &mut ConcreteExecState<'a>,
+) -> (obs: Option<SpecObs>)
+    requires
+        old(s).wf(),
+    ensures
+        final(s).wf(),
+        match obs {
+            Some(o) => eval_mov_basic_spec(inst, inst_len, old(s).spec_view()) == Some((final(s).spec_view(), o)),
+            None => eval_mov_basic_spec(inst, inst_len, old(s).spec_view()).is_none() && final(s).spec_view() == old(s).spec_view(),
+        },
+{
+    proof { reveal(eval_mov_basic_spec); }
+    let curr_rip = s.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Nop | X86Inst::Lfence => {
+            s.rip = fallthrough;
+            Some(obs_base_exec(curr_rip, fallthrough))
+        }
+        X86Inst::Cld => {
+            s.flags.df = false;
+            s.rip = fallthrough;
+            Some(obs_base_exec(curr_rip, fallthrough))
+        }
+        X86Inst::Std => {
+            s.flags.df = true;
+            s.rip = fallthrough;
+            Some(obs_base_exec(curr_rip, fallthrough))
+        }
+        X86Inst::Cli => {
+            s.if_flag = false;
+            s.rip = fallthrough;
+            Some(obs_base_exec(curr_rip, fallthrough))
+        }
+        X86Inst::Sti => {
+            s.if_flag = true;
+            s.rip = fallthrough;
+            Some(obs_base_exec(curr_rip, fallthrough))
+        }
+        X86Inst::Mov { width, has_rex, dst, src_op } => {
+            if matches!(dst, RegOrMem::Mem(_)) && matches!(src_op, Operand::Mem(_)) {
+                return None;
+            }
+            let (loc, mw) = match resolve_rm_concrete_exec(s, dst, width, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let (val, mr) = match read_operand_concrete_exec(s, src_op, width, has_rex, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let f_keep = s.flags;
+            if write_loc_concrete_exec(s, loc, width, has_rex, val, f_keep, fallthrough) {
+                Some(SpecObs { mem_read: mr, mem_write: mw, ..obs_base_exec(curr_rip, fallthrough) })
+            } else {
+                None
+            }
+        }
+        X86Inst::Movzx { dst_width, src_width, src_has_rex, dst_reg, src } => {
+            if dst_reg >= 16u8 || width_u8_exec(src_width) >= width_u8_exec(dst_width) {
+                return None;
+            }
+            let (loc, mr) = match resolve_rm_concrete_exec(s, src, src_width, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let val = match read_loc_concrete_exec(s, loc, src_width, src_has_rex) {
+                Some(v) => v,
+                None => return None,
+            };
+            let zval = val & width_mask(src_width);
+            write_reg_concrete_exec(&mut s.regs, dst_reg, dst_width, true, zval);
+            s.rip = fallthrough;
+            Some(SpecObs { mem_read: mr, ..obs_base_exec(curr_rip, fallthrough) })
+        }
+        _ => None,
+    }
+}
+
+#[verifier::rlimit(25)]
+fn eval_sext_lea_exec<'a>(
+    inst: X86Inst,
+    inst_len: u64,
+    s: &mut ConcreteExecState<'a>,
+) -> (obs: Option<SpecObs>)
+    requires
+        old(s).wf(),
+    ensures
+        final(s).wf(),
+        match obs {
+            Some(o) => eval_sext_lea_spec(inst, inst_len, old(s).spec_view()) == Some((final(s).spec_view(), o)),
+            None => eval_sext_lea_spec(inst, inst_len, old(s).spec_view()).is_none() && final(s).spec_view() == old(s).spec_view(),
+        },
+{
+    proof { reveal(eval_sext_lea_spec); }
+    let curr_rip = s.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Movsx { dst_width, src_width, src_has_rex, dst_reg, src } => {
+            if dst_reg >= 16u8 || width_u8_exec(src_width) >= width_u8_exec(dst_width) {
+                return None;
+            }
+            let (loc, mr) = match resolve_rm_concrete_exec(s, src, src_width, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let val = match read_loc_concrete_exec(s, loc, src_width, src_has_rex) {
+                Some(v) => v,
+                None => return None,
+            };
+            let sval = sign_extend_val(val, src_width, dst_width);
+            write_reg_concrete_exec(&mut s.regs, dst_reg, dst_width, true, sval);
+            s.rip = fallthrough;
+            Some(SpecObs { mem_read: mr, ..obs_base_exec(curr_rip, fallthrough) })
+        }
+        X86Inst::Cdqe { width } => {
+            let src_w = match width {
+                Width::W16 => Width::W8,
+                Width::W32 => Width::W16,
+                Width::W64 => Width::W32,
+                Width::W8 => return None,
+            };
+            let val = read_reg_concrete_exec(&s.regs, 0u8, src_w, true);
+            let sval = sign_extend_val(val, src_w, width);
+            write_reg_concrete_exec(&mut s.regs, 0u8, width, true, sval);
+            s.rip = fallthrough;
+            Some(obs_base_exec(curr_rip, fallthrough))
+        }
+        X86Inst::Cqo { width } => {
+            if matches!(width, Width::W8) {
+                return None;
+            }
+            let val = read_reg_concrete_exec(&s.regs, 0u8, width, true);
+            let neg = (val & width_sign_bit(width)) != 0u64;
+            let fill = if neg { width_mask(width) } else { 0u64 };
+            write_reg_concrete_exec(&mut s.regs, 2u8, width, true, fill);
+            s.rip = fallthrough;
+            Some(obs_base_exec(curr_rip, fallthrough))
+        }
+        X86Inst::Lea { width, dst_reg, addr } => {
+            if dst_reg >= 16u8 || (!matches!(width, Width::W32) && !matches!(width, Width::W64)) {
+                return None;
+            }
+            let ea = match eval_addr_concrete_exec(s, addr, fallthrough) {
+                Some(a) => a,
+                None => return None,
+            };
+            write_reg_concrete_exec(&mut s.regs, dst_reg, width, true, ea & width_mask(width));
+            s.rip = fallthrough;
+            Some(obs_base_exec(curr_rip, fallthrough))
+        }
+        _ => None,
+    }
+}
+
+#[verifier::rlimit(45)]
+fn eval_alu_bin_exec<'a>(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInputExec,
+    s: &mut ConcreteExecState<'a>,
+) -> (obs: Option<SpecObs>)
+    requires
+        old(s).wf(),
+    ensures
+        final(s).wf(),
+        match obs {
+            Some(o) => eval_alu_bin_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()) == Some((final(s).spec_view(), o)),
+            None => eval_alu_bin_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()).is_none() && final(s).spec_view() == old(s).spec_view(),
+        },
+{
+    proof { reveal(eval_alu_bin_spec); }
+    let curr_rip = s.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::AluBin { bin_op, width, has_rex, dst, src_op } => {
+            if matches!(dst, RegOrMem::Mem(_)) && matches!(src_op, Operand::Mem(_)) {
+                return None;
+            }
+            let (loc, dst_mem) = match resolve_rm_concrete_exec(s, dst, width, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let (vb, src_mem) = match read_operand_concrete_exec(s, src_op, width, has_rex, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let va = match read_loc_concrete_exec(s, loc, width, has_rex) {
+                Some(v) => v,
+                None => return None,
+            };
+            let mr = if dst_mem.is_some() { dst_mem } else { src_mem };
+            let is_cmp_test = matches!(bin_op, AluOp::Cmp | AluOp::Test);
+            let is_logic = matches!(bin_op, AluOp::And | AluOp::Or | AluOp::Xor | AluOp::Test);
+            let mw = if is_cmp_test { None } else { dst_mem };
+            let (res, f_raw) = compute_alu(bin_op, width, va, vb, s.flags.cf, s.flags.df);
+            let f_out = if is_logic {
+                ArchFlags { af: ext.undef_flags.af, ..f_raw }
+            } else {
+                f_raw
+            };
+            if is_cmp_test {
+                s.flags = f_out;
+                s.rip = fallthrough;
+                Some(SpecObs { mem_read: mr, mem_write: None, ..obs_base_exec(curr_rip, fallthrough) })
+            } else if write_loc_concrete_exec(s, loc, width, has_rex, res, f_out, fallthrough) {
+                Some(SpecObs { mem_read: mr, mem_write: mw, ..obs_base_exec(curr_rip, fallthrough) })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[verifier::rlimit(25)]
+fn eval_alu_unary_exec<'a>(
+    inst: X86Inst,
+    inst_len: u64,
+    s: &mut ConcreteExecState<'a>,
+) -> (obs: Option<SpecObs>)
+    requires
+        old(s).wf(),
+    ensures
+        final(s).wf(),
+        match obs {
+            Some(o) => eval_alu_unary_spec(inst, inst_len, old(s).spec_view()) == Some((final(s).spec_view(), o)),
+            None => eval_alu_unary_spec(inst, inst_len, old(s).spec_view()).is_none() && final(s).spec_view() == old(s).spec_view(),
+        },
+{
+    proof { reveal(eval_alu_unary_spec); }
+    let curr_rip = s.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::AluUnary { un_op, width, has_rex, dst } => {
+            let (loc, dm) = match resolve_rm_concrete_exec(s, dst, width, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let va = match read_loc_concrete_exec(s, loc, width, has_rex) {
+                Some(v) => v,
+                None => return None,
+            };
+            let (res, f_out) = compute_unary(un_op, width, va, s.flags);
+            if write_loc_concrete_exec(s, loc, width, has_rex, res, f_out, fallthrough) {
+                Some(SpecObs { mem_read: dm, mem_write: dm, ..obs_base_exec(curr_rip, fallthrough) })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[verifier::rlimit(30)]
+fn eval_shift_exec<'a>(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInputExec,
+    s: &mut ConcreteExecState<'a>,
+) -> (obs: Option<SpecObs>)
+    requires
+        old(s).wf(),
+    ensures
+        final(s).wf(),
+        match obs {
+            Some(o) => eval_shift_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()) == Some((final(s).spec_view(), o)),
+            None => eval_shift_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()).is_none() && final(s).spec_view() == old(s).spec_view(),
+        },
+{
+    proof { reveal(eval_shift_spec); }
+    let curr_rip = s.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Shift { sh_op, width, has_rex, dst, count } => {
+            let sm = shift_mask(width);
+            let (raw_c, dyn_sh) = match count {
+                ShiftCount::Imm(c) => (c, None),
+                ShiftCount::Cl => {
+                    let cl = (read_reg_concrete_exec(&s.regs, 1u8, Width::W8, true) & 0xffu64) as u8;
+                    (cl, Some(cl & sm))
+                }
+            };
+            let (loc, dm) = match resolve_rm_concrete_exec(s, dst, width, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let va = match read_loc_concrete_exec(s, loc, width, has_rex) {
+                Some(v) => v,
+                None => return None,
+            };
+            let (res, f_raw) = compute_shift(sh_op, width, va, raw_c, s.flags);
+            let cnt = (raw_c & sm) as u64;
+            let bits = width_bits(width);
+            let f_out = if cnt == 0u64 {
+                f_raw
+            } else if matches!(sh_op, ShiftOp::Rol | ShiftOp::Ror) {
+                ArchFlags {
+                    of: if cnt > 1u64 { ext.undef_flags.of } else { f_raw.of },
+                    ..f_raw
+                }
+            } else {
+                ArchFlags {
+                    cf: if cnt > bits { ext.undef_flags.cf } else { f_raw.cf },
+                    af: ext.undef_flags.af,
+                    of: if cnt > 1u64 { ext.undef_flags.of } else { f_raw.of },
+                    ..f_raw
+                }
+            };
+            if write_loc_concrete_exec(s, loc, width, has_rex, res, f_out, fallthrough) {
+                Some(SpecObs { mem_read: dm, mem_write: dm, dyn_shift: dyn_sh, ..obs_base_exec(curr_rip, fallthrough) })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[verifier::rlimit(35)]
+fn eval_dshift_bt_exec<'a>(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInputExec,
+    s: &mut ConcreteExecState<'a>,
+) -> (obs: Option<SpecObs>)
+    requires
+        old(s).wf(),
+    ensures
+        final(s).wf(),
+        match obs {
+            Some(o) => eval_dshift_bt_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()) == Some((final(s).spec_view(), o)),
+            None => eval_dshift_bt_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()).is_none() && final(s).spec_view() == old(s).spec_view(),
+        },
+{
+    proof { reveal(eval_dshift_bt_spec); }
+    let curr_rip = s.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::DoubleShift { left, width, dst, src_reg, count } => {
+            if src_reg >= 16u8 || matches!(width, Width::W8) {
+                return None;
+            }
+            let sm = shift_mask(width);
+            let (raw_c, dyn_sh) = match count {
+                ShiftCount::Imm(c) => (c, None),
+                ShiftCount::Cl => {
+                    let cl = (read_reg_concrete_exec(&s.regs, 1u8, Width::W8, true) & 0xffu64) as u8;
+                    (cl, Some(cl & sm))
+                }
+            };
+            let vs = read_reg_concrete_exec(&s.regs, src_reg, width, true);
+            let (loc, dm) = match resolve_rm_concrete_exec(s, dst, width, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let vd = match read_loc_concrete_exec(s, loc, width, true) {
+                Some(v) => v,
+                None => return None,
+            };
+            let cnt = (raw_c & sm) as u64;
+            let bits = width_bits(width);
+            let (res, f_out) = if cnt == 0u64 {
+                compute_double_shift(left, width, vd, vs, raw_c, s.flags)
+            } else if cnt > bits {
+                (
+                    ext.undef_val & width_mask(width),
+                    ArchFlags {
+                        cf: ext.undef_flags.cf,
+                        pf: ext.undef_flags.pf,
+                        af: ext.undef_flags.af,
+                        zf: ext.undef_flags.zf,
+                        sf: ext.undef_flags.sf,
+                        of: ext.undef_flags.of,
+                        df: s.flags.df,
+                    },
+                )
+            } else {
+                let (r, f_raw) = compute_double_shift(left, width, vd, vs, raw_c, s.flags);
+                (
+                    r,
+                    ArchFlags {
+                        af: ext.undef_flags.af,
+                        of: if cnt > 1u64 { ext.undef_flags.of } else { f_raw.of },
+                        ..f_raw
+                    },
+                )
+            };
+            if write_loc_concrete_exec(s, loc, width, true, res, f_out, fallthrough) {
+                Some(SpecObs { mem_read: dm, mem_write: dm, dyn_shift: dyn_sh, ..obs_base_exec(curr_rip, fallthrough) })
+            } else {
+                None
+            }
+        }
+        X86Inst::BitTest { set_bit, width, base, bit_off } => {
+            if matches!(width, Width::W8) || (matches!(base, RegOrMem::Mem(_)) && !matches!(bit_off, Operand::Imm(_))) {
+                return None;
+            }
+            let (loc, dm) = match resolve_rm_concrete_exec(s, base, width, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let (vb, bit_mem) = match read_operand_concrete_exec(s, bit_off, width, true, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            if bit_mem.is_some() {
+                return None;
+            }
+            let va = match read_loc_concrete_exec(s, loc, width, true) {
+                Some(v) => v,
+                None => return None,
+            };
+            let bits = width_bits(width);
+            let bidx = vb & (bits - 1u64);
+            assert(bidx < 64u64) by (bit_vector)
+                requires bidx == (vb & sub(bits, 1u64)), bits == 8u64 || bits == 16u64 || bits == 32u64 || bits == 64u64;
+            let cf = ((va >> bidx) & 1u64) != 0u64;
+            let f_out = ArchFlags {
+                cf,
+                pf: ext.undef_flags.pf,
+                af: ext.undef_flags.af,
+                zf: s.flags.zf,
+                sf: ext.undef_flags.sf,
+                of: ext.undef_flags.of,
+                df: s.flags.df,
+            };
+            if set_bit {
+                let res = (va | (1u64 << bidx)) & width_mask(width);
+                if write_loc_concrete_exec(s, loc, width, true, res, f_out, fallthrough) {
+                    Some(SpecObs { mem_read: dm, mem_write: dm, ..obs_base_exec(curr_rip, fallthrough) })
+                } else {
+                    None
+                }
+            } else {
+                s.flags = f_out;
+                s.rip = fallthrough;
+                Some(SpecObs { mem_read: dm, ..obs_base_exec(curr_rip, fallthrough) })
+            }
+        }
+        _ => None,
+    }
+}
+
+#[verifier::rlimit(35)]
+fn eval_mul_div_exec<'a>(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInputExec,
+    s: &mut ConcreteExecState<'a>,
+) -> (obs: Option<SpecObs>)
+    requires
+        old(s).wf(),
+    ensures
+        final(s).wf(),
+        match obs {
+            Some(o) => eval_mul_div_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()) == Some((final(s).spec_view(), o)),
+            None => eval_mul_div_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()).is_none() && final(s).spec_view() == old(s).spec_view(),
+        },
+{
+    proof { reveal(eval_mul_div_spec); }
+    let curr_rip = s.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Mul { signed, width, form } => match form {
+            MulForm::OneOp { src } => {
+                let (loc, mr) = match resolve_rm_concrete_exec(s, src, width, fallthrough) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let vb = match read_loc_concrete_exec(s, loc, width, true) {
+                    Some(v) => v,
+                    None => return None,
+                };
+                let va = read_reg_concrete_exec(&s.regs, 0u8, width, true);
+                let (lo, hi, ovf) = compute_mul128(signed, width, va, vb);
+                let f_out = ArchFlags {
+                    cf: ovf,
+                    pf: ext.undef_flags.pf,
+                    af: ext.undef_flags.af,
+                    zf: ext.undef_flags.zf,
+                    sf: ext.undef_flags.sf,
+                    of: ovf,
+                    df: s.flags.df,
+                };
+                if matches!(width, Width::W8) {
+                    write_reg_concrete_exec(&mut s.regs, 0u8, Width::W16, true, lo);
+                } else {
+                    write_reg_concrete_exec(&mut s.regs, 0u8, width, true, lo);
+                    write_reg_concrete_exec(&mut s.regs, 2u8, width, true, hi);
+                }
+                s.flags = f_out;
+                s.rip = fallthrough;
+                Some(SpecObs { mem_read: mr, ..obs_base_exec(curr_rip, fallthrough) })
+            }
+            MulForm::TwoOp { dst_reg, src } => {
+                if dst_reg >= 16u8 || matches!(width, Width::W8) || !signed {
+                    return None;
+                }
+                let (loc, mr) = match resolve_rm_concrete_exec(s, src, width, fallthrough) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let vb = match read_loc_concrete_exec(s, loc, width, true) {
+                    Some(v) => v,
+                    None => return None,
+                };
+                let va = read_reg_concrete_exec(&s.regs, dst_reg, width, true);
+                let (lo, _hi, ovf) = compute_mul128(true, width, va, vb);
+                let f_out = ArchFlags {
+                    cf: ovf,
+                    pf: ext.undef_flags.pf,
+                    af: ext.undef_flags.af,
+                    zf: ext.undef_flags.zf,
+                    sf: ext.undef_flags.sf,
+                    of: ovf,
+                    df: s.flags.df,
+                };
+                write_reg_concrete_exec(&mut s.regs, dst_reg, width, true, lo);
+                s.flags = f_out;
+                s.rip = fallthrough;
+                Some(SpecObs { mem_read: mr, ..obs_base_exec(curr_rip, fallthrough) })
+            }
+            MulForm::ThreeOp { dst_reg, src, imm } => {
+                if dst_reg >= 16u8 || matches!(width, Width::W8) || !signed {
+                    return None;
+                }
+                let (loc, mr) = match resolve_rm_concrete_exec(s, src, width, fallthrough) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                let va = match read_loc_concrete_exec(s, loc, width, true) {
+                    Some(v) => v,
+                    None => return None,
+                };
+                let (lo, _hi, ovf) = compute_mul128(true, width, va, imm);
+                let f_out = ArchFlags {
+                    cf: ovf,
+                    pf: ext.undef_flags.pf,
+                    af: ext.undef_flags.af,
+                    zf: ext.undef_flags.zf,
+                    sf: ext.undef_flags.sf,
+                    of: ovf,
+                    df: s.flags.df,
+                };
+                write_reg_concrete_exec(&mut s.regs, dst_reg, width, true, lo);
+                s.flags = f_out;
+                s.rip = fallthrough;
+                Some(SpecObs { mem_read: mr, ..obs_base_exec(curr_rip, fallthrough) })
+            }
+        },
+        X86Inst::Div { signed, width, src } => {
+            let (loc, mr) = match resolve_rm_concrete_exec(s, src, width, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let div_v = match read_loc_concrete_exec(s, loc, width, true) {
+                Some(v) => v,
+                None => return None,
+            };
+            let mask = width_mask(width);
+            let lo = if matches!(width, Width::W8) {
+                read_reg_concrete_exec(&s.regs, 0u8, Width::W16, true)
+            } else {
+                read_reg_concrete_exec(&s.regs, 0u8, width, true)
+            };
+            let hi = if matches!(width, Width::W8) {
+                0u64
+            } else {
+                read_reg_concrete_exec(&s.regs, 2u8, width, true)
+            };
+            let (q, r) = match compute_div(signed, width, lo, hi, div_v) {
+                Some(x) => x,
+                None => return None,
+            };
+            if matches!(width, Width::W8) {
+                write_reg_concrete_exec(&mut s.regs, 0u8, Width::W16, true, (q & 0xffu64) | ((r & 0xffu64) << 8u64));
+            } else {
+                write_reg_concrete_exec(&mut s.regs, 0u8, width, true, q);
+                write_reg_concrete_exec(&mut s.regs, 2u8, width, true, r);
+            }
+            s.flags = ArchFlags {
+                cf: ext.undef_flags.cf,
+                pf: ext.undef_flags.pf,
+                af: ext.undef_flags.af,
+                zf: ext.undef_flags.zf,
+                sf: ext.undef_flags.sf,
+                of: ext.undef_flags.of,
+                df: s.flags.df,
+            };
+            s.rip = fallthrough;
+            Some(SpecObs {
+                mem_read: mr,
+                var_time_operands: Some((lo, hi, div_v & mask)),
+                ..obs_base_exec(curr_rip, fallthrough)
+            })
+        }
+        _ => None,
+    }
+}
+
+#[verifier::rlimit(25)]
+fn eval_bmi2_adx_exec<'a>(
+    inst: X86Inst,
+    inst_len: u64,
+    s: &mut ConcreteExecState<'a>,
+) -> (obs: Option<SpecObs>)
+    requires
+        old(s).wf(),
+    ensures
+        final(s).wf(),
+        match obs {
+            Some(o) => eval_bmi2_adx_spec(inst, inst_len, old(s).spec_view()) == Some((final(s).spec_view(), o)),
+            None => eval_bmi2_adx_spec(inst, inst_len, old(s).spec_view()).is_none() && final(s).spec_view() == old(s).spec_view(),
+        },
+{
+    proof { reveal(eval_bmi2_adx_spec); }
+    let curr_rip = s.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Mulx { width, dst_hi, dst_lo, src } => {
+            if !matches!(width, Width::W32 | Width::W64) || dst_hi >= 16u8 || dst_lo >= 16u8 {
+                return None;
+            }
+            let (loc, mr) = match resolve_rm_concrete_exec(s, src, width, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let vb = match read_loc_concrete_exec(s, loc, width, true) {
+                Some(v) => v,
+                None => return None,
+            };
+            let va = read_reg_concrete_exec(&s.regs, 2u8, width, true);
+            let (lo, hi, _ovf) = compute_mul128(false, width, va, vb);
+            write_reg_concrete_exec(&mut s.regs, dst_lo, width, true, lo);
+            write_reg_concrete_exec(&mut s.regs, dst_hi, width, true, hi);
+            s.rip = fallthrough;
+            Some(SpecObs { mem_read: mr, ..obs_base_exec(curr_rip, fallthrough) })
+        }
+        X86Inst::Adcx { width, dst_reg, src } => {
+            if !matches!(width, Width::W32 | Width::W64) || dst_reg >= 16u8 {
+                return None;
+            }
+            let (loc, mr) = match resolve_rm_concrete_exec(s, src, width, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let vb = match read_loc_concrete_exec(s, loc, width, true) {
+                Some(v) => v,
+                None => return None,
+            };
+            let va = read_reg_concrete_exec(&s.regs, dst_reg, width, true);
+            let (res, cf_out) = compute_adcx_adox_exec(va, vb, s.flags.cf, width);
+            write_reg_concrete_exec(&mut s.regs, dst_reg, width, true, res);
+            s.flags.cf = cf_out;
+            s.rip = fallthrough;
+            Some(SpecObs { mem_read: mr, ..obs_base_exec(curr_rip, fallthrough) })
+        }
+        X86Inst::Adox { width, dst_reg, src } => {
+            if !matches!(width, Width::W32 | Width::W64) || dst_reg >= 16u8 {
+                return None;
+            }
+            let (loc, mr) = match resolve_rm_concrete_exec(s, src, width, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let vb = match read_loc_concrete_exec(s, loc, width, true) {
+                Some(v) => v,
+                None => return None,
+            };
+            let va = read_reg_concrete_exec(&s.regs, dst_reg, width, true);
+            let (res, of_out) = compute_adcx_adox_exec(va, vb, s.flags.of, width);
+            write_reg_concrete_exec(&mut s.regs, dst_reg, width, true, res);
+            s.flags.of = of_out;
+            s.rip = fallthrough;
+            Some(SpecObs { mem_read: mr, ..obs_base_exec(curr_rip, fallthrough) })
+        }
+        _ => None,
+    }
+}
+
+#[verifier::rlimit(25)]
+fn eval_misc_cond_exec<'a>(
+    inst: X86Inst,
+    inst_len: u64,
+    s: &mut ConcreteExecState<'a>,
+) -> (obs: Option<SpecObs>)
+    requires
+        old(s).wf(),
+    ensures
+        final(s).wf(),
+        match obs {
+            Some(o) => eval_misc_cond_spec(inst, inst_len, old(s).spec_view()) == Some((final(s).spec_view(), o)),
+            None => eval_misc_cond_spec(inst, inst_len, old(s).spec_view()).is_none() && final(s).spec_view() == old(s).spec_view(),
+        },
+{
+    proof { reveal(eval_misc_cond_spec); }
+    let curr_rip = s.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Bswap { width, reg } => {
+            if reg >= 16u8 || (!matches!(width, Width::W32) && !matches!(width, Width::W64)) {
+                return None;
+            }
+            let v = read_reg_concrete_exec(&s.regs, reg, width, true);
+            let out_v = bswap_concrete_exec(width, v);
+            write_reg_concrete_exec(&mut s.regs, reg, width, true, out_v);
+            s.rip = fallthrough;
+            Some(obs_base_exec(curr_rip, fallthrough))
+        }
+        X86Inst::Setcc { cc, has_rex, dst } => {
+            let (loc, mw) = match resolve_rm_concrete_exec(s, dst, Width::W8, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let b: u64 = if eval_cond_exec(s.flags, cc) { 1u64 } else { 0u64 };
+            let f_keep = s.flags;
+            if write_loc_concrete_exec(s, loc, Width::W8, has_rex, b, f_keep, fallthrough) {
+                Some(SpecObs { mem_write: mw, ..obs_base_exec(curr_rip, fallthrough) })
+            } else {
+                None
+            }
+        }
+        X86Inst::Cmovcc { cc, width, dst_reg, src } => {
+            if dst_reg >= 16u8 || matches!(width, Width::W8) {
+                return None;
+            }
+            let (loc, mr) = match resolve_rm_concrete_exec(s, src, width, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let vs = match read_loc_concrete_exec(s, loc, width, true) {
+                Some(v) => v,
+                None => return None,
+            };
+            let vd = read_reg_concrete_exec(&s.regs, dst_reg, width, true);
+            let chosen = if eval_cond_exec(s.flags, cc) { vs } else { vd };
+            write_reg_concrete_exec(&mut s.regs, dst_reg, width, true, chosen);
+            s.rip = fallthrough;
+            Some(SpecObs { mem_read: mr, ..obs_base_exec(curr_rip, fallthrough) })
+        }
+        _ => None,
+    }
+}
+
+#[verifier::rlimit(30)]
+fn eval_stack_branch_exec<'a>(
+    inst: X86Inst,
+    inst_len: u64,
+    s: &mut ConcreteExecState<'a>,
+) -> (obs: Option<SpecObs>)
+    requires
+        old(s).wf(),
+    ensures
+        final(s).wf(),
+        match obs {
+            Some(o) => eval_stack_branch_spec(inst, inst_len, old(s).spec_view()) == Some((final(s).spec_view(), o)),
+            None => eval_stack_branch_spec(inst, inst_len, old(s).spec_view()).is_none() && final(s).spec_view() == old(s).spec_view(),
+        },
+{
+    proof { reveal(eval_stack_branch_spec); }
+    let curr_rip = s.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Push { src_op } => {
+            let (val, mr) = match read_operand_concrete_exec(s, src_op, Width::W64, true, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let rsp = read_reg_concrete_exec(&s.regs, 4u8, Width::W64, true);
+            let new_rsp = rsp.wrapping_sub(8u64);
+            if write_mem_concrete_exec(s, new_rsp, Width::W64, val) {
+                write_reg_concrete_exec(&mut s.regs, 4u8, Width::W64, true, new_rsp);
+                s.rip = fallthrough;
+                Some(SpecObs { mem_read: mr, mem_write: Some((new_rsp, 8u8)), ..obs_base_exec(curr_rip, fallthrough) })
+            } else {
+                None
+            }
+        }
+        X86Inst::Pop { dst_reg } => {
+            if dst_reg >= 16u8 {
+                return None;
+            }
+            let rsp = read_reg_concrete_exec(&s.regs, 4u8, Width::W64, true);
+            let val = match read_mem_concrete_exec(s, rsp, Width::W64) {
+                Some(v) => v,
+                None => return None,
+            };
+            let new_rsp = rsp.wrapping_add(8u64);
+            write_reg_concrete_exec(&mut s.regs, 4u8, Width::W64, true, new_rsp);
+            write_reg_concrete_exec(&mut s.regs, dst_reg, Width::W64, true, val);
+            s.rip = fallthrough;
+            Some(SpecObs { mem_read: Some((rsp, 8u8)), ..obs_base_exec(curr_rip, fallthrough) })
+        }
+        X86Inst::Leave => {
+            let rbp = read_reg_concrete_exec(&s.regs, 5u8, Width::W64, true);
+            let saved_rbp = match read_mem_concrete_exec(s, rbp, Width::W64) {
+                Some(v) => v,
+                None => return None,
+            };
+            let new_rsp = rbp.wrapping_add(8u64);
+            write_reg_concrete_exec(&mut s.regs, 4u8, Width::W64, true, new_rsp);
+            write_reg_concrete_exec(&mut s.regs, 5u8, Width::W64, true, saved_rbp);
+            s.rip = fallthrough;
+            Some(SpecObs { mem_read: Some((rbp, 8u8)), ..obs_base_exec(curr_rip, fallthrough) })
+        }
+        X86Inst::Jmp { target } => {
+            s.rip = target;
+            Some(obs_base_exec(curr_rip, target))
+        }
+        X86Inst::Jcc { cc, target } => {
+            let next = if eval_cond_exec(s.flags, cc) { target } else { fallthrough };
+            s.rip = next;
+            Some(obs_base_exec(curr_rip, next))
+        }
+        X86Inst::Call { target } => {
+            let rsp = read_reg_concrete_exec(&s.regs, 4u8, Width::W64, true);
+            let new_rsp = rsp.wrapping_sub(8u64);
+            if write_mem_concrete_exec(s, new_rsp, Width::W64, fallthrough) {
+                write_reg_concrete_exec(&mut s.regs, 4u8, Width::W64, true, new_rsp);
+                s.rip = target;
+                Some(SpecObs { mem_write: Some((new_rsp, 8u8)), ..obs_base_exec(curr_rip, target) })
+            } else {
+                None
+            }
+        }
+        X86Inst::Ret => {
+            let rsp = read_reg_concrete_exec(&s.regs, 4u8, Width::W64, true);
+            let ret_addr = match read_mem_concrete_exec(s, rsp, Width::W64) {
+                Some(v) => v,
+                None => return None,
+            };
+            let new_rsp = rsp.wrapping_add(8u64);
+            write_reg_concrete_exec(&mut s.regs, 4u8, Width::W64, true, new_rsp);
+            s.rip = ret_addr;
+            Some(SpecObs { mem_read: Some((rsp, 8u8)), ..obs_base_exec(curr_rip, ret_addr) })
+        }
+        _ => None,
+    }
+}
+
+#[verifier::rlimit(30)]
+fn eval_rep_exec<'a>(
+    inst: X86Inst,
+    inst_len: u64,
+    s: &mut ConcreteExecState<'a>,
+) -> (obs: Option<SpecObs>)
+    requires
+        old(s).wf(),
+    ensures
+        final(s).wf(),
+        match obs {
+            Some(o) => eval_rep_spec(inst, inst_len, old(s).spec_view()) == Some((final(s).spec_view(), o)),
+            None => eval_rep_spec(inst, inst_len, old(s).spec_view()).is_none() && final(s).spec_view() == old(s).spec_view(),
+        },
+{
+    proof { reveal(eval_rep_spec); }
+    let curr_rip = s.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::RepMovs { width } => {
+            let rcx = read_reg_concrete_exec(&s.regs, 1u8, Width::W64, true);
+            let df = s.flags.df;
+            if rcx == 0u64 {
+                s.rip = fallthrough;
+                Some(SpecObs { rep_active: Some((false, df)), ..obs_base_exec(curr_rip, fallthrough) })
+            } else {
+                let rsi = read_reg_concrete_exec(&s.regs, 6u8, Width::W64, true);
+                let rdi = read_reg_concrete_exec(&s.regs, 7u8, Width::W64, true);
+                let nb = width_u8_exec(width);
+                let step = if df { 0u64.wrapping_sub(nb as u64) } else { nb as u64 };
+                let val = match read_mem_concrete_exec(s, rsi, width) {
+                    Some(v) => v,
+                    None => return None,
+                };
+                if write_mem_concrete_exec(s, rdi, width, val) {
+                    write_reg_concrete_exec(&mut s.regs, 6u8, Width::W64, true, rsi.wrapping_add(step));
+                    write_reg_concrete_exec(&mut s.regs, 7u8, Width::W64, true, rdi.wrapping_add(step));
+                    write_reg_concrete_exec(&mut s.regs, 1u8, Width::W64, true, rcx.wrapping_sub(1u64));
+                    s.rip = curr_rip;
+                    Some(SpecObs {
+                        mem_read: Some((rsi, nb)),
+                        mem_write: Some((rdi, nb)),
+                        rep_active: Some((true, df)),
+                        ..obs_base_exec(curr_rip, curr_rip)
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+        X86Inst::RepStos { width } => {
+            let rcx = read_reg_concrete_exec(&s.regs, 1u8, Width::W64, true);
+            let df = s.flags.df;
+            if rcx == 0u64 {
+                s.rip = fallthrough;
+                Some(SpecObs { rep_active: Some((false, df)), ..obs_base_exec(curr_rip, fallthrough) })
+            } else {
+                let rax = read_reg_concrete_exec(&s.regs, 0u8, width, true);
+                let rdi = read_reg_concrete_exec(&s.regs, 7u8, Width::W64, true);
+                let nb = width_u8_exec(width);
+                let step = if df { 0u64.wrapping_sub(nb as u64) } else { nb as u64 };
+                if write_mem_concrete_exec(s, rdi, width, rax) {
+                    write_reg_concrete_exec(&mut s.regs, 7u8, Width::W64, true, rdi.wrapping_add(step));
+                    write_reg_concrete_exec(&mut s.regs, 1u8, Width::W64, true, rcx.wrapping_sub(1u64));
+                    s.rip = curr_rip;
+                    Some(SpecObs {
+                        mem_write: Some((rdi, nb)),
+                        rep_active: Some((true, df)),
+                        ..obs_base_exec(curr_rip, curr_rip)
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+fn eval_port_io_exec<'a>(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInputExec,
+    s: &mut ConcreteExecState<'a>,
+) -> (obs: Option<SpecObs>)
+    requires
+        old(s).wf(),
+    ensures
+        final(s).wf(),
+        match obs {
+            Some(o) => eval_port_io_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()) == Some((final(s).spec_view(), o)),
+            None => eval_port_io_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()).is_none() && final(s).spec_view() == old(s).spec_view(),
+        },
+{
+    proof { reveal(eval_port_io_spec); }
+    let curr_rip = s.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::PortIn { width, port } => {
+            if matches!(width, Width::W64) {
+                return None;
+            }
+            let port_u16 = match port {
+                PortOperand::Imm(imm) => imm as u16,
+                PortOperand::Dx => (read_reg_concrete_exec(&s.regs, 2u8, Width::W16, true) & 0xffffu64) as u16,
+            };
+            let in_val = (ext.port_in_val as u64) & width_mask(width);
+            write_reg_concrete_exec(&mut s.regs, 0u8, width, true, in_val);
+            s.rip = fallthrough;
+            Some(SpecObs {
+                port_io: Some(PortIoObs::In { port: port_u16, width }),
+                ..obs_base_exec(curr_rip, fallthrough)
+            })
+        }
+        X86Inst::PortOut { width, port } => {
+            if matches!(width, Width::W64) {
+                return None;
+            }
+            let port_u16 = match port {
+                PortOperand::Imm(imm) => imm as u16,
+                PortOperand::Dx => (read_reg_concrete_exec(&s.regs, 2u8, Width::W16, true) & 0xffffu64) as u16,
+            };
+            let out_val = (read_reg_concrete_exec(&s.regs, 0u8, width, true) & width_mask(width)) as u32;
+            s.rip = fallthrough;
+            Some(SpecObs {
+                port_io: Some(PortIoObs::Out { port: port_u16, width, val: out_val }),
+                ..obs_base_exec(curr_rip, fallthrough)
+            })
+        }
+        _ => None,
+    }
+}
+
+fn eval_hw_rng_exec<'a>(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInputExec,
+    s: &mut ConcreteExecState<'a>,
+) -> (obs: Option<SpecObs>)
+    requires
+        old(s).wf(),
+        old(s).rng_pos < old(s).rng_tape@.len(),
+    ensures
+        final(s).wf(),
+        match obs {
+            Some(o) => eval_hw_rng_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()) == Some((final(s).spec_view(), o)),
+            None => eval_hw_rng_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()).is_none() && final(s).spec_view() == old(s).spec_view(),
+        },
+{
+    proof { reveal(eval_hw_rng_spec); }
+    let curr_rip = s.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Rdrand { width, dst_reg } | X86Inst::Rdseed { width, dst_reg } => {
+            if matches!(width, Width::W8) || dst_reg >= 16u8 {
+                return None;
+            }
+            let pos = s.rng_pos;
+            let _tlen = s.rng_tape.len();
+            let raw_val = if ext.rng_ok {
+                s.rng_tape[pos] & width_mask(width)
+            } else {
+                0u64
+            };
+            proof {
+                let seq_nats = Seq::new(s.rng_tape@.len(), |i: int| i as nat);
+                assert(seq_nats[pos as int] == pos as nat);
+                assert(seq_nats.to_set().contains(pos as nat));
+                assert(s.spec_view().rng_tape[pos as nat] == s.rng_tape@[pos as int]);
+            }
+            write_reg_concrete_exec(&mut s.regs, dst_reg, width, true, raw_val);
+            s.flags = ArchFlags {
+                cf: ext.rng_ok,
+                pf: false,
+                af: false,
+                zf: false,
+                sf: false,
+                of: false,
+                df: s.flags.df,
+            };
+            s.rip = fallthrough;
+            s.rng_pos = pos + 1;
+            Some(obs_base_exec(curr_rip, fallthrough))
+        }
+        _ => None,
+    }
+}
+
+fn eval_cpuid_rdtsc_exec<'a>(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInputExec,
+    s: &mut ConcreteExecState<'a>,
+) -> (obs: Option<SpecObs>)
+    requires
+        old(s).wf(),
+    ensures
+        final(s).wf(),
+        match obs {
+            Some(o) => eval_cpuid_rdtsc_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()) == Some((final(s).spec_view(), o)),
+            None => eval_cpuid_rdtsc_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()).is_none() && final(s).spec_view() == old(s).spec_view(),
+        },
+{
+    proof { reveal(eval_cpuid_rdtsc_spec); }
+    let curr_rip = s.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Cpuid => {
+            let leaf = (read_reg_concrete_exec(&s.regs, 0u8, Width::W32, true) & 0xffff_ffffu64) as u32;
+            let subleaf = if cpuid_leaf_uses_ecx(leaf) {
+                (read_reg_concrete_exec(&s.regs, 1u8, Width::W32, true) & 0xffff_ffffu64) as u32
+            } else {
+                0u32
+            };
+            write_reg_concrete_exec(&mut s.regs, 0u8, Width::W32, true, ext.cpuid_out.0 as u64);
+            write_reg_concrete_exec(&mut s.regs, 3u8, Width::W32, true, ext.cpuid_out.1 as u64);
+            write_reg_concrete_exec(&mut s.regs, 1u8, Width::W32, true, ext.cpuid_out.2 as u64);
+            write_reg_concrete_exec(&mut s.regs, 2u8, Width::W32, true, ext.cpuid_out.3 as u64);
+            s.rip = fallthrough;
+            Some(SpecObs {
+                var_time_operands: Some((leaf as u64, subleaf as u64, 0u64)),
+                ..obs_base_exec(curr_rip, fallthrough)
+            })
+        }
+        X86Inst::Rdtsc => {
+            let lo = ext.rdtsc_val & 0xffff_ffffu64;
+            let hi = (ext.rdtsc_val >> 32u64) & 0xffff_ffffu64;
+            write_reg_concrete_exec(&mut s.regs, 0u8, Width::W32, true, lo);
+            write_reg_concrete_exec(&mut s.regs, 2u8, Width::W32, true, hi);
+            s.rip = fallthrough;
+            Some(obs_base_exec(curr_rip, fallthrough))
+        }
+        _ => None,
+    }
+}
+
+#[verifier::rlimit(60)]
+fn eval_rmw_exec<'a>(
+    inst: X86Inst,
+    inst_len: u64,
+    s: &mut ConcreteExecState<'a>,
+) -> (obs: Option<SpecObs>)
+    requires
+        old(s).wf(),
+    ensures
+        final(s).wf(),
+        match obs {
+            Some(o) => eval_rmw_spec(inst, inst_len, old(s).spec_view()) == Some((final(s).spec_view(), o)),
+            None => eval_rmw_spec(inst, inst_len, old(s).spec_view()).is_none() && final(s).spec_view() == old(s).spec_view(),
+        },
+{
+    proof { reveal(eval_rmw_spec); }
+    let curr_rip = s.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Xchg { width, has_rex, reg, rm } => {
+            if reg >= 16u8 {
+                return None;
+            }
+            let (loc, dm) = match resolve_rm_concrete_exec(s, rm, width, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let v_rm = match read_loc_concrete_exec(s, loc, width, has_rex) {
+                Some(v) => v,
+                None => return None,
+            };
+            let v_reg = read_reg_concrete_exec(&s.regs, reg, width, has_rex);
+            match loc {
+                DstLoc::RegLoc(r2) => {
+                    write_reg_concrete_exec(&mut s.regs, r2, width, has_rex, v_reg);
+                    write_reg_concrete_exec(&mut s.regs, reg, width, has_rex, v_rm);
+                    s.rip = fallthrough;
+                    Some(obs_base_exec(curr_rip, fallthrough))
+                }
+                DstLoc::MemLoc(ea) => {
+                    if write_mem_concrete_exec(s, ea, width, v_reg) {
+                        write_reg_concrete_exec(&mut s.regs, reg, width, has_rex, v_rm);
+                        s.rip = fallthrough;
+                        proof {
+                            reveal(spec_write_loc_concrete);
+                            reveal(spec_write_mem_concrete);
+                        }
+                        assert(s.spec_view() == eval_rmw_spec(inst, inst_len, old(s).spec_view()).unwrap().0);
+                        Some(SpecObs { mem_read: dm, mem_write: dm, ..obs_base_exec(curr_rip, fallthrough) })
+                    } else {
+                        proof {
+                            reveal(spec_write_loc_concrete);
+                            reveal(spec_write_mem_concrete);
+                        }
+                        None
+                    }
+                }
+            }
+        }
+        X86Inst::Xadd { width, has_rex, dst, src_reg } => {
+            if src_reg >= 16u8 {
+                return None;
+            }
+            let (loc, dm) = match resolve_rm_concrete_exec(s, dst, width, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let vd = match read_loc_concrete_exec(s, loc, width, has_rex) {
+                Some(v) => v,
+                None => return None,
+            };
+            let vs = read_reg_concrete_exec(&s.regs, src_reg, width, has_rex);
+            let (sum, f_out) = compute_alu(AluOp::Add, width, vd, vs, false, s.flags.df);
+            match loc {
+                DstLoc::RegLoc(r) => {
+                    write_reg_concrete_exec(&mut s.regs, src_reg, width, has_rex, vd);
+                    write_reg_concrete_exec(&mut s.regs, r, width, has_rex, sum);
+                    s.flags = f_out;
+                    s.rip = fallthrough;
+                    proof { reveal(spec_write_loc_concrete); }
+                    Some(SpecObs { mem_read: dm, mem_write: dm, ..obs_base_exec(curr_rip, fallthrough) })
+                }
+                DstLoc::MemLoc(ea) => {
+                    if write_mem_concrete_exec(s, ea, width, sum) {
+                        write_reg_concrete_exec(&mut s.regs, src_reg, width, has_rex, vd);
+                        s.flags = f_out;
+                        s.rip = fallthrough;
+                        proof {
+                            reveal(spec_write_loc_concrete);
+                            reveal(spec_write_mem_concrete);
+                        }
+                        assert(s.spec_view() == eval_rmw_spec(inst, inst_len, old(s).spec_view()).unwrap().0);
+                        Some(SpecObs { mem_read: dm, mem_write: dm, ..obs_base_exec(curr_rip, fallthrough) })
+                    } else {
+                        proof {
+                            reveal(spec_write_loc_concrete);
+                            reveal(spec_write_mem_concrete);
+                        }
+                        None
+                    }
+                }
+            }
+        }
+        X86Inst::Cmpxchg { width, has_rex, dst, src_reg } => {
+            if src_reg >= 16u8 {
+                return None;
+            }
+            let (loc, dm) = match resolve_rm_concrete_exec(s, dst, width, fallthrough) {
+                Some(x) => x,
+                None => return None,
+            };
+            let vd = match read_loc_concrete_exec(s, loc, width, has_rex) {
+                Some(v) => v,
+                None => return None,
+            };
+            let vs = read_reg_concrete_exec(&s.regs, src_reg, width, has_rex);
+            let v_acc = read_reg_concrete_exec(&s.regs, 0u8, width, true);
+            let (_, f_out) = compute_alu(AluOp::Cmp, width, v_acc, vd, false, s.flags.df);
+            let eq = f_out.zf;
+            let wval = if eq { vs } else { vd };
+            match loc {
+                DstLoc::MemLoc(ea) => {
+                    if write_mem_concrete_exec(s, ea, width, wval) {
+                        if !eq {
+                            write_reg_concrete_exec(&mut s.regs, 0u8, width, true, vd);
+                        }
+                        s.flags = f_out;
+                        s.rip = fallthrough;
+                        proof {
+                            reveal(spec_write_loc_concrete);
+                            reveal(spec_write_mem_concrete);
+                        }
+                        assert(s.spec_view() == eval_rmw_spec(inst, inst_len, old(s).spec_view()).unwrap().0);
+                        Some(SpecObs { mem_read: dm, mem_write: dm, ..obs_base_exec(curr_rip, fallthrough) })
+                    } else {
+                        proof {
+                            reveal(spec_write_loc_concrete);
+                            reveal(spec_write_mem_concrete);
+                        }
+                        None
+                    }
+                }
+                DstLoc::RegLoc(r) => {
+                    if eq {
+                        write_reg_concrete_exec(&mut s.regs, r, width, has_rex, vs);
+                    } else {
+                        write_reg_concrete_exec(&mut s.regs, 0u8, width, true, vd);
+                    }
+                    s.flags = f_out;
+                    s.rip = fallthrough;
+                    proof { reveal(spec_write_loc_concrete); }
+                    Some(obs_base_exec(curr_rip, fallthrough))
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+#[verifier::rlimit(60)]
+fn eval_hlt_iret_exec<'a>(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInputExec,
+    s: &mut ConcreteExecState<'a>,
+) -> (obs: Option<SpecObs>)
+    requires
+        old(s).wf(),
+    ensures
+        final(s).wf(),
+        match obs {
+            Some(o) => eval_hlt_iret_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()) == Some((final(s).spec_view(), o)),
+            None => eval_hlt_iret_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()).is_none() && final(s).spec_view() == old(s).spec_view(),
+        },
+{
+    proof { reveal(eval_hlt_iret_spec); }
+    let curr_rip = s.rip;
+    let fallthrough = curr_rip.wrapping_add(inst_len);
+    match inst {
+        X86Inst::Hlt => {
+            if !s.if_flag || !ext.irq_deliver {
+                return Some(obs_base_exec(curr_rip, curr_rip));
+            }
+            let old_rsp = read_reg_concrete_exec(&s.regs, 4u8, Width::W64, true);
+            let aligned_rsp = old_rsp & !0xfu64;
+            if aligned_rsp < 40u64 {
+                return None;
+            }
+            let frame_rsp = aligned_rsp - 40u64;
+            if frame_rsp > u64::MAX - 40u64
+                || frame_rsp < s.mem_base
+                || (frame_rsp - s.mem_base) > (s.mem.len() as u64)
+                || 40u64 > (s.mem.len() as u64) - (frame_rsp - s.mem_base)
+            {
+                assert(spec_deliver_hlt_interrupt(old(s).spec_view(), fallthrough).is_none()) by {
+                    if frame_rsp <= u64::MAX - 40u64 {
+                        lemma_flat_perm_map_at(old(s).mem_base, old(s).mem_perm@, true, (frame_rsp + 0) as u64);
+                        lemma_flat_perm_map_at(old(s).mem_base, old(s).mem_perm@, true, (frame_rsp + 39) as u64);
+                        assert(!old(s).spec_view().mem_writable[(frame_rsp + 0) as u64] || !old(s).spec_view().mem_writable[(frame_rsp + 39) as u64]);
+                    }
+                };
+                return None;
+            }
+            let mbase = s.mem_base;
+            let perm = s.mem_perm;
+            let off = (frame_rsp - mbase) as usize;
+            let mut k: usize = 0;
+            let mut all_ok: bool = true;
+            let mut bad_k: usize = 0;
+            while k < 40 && all_ok
+                invariant
+                    0 <= k <= 40,
+                    off as int == (frame_rsp - mbase) as int,
+                    (off as int) + 40 <= perm@.len(),
+                    perm@.len() <= 0x4000_0000,
+                    mbase == old(s).mem_base,
+                    perm == old(s).mem_perm,
+                    frame_rsp >= mbase,
+                    frame_rsp <= u64::MAX - 40u64,
+                    all_ok ==> forall|j: int| 0 <= j < k ==> #[trigger] perm@[(frame_rsp - mbase) + j] == 3u8,
+                    !all_ok ==> (bad_k < 40 && perm@[(frame_rsp - mbase) + (bad_k as int)] != 3u8),
+                decreases 40 - k,
+            {
+                if perm[off + k] != 3u8 {
+                    all_ok = false;
+                    bad_k = k;
+                }
+                k += 1;
+            }
+            if !all_ok {
+                let ak = frame_rsp + (bad_k as u64);
+                proof {
+                    lemma_flat_perm_map_at(old(s).mem_base, old(s).mem_perm@, true, ak);
+                    assert((ak - old(s).mem_base) as int == (frame_rsp - mbase) + (bad_k as int));
+                }
+                assert(!old(s).spec_view().mem_writable[ak]);
+                return None;
+            }
+            assert(forall|j: int| 0 <= j < 40 ==> #[trigger] old(s).spec_view().mem_writable[(frame_rsp + j) as u64]) by {
+                assert forall|j: int| 0 <= j < 40 implies #[trigger] old(s).spec_view().mem_writable[(frame_rsp + j) as u64] by {
+                    let aj = (frame_rsp + j) as u64;
+                    lemma_flat_perm_map_at(old(s).mem_base, old(s).mem_perm@, true, aj);
+                    assert((aj - old(s).mem_base) as int == (frame_rsp - mbase) + j);
+                    assert(perm@[(frame_rsp - mbase) + j] == 3u8);
+                }
+            };
+            assert(forall|j: int| 0 <= j < 40 ==> !#[trigger] old(s).spec_view().mem_sink[(frame_rsp + j) as u64]) by {
+                assert forall|j: int| 0 <= j < 40 implies !#[trigger] old(s).spec_view().mem_sink[(frame_rsp + j) as u64] by {
+                    lemma_flat_false_map_at((frame_rsp + j) as u64);
+                }
+            };
+            assert(spec_mem_range_ok(old(s).spec_view().mem_writable, frame_rsp, Width::W64)) by {
+                assert forall|j: int| 0 <= j < 8 implies #[trigger] old(s).spec_view().mem_writable[(frame_rsp + j) as u64] by {
+                    assert(0 <= j < 40);
+                }
+            };
+            assert(spec_mem_range_ok(old(s).spec_view().mem_writable, (frame_rsp + 8) as u64, Width::W64)) by {
+                assert forall|j: int| 0 <= j < 8 implies #[trigger] old(s).spec_view().mem_writable[((frame_rsp + 8) as u64 + j) as u64] by {
+                    assert(0 <= 8 + j < 40);
+                    assert(((frame_rsp + 8) as u64 + j) as u64 == (frame_rsp + (8 + j)) as u64);
+                }
+            };
+            assert(spec_mem_range_ok(old(s).spec_view().mem_writable, (frame_rsp + 16) as u64, Width::W64)) by {
+                assert forall|j: int| 0 <= j < 8 implies #[trigger] old(s).spec_view().mem_writable[((frame_rsp + 16) as u64 + j) as u64] by {
+                    assert(0 <= 16 + j < 40);
+                    assert(((frame_rsp + 16) as u64 + j) as u64 == (frame_rsp + (16 + j)) as u64);
+                }
+            };
+            assert(spec_mem_range_ok(old(s).spec_view().mem_writable, (frame_rsp + 24) as u64, Width::W64)) by {
+                assert forall|j: int| 0 <= j < 8 implies #[trigger] old(s).spec_view().mem_writable[((frame_rsp + 24) as u64 + j) as u64] by {
+                    assert(0 <= 24 + j < 40);
+                    assert(((frame_rsp + 24) as u64 + j) as u64 == (frame_rsp + (24 + j)) as u64);
+                }
+            };
+            assert(spec_mem_range_ok(old(s).spec_view().mem_writable, (frame_rsp + 32) as u64, Width::W64)) by {
+                assert forall|j: int| 0 <= j < 8 implies #[trigger] old(s).spec_view().mem_writable[((frame_rsp + 32) as u64 + j) as u64] by {
+                    assert(0 <= 32 + j < 40);
+                    assert(((frame_rsp + 32) as u64 + j) as u64 == (frame_rsp + (32 + j)) as u64);
+                }
+            };
+            let rflags = pack_rflags_exec(s.flags, true);
+            let ok0 = write_mem_concrete_exec(s, frame_rsp, Width::W64, fallthrough);
+            proof { reveal(spec_write_mem_concrete); }
+            assert(ok0);
+            let ok1 = write_mem_concrete_exec(s, frame_rsp + 8, Width::W64, KERNEL_CS_SEL);
+            assert(ok1);
+            let ok2 = write_mem_concrete_exec(s, frame_rsp + 16, Width::W64, rflags);
+            assert(ok2);
+            let ok3 = write_mem_concrete_exec(s, frame_rsp + 24, Width::W64, old_rsp);
+            assert(ok3);
+            let ok4 = write_mem_concrete_exec(s, frame_rsp + 32, Width::W64, KERNEL_SS_SEL);
+            assert(ok4);
+            write_reg_concrete_exec(&mut s.regs, 4u8, Width::W64, true, frame_rsp);
+            s.if_flag = false;
+            s.rip = s.irq_handler_rip;
+            assert(s.spec_view() == eval_hlt_iret_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()).unwrap().0);
+            Some(SpecObs { mem_write: Some((frame_rsp, 40u8)), ..obs_base_exec(curr_rip, s.irq_handler_rip) })
+        }
+        X86Inst::Iretq => {
+            let rsp = read_reg_concrete_exec(&s.regs, 4u8, Width::W64, true);
+            if rsp > u64::MAX - 39u64 {
+                return None;
+            }
+            let new_rip = match read_mem_concrete_exec(s, rsp, Width::W64) {
+                Some(v) => v,
+                None => return None,
+            };
+            let new_cs = match read_mem_concrete_exec(s, rsp + 8, Width::W64) {
+                Some(v) => v,
+                None => return None,
+            };
+            let new_rflags = match read_mem_concrete_exec(s, rsp + 16, Width::W64) {
+                Some(v) => v,
+                None => return None,
+            };
+            let new_rsp = match read_mem_concrete_exec(s, rsp + 24, Width::W64) {
+                Some(v) => v,
+                None => return None,
+            };
+            let new_ss = match read_mem_concrete_exec(s, rsp + 32, Width::W64) {
+                Some(v) => v,
+                None => return None,
+            };
+            if new_cs != KERNEL_CS_SEL || new_ss != KERNEL_SS_SEL {
+                return None;
+            }
+            let (next_flags, next_if) = unpack_rflags_exec(new_rflags);
+            write_reg_concrete_exec(&mut s.regs, 4u8, Width::W64, true, new_rsp);
+            s.flags = next_flags;
+            s.if_flag = next_if;
+            s.rip = new_rip;
+            Some(SpecObs { mem_read: Some((rsp, 40u8)), ..obs_base_exec(curr_rip, new_rip) })
+        }
+        _ => None,
+    }
+}
+
+/// Verus-verified concrete `x86_64` single-instruction executor proving exact
+/// equivalence with [`eval_inst_ext_spec`] across ALL scalar, BMI2/ADX, atomic RMW,
+/// port I/O, hardware RNG, `CPUID`/`RDTSC`, interrupt/control, and trap opcodes.
+///
+/// `X86Inst::Simd(_)` is excluded (use the SIMD differential harness).
+#[verifier::rlimit(30)]
+pub fn eval_inst_ext_exec<'a>(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInputExec,
+    s: &mut ConcreteExecState<'a>,
+) -> (obs: Option<SpecObs>)
+    requires
+        old(s).wf(),
+        !matches!(inst, X86Inst::Simd(_)),
+        matches!(inst, X86Inst::Rdrand { .. } | X86Inst::Rdseed { .. })
+            ==> old(s).rng_pos < old(s).rng_tape@.len(),
+    ensures
+        final(s).wf(),
+        match obs {
+            Some(o) =>
+                eval_inst_ext_spec(inst, inst_len, ext.spec_view(), old(s).spec_view())
+                    == Some((final(s).spec_view(), o)),
+            None =>
+                eval_inst_ext_spec(inst, inst_len, ext.spec_view(), old(s).spec_view()).is_none()
+                && final(s).spec_view() == old(s).spec_view(),
+        },
+{
+    proof {
+        reveal(eval_inst_ext_spec);
+        reveal(eval_inst_raw_spec);
+    }
+    let raw = match inst {
+        X86Inst::Nop | X86Inst::Lfence | X86Inst::Cld | X86Inst::Std | X86Inst::Cli | X86Inst::Sti
+        | X86Inst::Mov { .. } | X86Inst::Movzx { .. } =>
+            eval_mov_basic_exec(inst, inst_len, s),
+        X86Inst::Movsx { .. } | X86Inst::Cdqe { .. } | X86Inst::Cqo { .. } | X86Inst::Lea { .. } =>
+            eval_sext_lea_exec(inst, inst_len, s),
+        X86Inst::AluBin { .. } =>
+            eval_alu_bin_exec(inst, inst_len, ext, s),
+        X86Inst::AluUnary { .. } =>
+            eval_alu_unary_exec(inst, inst_len, s),
+        X86Inst::Shift { .. } =>
+            eval_shift_exec(inst, inst_len, ext, s),
+        X86Inst::DoubleShift { .. } | X86Inst::BitTest { .. } =>
+            eval_dshift_bt_exec(inst, inst_len, ext, s),
+        X86Inst::Mul { .. } | X86Inst::Div { .. } =>
+            eval_mul_div_exec(inst, inst_len, ext, s),
+        X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. } =>
+            eval_bmi2_adx_exec(inst, inst_len, s),
+        X86Inst::Bswap { .. } | X86Inst::Setcc { .. } | X86Inst::Cmovcc { .. } =>
+            eval_misc_cond_exec(inst, inst_len, s),
+        X86Inst::Push { .. } | X86Inst::Pop { .. } | X86Inst::Leave
+        | X86Inst::Jmp { .. } | X86Inst::Jcc { .. } | X86Inst::Call { .. } | X86Inst::Ret =>
+            eval_stack_branch_exec(inst, inst_len, s),
+        X86Inst::RepMovs { .. } | X86Inst::RepStos { .. } =>
+            eval_rep_exec(inst, inst_len, s),
+        X86Inst::PortIn { .. } | X86Inst::PortOut { .. } =>
+            eval_port_io_exec(inst, inst_len, ext, s),
+        X86Inst::Rdrand { .. } | X86Inst::Rdseed { .. } =>
+            eval_hw_rng_exec(inst, inst_len, ext, s),
+        X86Inst::Xchg { .. } | X86Inst::Xadd { .. } | X86Inst::Cmpxchg { .. } =>
+            eval_rmw_exec(inst, inst_len, s),
+        X86Inst::Cpuid | X86Inst::Rdtsc =>
+            eval_cpuid_rdtsc_exec(inst, inst_len, ext, s),
+        X86Inst::Hlt | X86Inst::Iretq =>
+            eval_hlt_iret_exec(inst, inst_len, ext, s),
+        X86Inst::Ud2 | X86Inst::Simd(_) => None,
+    };
+    match raw {
+        Some(obs) => {
+            proof {
+                lemma_raw_obs_no_sink(inst, inst_len, ext.spec_view(), old(s).spec_view(), s.spec_view(), obs);
+                lemma_attach_sink_false_map(s.spec_view().mem, obs);
+            }
+            Some(obs)
+        }
+        None => None,
+    }
+}
 
 } // verus!

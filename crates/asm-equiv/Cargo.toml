@@ -1,0 +1,18 @@
+[package]
+name = "uws-asm-equiv"
+version = "0.1.0"
+description = "Verus-verified machine-code functional equivalence proofs for uws global_asm! crypto kernels over uws-x86-ct."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vstd.workspace = true
+uws-x86-ct.workspace = true
+uws-tls.workspace = true
+
+[package.metadata.verus]
+verify = true
+
+[lints]
+workspace = true

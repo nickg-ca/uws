@@ -1565,8 +1565,6 @@ fn step_sym_cmpxchg(
             write_reg_abs_exec(&mut regs_eq, r, width, has_rex, aw_s, Ghost(nodes@.len() as int));
             let mut regs_ne = core.regs;
             write_reg_abs_exec(&mut regs_ne, 0, width, true, aw_d, Ghost(nodes@.len() as int));
-            let ghost regs_ne_acc = regs_ne@;
-            write_reg_abs_exec(&mut regs_ne, r, width, has_rex, aw_d, Ghost(nodes@.len() as int));
             core.regs = merge_abs_regs_exec(&regs_eq, &regs_ne, Ghost(nodes@.len() as int));
             core.flags = sf_out;
             core.rip = fallthrough;
@@ -1617,12 +1615,6 @@ fn step_sym_cmpxchg(
                     );
                     lemma_write_reg_rel_subsumes(
                         rel_pre.regs, rel_pre.regs, 0u8, width, true,
-                        spec_instantiate_word(nodes@, aw_d, env), sw_d_ex,
-                    );
-                    let inst_ne_acc_regs = spec_instantiate_regs(nodes@, regs_ne_acc, env);
-                    let rel_ne_acc_regs = spec_write_reg_rel(rel_pre.regs, 0u8, width, true, sw_d_ex);
-                    lemma_write_reg_rel_subsumes(
-                        inst_ne_acc_regs, rel_ne_acc_regs, r, width, has_rex,
                         spec_instantiate_word(nodes@, aw_d, env), sw_d_ex,
                     );
                     let inst_post_regs = spec_instantiate_regs(nodes@, post_core.regs@, env);

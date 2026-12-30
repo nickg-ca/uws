@@ -730,7 +730,7 @@ proof fn lemma_eval_hlt_iret_mem_perms(
 }
 
 #[verifier::spinoff_prover]
-#[verifier::rlimit(120)]
+#[verifier::rlimit(200)]
 proof fn lemma_eval_mov_alu_mem_perms(
     inst: X86Inst,
     inst_len: u64,
@@ -769,7 +769,6 @@ proof fn lemma_eval_mov_alu_mem_perms(
         }),
 {
     reveal(eval_inst_ext_spec);
-    reveal(eval_inst_raw_spec);
     reveal(spec_write_loc_concrete);
     reveal(spec_read_mem_concrete);
     reveal(spec_write_mem_concrete);
@@ -777,15 +776,18 @@ proof fn lemma_eval_mov_alu_mem_perms(
     match inst {
         X86Inst::Nop | X86Inst::Lfence | X86Inst::Cld | X86Inst::Std | X86Inst::Cli | X86Inst::Sti
         | X86Inst::Mov { .. } | X86Inst::Movzx { .. } => {
+            reveal(eval_inst_raw_spec);
             reveal(eval_mov_basic_spec);
         }
         X86Inst::Movsx { .. } | X86Inst::Cdqe { .. } | X86Inst::Cqo { .. } | X86Inst::Lea { .. } => {
+            reveal(eval_inst_raw_spec);
             reveal(eval_sext_lea_spec);
         }
         X86Inst::AluBin { .. } => {
             reveal(eval_alu_bin_spec);
         }
         X86Inst::AluUnary { .. } => {
+            reveal(eval_inst_raw_spec);
             reveal(eval_alu_unary_spec);
         }
         _ => {}

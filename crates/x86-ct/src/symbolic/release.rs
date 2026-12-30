@@ -7456,19 +7456,19 @@ proof fn lemma_eval_non_simd_preserves_ymm_len(
             };
         }
         X86Inst::AluBin { .. } => {
-            assert(eval_alu_bin_spec(inst, inst_len, s).unwrap().0.ymm == s.ymm) by {
+            assert(eval_alu_bin_spec(inst, inst_len, ext, s).unwrap().0.ymm == s.ymm) by {
                 reveal(eval_alu_bin_spec);
                 reveal(spec_write_loc_concrete);
             };
         }
         X86Inst::BitTest { .. } => {
-            assert(eval_dshift_bt_spec(inst, inst_len, s).unwrap().0.ymm == s.ymm) by {
+            assert(eval_dshift_bt_spec(inst, inst_len, ext, s).unwrap().0.ymm == s.ymm) by {
                 reveal(eval_dshift_bt_spec);
                 reveal(spec_write_loc_concrete);
             };
         }
         X86Inst::Mul { .. } => {
-            assert(eval_mul_div_spec(inst, inst_len, s).unwrap().0.ymm == s.ymm) by {
+            assert(eval_mul_div_spec(inst, inst_len, ext, s).unwrap().0.ymm == s.ymm) by {
                 reveal(eval_mul_div_spec);
             };
         }

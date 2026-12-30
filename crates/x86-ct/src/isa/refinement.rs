@@ -255,6 +255,7 @@ proof fn lemma_step_sext_lea_refines(
 proof fn lemma_step_alu_bin_refines(
     inst: X86Inst,
     inst_len: u64,
+    ext: ExtStepInput,
     rel_pre: SpecRelState,
     rel_post: SpecRelState,
     env: Seq<u8>,
@@ -265,9 +266,9 @@ proof fn lemma_step_alu_bin_refines(
         spec_step_inst_ct(inst, inst_len, rel_pre) == Some(rel_post),
         matches!(inst, X86Inst::AluBin { .. }),
     ensures
-        eval_inst_spec(inst, inst_len, s).is_some(),
-        eval_inst_spec(inst, inst_len, s).unwrap().1 == spec_step_obs_ct(inst, inst_len, rel_pre),
-        rel_matches(rel_post, env, eval_inst_spec(inst, inst_len, s).unwrap().0),
+        eval_inst_ext_spec(inst, inst_len, ext, s).is_some(),
+        eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().1 == spec_step_obs_ct(inst, inst_len, rel_pre),
+        rel_matches(rel_post, env, eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().0),
 {
     reveal(eval_inst_ext_spec);
     reveal(eval_inst_raw_spec);
@@ -286,7 +287,9 @@ proof fn lemma_step_alu_bin_refines(
         let (sw_b, _) = spec_read_operand_ct(rel_pre, src_op, width, has_rex, fallthrough).unwrap();
         let va = spec_read_loc_concrete(s, loc, width, has_rex).unwrap();
         let (vb, _) = spec_read_operand_concrete(s, src_op, width, has_rex, fallthrough).unwrap();
-        let (res, f_out) = spec_compute_alu(bin_op, width, va, vb, s.flags.cf, s.flags.df);
+        let (res, f_raw) = spec_compute_alu(bin_op, width, va, vb, s.flags.cf, s.flags.df);
+        let is_logic = bin_op == AluOp::And || bin_op == AluOp::Or || bin_op == AluOp::Xor || bin_op == AluOp::Test;
+        let f_out = if is_logic { ArchFlags { af: ext.undef_flags.af, ..f_raw } } else { f_raw };
         let is_cmp_test = bin_op == AluOp::Cmp || bin_op == AluOp::Test;
         let self_clear = (bin_op == AluOp::Xor || bin_op == AluOp::Sub || bin_op == AluOp::Cmp)
             && match (dst, src_op) {
@@ -309,15 +312,16 @@ proof fn lemma_step_alu_bin_refines(
                 lemma_write_loc_sound(rel_pre, env, s, loc, width, has_rex, spec_word_from_public(0u64), res, rf, f_out, fallthrough, rel_post);
             }
         } else {
-            lemma_step_alu_bin_non_self_refines(inst, inst_len, rel_pre, rel_post, env, s, loc, sw_a, sw_b, va, vb);
+            lemma_step_alu_bin_non_self_refines(inst, inst_len, ext, rel_pre, rel_post, env, s, loc, sw_a, sw_b, va, vb);
         }
     }
 }
 
-#[verifier::rlimit(20)]
+#[verifier::rlimit(40)]
 proof fn lemma_step_alu_bin_non_self_refines(
     inst: X86Inst,
     inst_len: u64,
+    ext: ExtStepInput,
     rel_pre: SpecRelState,
     rel_post: SpecRelState,
     env: Seq<u8>,
@@ -362,9 +366,9 @@ proof fn lemma_step_alu_bin_non_self_refines(
             }
         }),
     ensures
-        eval_inst_spec(inst, inst_len, s).is_some(),
-        eval_inst_spec(inst, inst_len, s).unwrap().1 == spec_step_obs_ct(inst, inst_len, rel_pre),
-        rel_matches(rel_post, env, eval_inst_spec(inst, inst_len, s).unwrap().0),
+        eval_inst_ext_spec(inst, inst_len, ext, s).is_some(),
+        eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().1 == spec_step_obs_ct(inst, inst_len, rel_pre),
+        rel_matches(rel_post, env, eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().0),
 {
     reveal(eval_inst_ext_spec);
     reveal(eval_inst_raw_spec);
@@ -376,7 +380,9 @@ proof fn lemma_step_alu_bin_non_self_refines(
     reveal(spec_step_alu_bin_obs_ct);
     let fallthrough = rel_pre.rip.wrapping_add(inst_len);
     if let X86Inst::AluBin { bin_op, width, has_rex, .. } = inst {
-        let (res, f_out) = spec_compute_alu(bin_op, width, va, vb, s.flags.cf, s.flags.df);
+        let (res, f_raw) = spec_compute_alu(bin_op, width, va, vb, s.flags.cf, s.flags.df);
+        let is_logic = bin_op == AluOp::And || bin_op == AluOp::Or || bin_op == AluOp::Xor || bin_op == AluOp::Test;
+        let f_out = if is_logic { ArchFlags { af: ext.undef_flags.af, ..f_raw } } else { f_raw };
         let is_cmp_test = bin_op == AluOp::Cmp || bin_op == AluOp::Test;
         let need_cf = bin_op == AluOp::Adc || bin_op == AluOp::Sbb;
         let cf_pub: Option<bool> = if need_cf {
@@ -390,7 +396,6 @@ proof fn lemma_step_alu_bin_non_self_refines(
                 if need_cf { assert(s.flags.cf == cf_b); }
                 lemma_compute_alu_props(bin_op, width, pva, pvb, s.flags.cf, cf_b, s.flags.df, false);
                 let (pres, pf_out) = spec_compute_alu(bin_op, width, pva, pvb, cf_b, false);
-                let is_logic = bin_op == AluOp::And || bin_op == AluOp::Or || bin_op == AluOp::Xor || bin_op == AluOp::Test;
                 let rf = RelFlags {
                     cf: SecBit::Public(pf_out.cf),
                     pf: SecBit::Public(pf_out.pf),
@@ -517,6 +522,7 @@ proof fn lemma_step_shift_zero_refines(
     count: ShiftCount,
     raw_c: u8,
     inst_len: u64,
+    ext: ExtStepInput,
     rel_pre: SpecRelState,
     rel_post: SpecRelState,
     env: Seq<u8>,
@@ -532,13 +538,12 @@ proof fn lemma_step_shift_zero_refines(
         },
         (raw_c & spec_shift_mask(width)) == 0u8,
     ensures
-        eval_inst_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, s).is_some(),
-        eval_inst_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, s).unwrap().1
+        eval_inst_ext_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, ext, s).is_some(),
+        eval_inst_ext_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, ext, s).unwrap().1
             == spec_step_obs_ct(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, rel_pre),
-        rel_matches(rel_post, env, eval_inst_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, s).unwrap().0),
+        rel_matches(rel_post, env, eval_inst_ext_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, ext, s).unwrap().0),
 {
     reveal(eval_inst_ext_spec);
-    reveal(eval_inst_raw_spec);
     reveal(spec_step_inst_ct);
     reveal(spec_step_obs_ct);
     reveal(spec_step_obs_raw_ct);
@@ -556,7 +561,8 @@ proof fn lemma_step_shift_zero_refines(
     lemma_write_loc_sound(rel_pre, env, s, loc, width, has_rex, sw_a, res, rel_pre.flags, f_out, fallthrough, rel_post);
 }
 
-#[verifier::rlimit(20)]
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
 proof fn lemma_step_shift_nonzero_rot_refines(
     sh_op: ShiftOp,
     width: Width,
@@ -565,6 +571,7 @@ proof fn lemma_step_shift_nonzero_rot_refines(
     count: ShiftCount,
     raw_c: u8,
     inst_len: u64,
+    ext: ExtStepInput,
     rel_pre: SpecRelState,
     rel_post: SpecRelState,
     env: Seq<u8>,
@@ -581,13 +588,12 @@ proof fn lemma_step_shift_nonzero_rot_refines(
         },
         (raw_c & spec_shift_mask(width)) != 0u8,
     ensures
-        eval_inst_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, s).is_some(),
-        eval_inst_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, s).unwrap().1
+        eval_inst_ext_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, ext, s).is_some(),
+        eval_inst_ext_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, ext, s).unwrap().1
             == spec_step_obs_ct(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, rel_pre),
-        rel_matches(rel_post, env, eval_inst_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, s).unwrap().0),
+        rel_matches(rel_post, env, eval_inst_ext_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, ext, s).unwrap().0),
 {
     reveal(eval_inst_ext_spec);
-    reveal(eval_inst_raw_spec);
     reveal(spec_step_inst_ct);
     reveal(spec_step_obs_ct);
     reveal(spec_step_obs_raw_ct);
@@ -599,13 +605,17 @@ proof fn lemma_step_shift_nonzero_rot_refines(
     let (loc, _) = spec_resolve_rm_ct(rel_pre, dst, width, fallthrough).unwrap();
     let sw_a = spec_read_loc_ct(rel_pre, loc, width, has_rex).unwrap();
     let va = spec_read_loc_concrete(s, loc, width, has_rex).unwrap();
-    let (res, f_out) = spec_compute_shift(sh_op, width, va, raw_c, s.flags);
+    let cnt = (raw_c & spec_shift_mask(width)) as u64;
+    let (res, f_raw) = spec_compute_shift(sh_op, width, va, raw_c, s.flags);
+    let f_out = ArchFlags {
+        of: if cnt > 1u64 { ext.undef_flags.of } else { f_raw.of },
+        ..f_raw
+    };
     let dummy_f = ArchFlags { cf: false, pf: false, af: false, zf: false, sf: false, of: false, df: false };
     lemma_compute_shift_props(sh_op, width, va, raw_c, s.flags, dummy_f);
     match spec_word_to_public(sw_a, width) {
         Some(pva) => {
             assert(va == pva);
-            let cnt = (raw_c & spec_shift_mask(width)) as u64;
             let bits = spec_width_bits(width);
             let (pres, pf_out) = spec_compute_shift(sh_op, width, pva, raw_c, dummy_f);
             let rf = RelFlags {
@@ -631,6 +641,7 @@ proof fn lemma_step_shift_nonzero_lin_refines(
     count: ShiftCount,
     raw_c: u8,
     inst_len: u64,
+    ext: ExtStepInput,
     rel_pre: SpecRelState,
     rel_post: SpecRelState,
     env: Seq<u8>,
@@ -647,13 +658,12 @@ proof fn lemma_step_shift_nonzero_lin_refines(
         },
         (raw_c & spec_shift_mask(width)) != 0u8,
     ensures
-        eval_inst_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, s).is_some(),
-        eval_inst_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, s).unwrap().1
+        eval_inst_ext_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, ext, s).is_some(),
+        eval_inst_ext_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, ext, s).unwrap().1
             == spec_step_obs_ct(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, rel_pre),
-        rel_matches(rel_post, env, eval_inst_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, s).unwrap().0),
+        rel_matches(rel_post, env, eval_inst_ext_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, ext, s).unwrap().0),
 {
     reveal(eval_inst_ext_spec);
-    reveal(eval_inst_raw_spec);
     reveal(spec_step_inst_ct);
     reveal(spec_step_obs_ct);
     reveal(spec_step_obs_raw_ct);
@@ -665,14 +675,20 @@ proof fn lemma_step_shift_nonzero_lin_refines(
     let (loc, _) = spec_resolve_rm_ct(rel_pre, dst, width, fallthrough).unwrap();
     let sw_a = spec_read_loc_ct(rel_pre, loc, width, has_rex).unwrap();
     let va = spec_read_loc_concrete(s, loc, width, has_rex).unwrap();
-    let (res, f_out) = spec_compute_shift(sh_op, width, va, raw_c, s.flags);
+    let cnt = (raw_c & spec_shift_mask(width)) as u64;
+    let bits = spec_width_bits(width);
+    let (res, f_raw) = spec_compute_shift(sh_op, width, va, raw_c, s.flags);
+    let f_out = ArchFlags {
+        cf: if cnt > bits { ext.undef_flags.cf } else { f_raw.cf },
+        af: ext.undef_flags.af,
+        of: if cnt > 1u64 { ext.undef_flags.of } else { f_raw.of },
+        ..f_raw
+    };
     let dummy_f = ArchFlags { cf: false, pf: false, af: false, zf: false, sf: false, of: false, df: false };
     lemma_compute_shift_props(sh_op, width, va, raw_c, s.flags, dummy_f);
     match spec_word_to_public(sw_a, width) {
         Some(pva) => {
             assert(va == pva);
-            let cnt = (raw_c & spec_shift_mask(width)) as u64;
-            let bits = spec_width_bits(width);
             let (pres, pf_out) = spec_compute_shift(sh_op, width, pva, raw_c, dummy_f);
             let rf = if cnt >= bits {
                 spec_flags_taint_arith(rel_pre.flags.df)
@@ -704,6 +720,7 @@ proof fn lemma_step_shift_nonzero_refines(
     count: ShiftCount,
     raw_c: u8,
     inst_len: u64,
+    ext: ExtStepInput,
     rel_pre: SpecRelState,
     rel_post: SpecRelState,
     env: Seq<u8>,
@@ -719,21 +736,22 @@ proof fn lemma_step_shift_nonzero_refines(
         },
         (raw_c & spec_shift_mask(width)) != 0u8,
     ensures
-        eval_inst_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, s).is_some(),
-        eval_inst_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, s).unwrap().1
+        eval_inst_ext_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, ext, s).is_some(),
+        eval_inst_ext_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, ext, s).unwrap().1
             == spec_step_obs_ct(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, rel_pre),
-        rel_matches(rel_post, env, eval_inst_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, s).unwrap().0),
+        rel_matches(rel_post, env, eval_inst_ext_spec(X86Inst::Shift { sh_op, width, has_rex, dst, count }, inst_len, ext, s).unwrap().0),
 {
     if matches!(sh_op, ShiftOp::Rol | ShiftOp::Ror) {
-        lemma_step_shift_nonzero_rot_refines(sh_op, width, has_rex, dst, count, raw_c, inst_len, rel_pre, rel_post, env, s);
+        lemma_step_shift_nonzero_rot_refines(sh_op, width, has_rex, dst, count, raw_c, inst_len, ext, rel_pre, rel_post, env, s);
     } else {
-        lemma_step_shift_nonzero_lin_refines(sh_op, width, has_rex, dst, count, raw_c, inst_len, rel_pre, rel_post, env, s);
+        lemma_step_shift_nonzero_lin_refines(sh_op, width, has_rex, dst, count, raw_c, inst_len, ext, rel_pre, rel_post, env, s);
     }
 }
 
 proof fn lemma_step_shift_refines(
     inst: X86Inst,
     inst_len: u64,
+    ext: ExtStepInput,
     rel_pre: SpecRelState,
     rel_post: SpecRelState,
     env: Seq<u8>,
@@ -744,9 +762,9 @@ proof fn lemma_step_shift_refines(
         spec_step_inst_ct(inst, inst_len, rel_pre) == Some(rel_post),
         matches!(inst, X86Inst::Shift { .. }),
     ensures
-        eval_inst_spec(inst, inst_len, s).is_some(),
-        eval_inst_spec(inst, inst_len, s).unwrap().1 == spec_step_obs_ct(inst, inst_len, rel_pre),
-        rel_matches(rel_post, env, eval_inst_spec(inst, inst_len, s).unwrap().0),
+        eval_inst_ext_spec(inst, inst_len, ext, s).is_some(),
+        eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().1 == spec_step_obs_ct(inst, inst_len, rel_pre),
+        rel_matches(rel_post, env, eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().0),
 {
     reveal(spec_step_inst_ct);
     if let X86Inst::Shift { sh_op, width, has_rex, dst, count } = inst {
@@ -762,9 +780,9 @@ proof fn lemma_step_shift_refines(
             },
         };
         if (raw_c & spec_shift_mask(width)) == 0u8 {
-            lemma_step_shift_zero_refines(sh_op, width, has_rex, dst, count, raw_c, inst_len, rel_pre, rel_post, env, s);
+            lemma_step_shift_zero_refines(sh_op, width, has_rex, dst, count, raw_c, inst_len, ext, rel_pre, rel_post, env, s);
         } else {
-            lemma_step_shift_nonzero_refines(sh_op, width, has_rex, dst, count, raw_c, inst_len, rel_pre, rel_post, env, s);
+            lemma_step_shift_nonzero_refines(sh_op, width, has_rex, dst, count, raw_c, inst_len, ext, rel_pre, rel_post, env, s);
         }
     }
 }
@@ -778,6 +796,7 @@ proof fn lemma_step_dshift_noop_refines(
     count: ShiftCount,
     raw_c: u8,
     inst_len: u64,
+    ext: ExtStepInput,
     rel_pre: SpecRelState,
     rel_post: SpecRelState,
     env: Seq<u8>,
@@ -793,10 +812,10 @@ proof fn lemma_step_dshift_noop_refines(
         },
         ((raw_c & spec_shift_mask(width)) as u64) == 0u64 || ((raw_c & spec_shift_mask(width)) as u64) > spec_width_bits(width),
     ensures
-        eval_inst_spec(X86Inst::DoubleShift { left, width, dst, src_reg, count }, inst_len, s).is_some(),
-        eval_inst_spec(X86Inst::DoubleShift { left, width, dst, src_reg, count }, inst_len, s).unwrap().1
+        eval_inst_ext_spec(X86Inst::DoubleShift { left, width, dst, src_reg, count }, inst_len, ext, s).is_some(),
+        eval_inst_ext_spec(X86Inst::DoubleShift { left, width, dst, src_reg, count }, inst_len, ext, s).unwrap().1
             == spec_step_obs_ct(X86Inst::DoubleShift { left, width, dst, src_reg, count }, inst_len, rel_pre),
-        rel_matches(rel_post, env, eval_inst_spec(X86Inst::DoubleShift { left, width, dst, src_reg, count }, inst_len, s).unwrap().0),
+        rel_matches(rel_post, env, eval_inst_ext_spec(X86Inst::DoubleShift { left, width, dst, src_reg, count }, inst_len, ext, s).unwrap().0),
 {
     reveal(eval_inst_ext_spec);
     reveal(eval_inst_raw_spec);
@@ -812,13 +831,23 @@ proof fn lemma_step_dshift_noop_refines(
     let sw_d = spec_read_loc_ct(rel_pre, loc, width, true).unwrap();
     let vd = spec_read_loc_concrete(s, loc, width, true).unwrap();
     let vs = spec_read_reg_concrete(s.regs, src_reg, width, true);
-    let (res, f_out) = spec_compute_double_shift(left, width, vd, vs, raw_c, s.flags);
-    lemma_compute_double_shift_props(left, width, vd, vs, raw_c, s.flags, s.flags);
-    lemma_masked_word_matches(sw_d, env, vd, width);
     let cnt = (raw_c & spec_shift_mask(width)) as u64;
     if cnt == 0u64 {
+        let (res, f_out) = spec_compute_double_shift(left, width, vd, vs, raw_c, s.flags);
+        lemma_compute_double_shift_props(left, width, vd, vs, raw_c, s.flags, s.flags);
+        lemma_masked_word_matches(sw_d, env, vd, width);
         lemma_write_loc_sound(rel_pre, env, s, loc, width, true, sw_d, res, rel_pre.flags, f_out, fallthrough, rel_post);
     } else {
+        let res = ext.undef_val & spec_width_mask(width);
+        let f_out = ArchFlags {
+            cf: ext.undef_flags.cf,
+            pf: ext.undef_flags.pf,
+            af: ext.undef_flags.af,
+            zf: ext.undef_flags.zf,
+            sf: ext.undef_flags.sf,
+            of: ext.undef_flags.of,
+            df: s.flags.df,
+        };
         lemma_write_loc_sound(rel_pre, env, s, loc, width, true, spec_word_secret(), res, spec_flags_taint_arith(rel_pre.flags.df), f_out, fallthrough, rel_post);
     }
 }
@@ -832,6 +861,7 @@ proof fn lemma_step_dshift_active_refines(
     count: ShiftCount,
     raw_c: u8,
     inst_len: u64,
+    ext: ExtStepInput,
     rel_pre: SpecRelState,
     rel_post: SpecRelState,
     env: Seq<u8>,
@@ -847,10 +877,10 @@ proof fn lemma_step_dshift_active_refines(
         },
         ((raw_c & spec_shift_mask(width)) as u64) != 0u64 && ((raw_c & spec_shift_mask(width)) as u64) <= spec_width_bits(width),
     ensures
-        eval_inst_spec(X86Inst::DoubleShift { left, width, dst, src_reg, count }, inst_len, s).is_some(),
-        eval_inst_spec(X86Inst::DoubleShift { left, width, dst, src_reg, count }, inst_len, s).unwrap().1
+        eval_inst_ext_spec(X86Inst::DoubleShift { left, width, dst, src_reg, count }, inst_len, ext, s).is_some(),
+        eval_inst_ext_spec(X86Inst::DoubleShift { left, width, dst, src_reg, count }, inst_len, ext, s).unwrap().1
             == spec_step_obs_ct(X86Inst::DoubleShift { left, width, dst, src_reg, count }, inst_len, rel_pre),
-        rel_matches(rel_post, env, eval_inst_spec(X86Inst::DoubleShift { left, width, dst, src_reg, count }, inst_len, s).unwrap().0),
+        rel_matches(rel_post, env, eval_inst_ext_spec(X86Inst::DoubleShift { left, width, dst, src_reg, count }, inst_len, ext, s).unwrap().0),
 {
     reveal(eval_inst_ext_spec);
     reveal(eval_inst_raw_spec);
@@ -868,13 +898,18 @@ proof fn lemma_step_dshift_active_refines(
     let sw_s = spec_read_reg_rel(rel_pre.regs, src_reg, width, true);
     let vd = spec_read_loc_concrete(s, loc, width, true).unwrap();
     let vs = spec_read_reg_concrete(s.regs, src_reg, width, true);
-    let (res, f_out) = spec_compute_double_shift(left, width, vd, vs, raw_c, s.flags);
+    let cnt = (raw_c & spec_shift_mask(width)) as u64;
+    let (res, f_raw) = spec_compute_double_shift(left, width, vd, vs, raw_c, s.flags);
+    let f_out = ArchFlags {
+        af: ext.undef_flags.af,
+        of: if cnt > 1u64 { ext.undef_flags.of } else { f_raw.of },
+        ..f_raw
+    };
     let dummy_f = ArchFlags { cf: false, pf: false, af: false, zf: false, sf: false, of: false, df: false };
     lemma_compute_double_shift_props(left, width, vd, vs, raw_c, s.flags, dummy_f);
     match (spec_word_to_public(sw_d, width), spec_word_to_public(sw_s, width)) {
         (Some(pvd), Some(pvs)) => {
             assert(vd == pvd && vs == pvs);
-            let cnt = (raw_c & spec_shift_mask(width)) as u64;
             let bits = spec_width_bits(width);
             let (pres, pf_out) = spec_compute_double_shift(left, width, pvd, pvs, raw_c, dummy_f);
             let rf = if cnt == bits {
@@ -906,6 +941,7 @@ proof fn lemma_step_bt_refines(
     base: RegOrMem,
     bit_off: Operand,
     inst_len: u64,
+    ext: ExtStepInput,
     rel_pre: SpecRelState,
     rel_post: SpecRelState,
     env: Seq<u8>,
@@ -915,10 +951,10 @@ proof fn lemma_step_bt_refines(
         rel_matches(rel_pre, env, s),
         spec_step_inst_ct(X86Inst::BitTest { set_bit, width, base, bit_off }, inst_len, rel_pre) == Some(rel_post),
     ensures
-        eval_inst_spec(X86Inst::BitTest { set_bit, width, base, bit_off }, inst_len, s).is_some(),
-        eval_inst_spec(X86Inst::BitTest { set_bit, width, base, bit_off }, inst_len, s).unwrap().1
+        eval_inst_ext_spec(X86Inst::BitTest { set_bit, width, base, bit_off }, inst_len, ext, s).is_some(),
+        eval_inst_ext_spec(X86Inst::BitTest { set_bit, width, base, bit_off }, inst_len, ext, s).unwrap().1
             == spec_step_obs_ct(X86Inst::BitTest { set_bit, width, base, bit_off }, inst_len, rel_pre),
-        rel_matches(rel_post, env, eval_inst_spec(X86Inst::BitTest { set_bit, width, base, bit_off }, inst_len, s).unwrap().0),
+        rel_matches(rel_post, env, eval_inst_ext_spec(X86Inst::BitTest { set_bit, width, base, bit_off }, inst_len, ext, s).unwrap().0),
 {
     reveal(eval_inst_ext_spec);
     reveal(eval_inst_raw_spec);
@@ -939,7 +975,15 @@ proof fn lemma_step_bt_refines(
     let bits = spec_width_bits(width);
     let bidx = vb & bits.wrapping_sub(1u64);
     let cf = ((va >> bidx) & 1u64) != 0u64;
-    let f_out = ArchFlags { cf, pf: false, af: false, zf: s.flags.zf, sf: false, of: false, df: s.flags.df };
+    let f_out = ArchFlags {
+        cf,
+        pf: ext.undef_flags.pf,
+        af: ext.undef_flags.af,
+        zf: s.flags.zf,
+        sf: ext.undef_flags.sf,
+        of: ext.undef_flags.of,
+        df: s.flags.df,
+    };
     let res = (va | (1u64 << bidx)) & spec_width_mask(width);
     match (spec_word_to_public(sw_a, width), spec_word_to_public(sw_b, width)) {
         (Some(pva), Some(pvb)) => {
@@ -967,6 +1011,7 @@ proof fn lemma_step_bt_refines(
 proof fn lemma_step_dshift_bt_refines(
     inst: X86Inst,
     inst_len: u64,
+    ext: ExtStepInput,
     rel_pre: SpecRelState,
     rel_post: SpecRelState,
     env: Seq<u8>,
@@ -977,9 +1022,9 @@ proof fn lemma_step_dshift_bt_refines(
         spec_step_inst_ct(inst, inst_len, rel_pre) == Some(rel_post),
         matches!(inst, X86Inst::DoubleShift { .. } | X86Inst::BitTest { .. }),
     ensures
-        eval_inst_spec(inst, inst_len, s).is_some(),
-        eval_inst_spec(inst, inst_len, s).unwrap().1 == spec_step_obs_ct(inst, inst_len, rel_pre),
-        rel_matches(rel_post, env, eval_inst_spec(inst, inst_len, s).unwrap().0),
+        eval_inst_ext_spec(inst, inst_len, ext, s).is_some(),
+        eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().1 == spec_step_obs_ct(inst, inst_len, rel_pre),
+        rel_matches(rel_post, env, eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().0),
 {
     reveal(spec_step_inst_ct);
     match inst {
@@ -997,13 +1042,13 @@ proof fn lemma_step_dshift_bt_refines(
             };
             let cnt = (raw_c & spec_shift_mask(width)) as u64;
             if cnt == 0u64 || cnt > spec_width_bits(width) {
-                lemma_step_dshift_noop_refines(left, width, dst, src_reg, count, raw_c, inst_len, rel_pre, rel_post, env, s);
+                lemma_step_dshift_noop_refines(left, width, dst, src_reg, count, raw_c, inst_len, ext, rel_pre, rel_post, env, s);
             } else {
-                lemma_step_dshift_active_refines(left, width, dst, src_reg, count, raw_c, inst_len, rel_pre, rel_post, env, s);
+                lemma_step_dshift_active_refines(left, width, dst, src_reg, count, raw_c, inst_len, ext, rel_pre, rel_post, env, s);
             }
         }
         X86Inst::BitTest { set_bit, width, base, bit_off } => {
-            lemma_step_bt_refines(set_bit, width, base, bit_off, inst_len, rel_pre, rel_post, env, s);
+            lemma_step_bt_refines(set_bit, width, base, bit_off, inst_len, ext, rel_pre, rel_post, env, s);
         }
         _ => {}
     }
@@ -1013,6 +1058,7 @@ proof fn lemma_step_dshift_bt_refines(
 proof fn lemma_step_mul_refines(
     inst: X86Inst,
     inst_len: u64,
+    ext: ExtStepInput,
     rel_pre: SpecRelState,
     rel_post: SpecRelState,
     env: Seq<u8>,
@@ -1023,9 +1069,9 @@ proof fn lemma_step_mul_refines(
         spec_step_inst_ct(inst, inst_len, rel_pre) == Some(rel_post),
         matches!(inst, X86Inst::Mul { .. }),
     ensures
-        eval_inst_spec(inst, inst_len, s).is_some(),
-        eval_inst_spec(inst, inst_len, s).unwrap().1 == spec_step_obs_ct(inst, inst_len, rel_pre),
-        rel_matches(rel_post, env, eval_inst_spec(inst, inst_len, s).unwrap().0),
+        eval_inst_ext_spec(inst, inst_len, ext, s).is_some(),
+        eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().1 == spec_step_obs_ct(inst, inst_len, rel_pre),
+        rel_matches(rel_post, env, eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().0),
 {
     reveal(eval_inst_ext_spec);
     reveal(eval_inst_raw_spec);
@@ -1566,6 +1612,7 @@ proof fn lemma_eval_perm_frame_simd(
 proof fn lemma_step_div_refines(
     inst: X86Inst,
     inst_len: u64,
+    ext: ExtStepInput,
     rel_pre: SpecRelState,
     rel_post: SpecRelState,
     env: Seq<u8>,
@@ -1576,9 +1623,9 @@ proof fn lemma_step_div_refines(
         spec_step_inst_ct(inst, inst_len, rel_pre) == Some(rel_post),
         matches!(inst, X86Inst::Div { .. }),
     ensures
-        eval_inst_spec(inst, inst_len, s).is_some(),
-        eval_inst_spec(inst, inst_len, s).unwrap().1 == spec_step_obs_ct(inst, inst_len, rel_pre),
-        rel_matches(rel_post, env, eval_inst_spec(inst, inst_len, s).unwrap().0),
+        eval_inst_ext_spec(inst, inst_len, ext, s).is_some(),
+        eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().1 == spec_step_obs_ct(inst, inst_len, rel_pre),
+        rel_matches(rel_post, env, eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().0),
 {
     reveal(eval_inst_ext_spec);
     reveal(eval_inst_raw_spec);
@@ -2283,16 +2330,11 @@ proof fn lemma_step_cmpxchg_refines(
                 lemma_write_loc_sound(rel_acc, env, s_acc, loc, width, has_rex, sw_w, wval, rf, f_out, fallthrough, rel_post);
             }
             DstLoc::RegLoc(_) => {
-                if !eq {
+                if eq {
+                    lemma_write_loc_sound(rel_pre, env, s, loc, width, has_rex, sw_s, vs, rf, f_out, fallthrough, rel_post);
+                } else {
                     lemma_write_reg_rel_sound(rel_pre.regs, env, s.regs, 0u8, width, true, sw_d, vd);
                 }
-                let regs_acc_rel = if eq { rel_pre.regs } else { spec_write_reg_rel(rel_pre.regs, 0u8, width, true, sw_d) };
-                let regs_acc_con = if eq { s.regs } else { spec_write_reg_concrete(s.regs, 0u8, width, true, vd) };
-                let rel_acc = SpecRelState { regs: regs_acc_rel, ..rel_pre };
-                let s_acc = SpecConcreteState { regs: regs_acc_con, ..s };
-                let sw_w = if eq { sw_s } else { sw_d };
-                let wval = if eq { vs } else { vd };
-                lemma_write_loc_sound(rel_acc, env, s_acc, loc, width, has_rex, sw_w, wval, rf, f_out, fallthrough, rel_post);
             }
         }
     }
@@ -2956,22 +2998,22 @@ pub proof fn lemma_step_single_refinement(
             lemma_step_sext_lea_refines(inst, inst_len, rel_pre, rel_post, env, s);
         }
         X86Inst::AluBin { .. } => {
-            lemma_step_alu_bin_refines(inst, inst_len, rel_pre, rel_post, env, s);
+            lemma_step_alu_bin_refines(inst, inst_len, spec_default_ext_input(), rel_pre, rel_post, env, s);
         }
         X86Inst::AluUnary { .. } => {
             lemma_step_alu_unary_refines(inst, inst_len, rel_pre, rel_post, env, s);
         }
         X86Inst::Shift { .. } => {
-            lemma_step_shift_refines(inst, inst_len, rel_pre, rel_post, env, s);
+            lemma_step_shift_refines(inst, inst_len, spec_default_ext_input(), rel_pre, rel_post, env, s);
         }
         X86Inst::DoubleShift { .. } | X86Inst::BitTest { .. } => {
-            lemma_step_dshift_bt_refines(inst, inst_len, rel_pre, rel_post, env, s);
+            lemma_step_dshift_bt_refines(inst, inst_len, spec_default_ext_input(), rel_pre, rel_post, env, s);
         }
         X86Inst::Mul { .. } => {
-            lemma_step_mul_refines(inst, inst_len, rel_pre, rel_post, env, s);
+            lemma_step_mul_refines(inst, inst_len, spec_default_ext_input(), rel_pre, rel_post, env, s);
         }
         X86Inst::Div { .. } => {
-            lemma_step_div_refines(inst, inst_len, rel_pre, rel_post, env, s);
+            lemma_step_div_refines(inst, inst_len, spec_default_ext_input(), rel_pre, rel_post, env, s);
         }
         X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. } => {
             lemma_step_bmi2_adx_refines(inst, inst_len, rel_pre, rel_post, env, s);
@@ -3035,23 +3077,42 @@ pub proof fn lemma_step_ext_single_refinement(
         eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().1 == spec_step_obs_ct(inst, inst_len, rel_pre),
         rel_matches(rel_post, env, eval_inst_ext_spec(inst, inst_len, ext, s).unwrap().0),
 {
-    reveal(eval_inst_ext_spec);
-    if let X86Inst::PortOut { .. } = inst {
-        reveal(eval_inst_raw_spec);
-        reveal(eval_port_io_spec);
+    match inst {
+        X86Inst::AluBin { .. } => {
+            lemma_step_alu_bin_refines(inst, inst_len, ext, rel_pre, rel_post, env, s);
+        }
+        X86Inst::Shift { .. } => {
+            lemma_step_shift_refines(inst, inst_len, ext, rel_pre, rel_post, env, s);
+        }
+        X86Inst::DoubleShift { .. } | X86Inst::BitTest { .. } => {
+            lemma_step_dshift_bt_refines(inst, inst_len, ext, rel_pre, rel_post, env, s);
+        }
+        X86Inst::Mul { .. } => {
+            lemma_step_mul_refines(inst, inst_len, ext, rel_pre, rel_post, env, s);
+        }
+        X86Inst::Div { .. } => {
+            lemma_step_div_refines(inst, inst_len, ext, rel_pre, rel_post, env, s);
+        }
+        _ => {
+            reveal(eval_inst_ext_spec);
+            if let X86Inst::PortOut { .. } = inst {
+                reveal(eval_inst_raw_spec);
+                reveal(eval_port_io_spec);
+            }
+            if let X86Inst::Iretq = inst {
+                reveal(eval_inst_raw_spec);
+                reveal(eval_hlt_iret_spec);
+            }
+            if matches!(
+                inst,
+                X86Inst::PortIn { .. } | X86Inst::Rdrand { .. } | X86Inst::Rdseed { .. }
+                | X86Inst::Cpuid | X86Inst::Rdtsc | X86Inst::Hlt | X86Inst::Ud2
+            ) {
+                reveal(spec_step_inst_ct);
+            }
+            lemma_step_single_refinement(inst, inst_len, rel_pre, rel_post, env, s);
+        }
     }
-    if let X86Inst::Iretq = inst {
-        reveal(eval_inst_raw_spec);
-        reveal(eval_hlt_iret_spec);
-    }
-    if matches!(
-        inst,
-        X86Inst::PortIn { .. } | X86Inst::Rdrand { .. } | X86Inst::Rdseed { .. }
-        | X86Inst::Cpuid | X86Inst::Rdtsc | X86Inst::Hlt | X86Inst::Ud2
-    ) {
-        reveal(spec_step_inst_ct);
-    }
-    lemma_step_single_refinement(inst, inst_len, rel_pre, rel_post, env, s);
 }
 
 pub proof fn lemma_step_ext_ct_single_refinement(
@@ -3391,6 +3452,54 @@ proof fn lemma_eval_perm_frame_sext_lea(
     }
 }
 
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
+proof fn lemma_eval_perm_frame_alu_bin_ext(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInput,
+    s_sub: SpecConcreteState,
+    s_sup: SpecConcreteState,
+)
+    requires
+        spec_perm_substate(s_sub, s_sup),
+        eval_inst_ext_spec(inst, inst_len, ext, s_sub).is_some(),
+        matches!(inst, X86Inst::AluBin { .. }),
+    ensures
+        ({
+            let (s_sub_next, obs) = eval_inst_ext_spec(inst, inst_len, ext, s_sub).unwrap();
+            let s_sup_next = SpecConcreteState {
+                mem_readable: s_sup.mem_readable,
+                mem_writable: s_sup.mem_writable,
+                mem_sink: s_sup.mem_sink,
+                ..s_sub_next
+            };
+            eval_inst_ext_spec(inst, inst_len, ext, s_sup) == Some((s_sup_next, obs))
+                && s_sub_next.mem_readable == s_sub.mem_readable
+                && s_sub_next.mem_writable == s_sub.mem_writable
+                && s_sub_next.mem_sink == s_sub.mem_sink
+                && (forall|a: u64| !#[trigger] s_sub.mem_writable[a] ==> s_sub_next.mem[a] == s_sub.mem[a])
+        }),
+{
+    reveal(eval_inst_ext_spec);
+    reveal(eval_inst_raw_spec);
+    reveal(eval_alu_bin_spec);
+    let fallthrough = s_sub.rip.wrapping_add(inst_len);
+    if let X86Inst::AluBin { bin_op, width, has_rex, dst, src_op } = inst {
+        let (loc, _) = spec_resolve_rm_concrete(s_sub, dst, width, fallthrough).unwrap();
+        lemma_read_operand_perm_mono(s_sub, s_sup, src_op, width, has_rex, fallthrough);
+        lemma_read_loc_perm_mono(s_sub, s_sup, loc, width, has_rex);
+        let (vb, _) = spec_read_operand_concrete(s_sub, src_op, width, has_rex, fallthrough).unwrap();
+        let va = spec_read_loc_concrete(s_sub, loc, width, has_rex).unwrap();
+        let (res, f_raw) = spec_compute_alu(bin_op, width, va, vb, s_sub.flags.cf, s_sub.flags.df);
+        let is_logic = bin_op == AluOp::And || bin_op == AluOp::Or || bin_op == AluOp::Xor || bin_op == AluOp::Test;
+        let f_out = if is_logic { ArchFlags { af: ext.undef_flags.af, ..f_raw } } else { f_raw };
+        if bin_op != AluOp::Cmp && bin_op != AluOp::Test {
+            lemma_write_loc_perm_frame(s_sub, s_sup, loc, width, has_rex, res, f_out, fallthrough);
+        }
+    }
+}
+
 proof fn lemma_eval_perm_frame_alu_bin(
     inst: X86Inst,
     inst_len: u64,
@@ -3417,21 +3526,7 @@ proof fn lemma_eval_perm_frame_alu_bin(
                 && (forall|a: u64| !#[trigger] s_sub.mem_writable[a] ==> s_sub_next.mem[a] == s_sub.mem[a])
         }),
 {
-    reveal(eval_inst_ext_spec);
-    reveal(eval_inst_raw_spec);
-    reveal(eval_alu_bin_spec);
-    let fallthrough = s_sub.rip.wrapping_add(inst_len);
-    if let X86Inst::AluBin { bin_op, width, has_rex, dst, src_op } = inst {
-        let (loc, _) = spec_resolve_rm_concrete(s_sub, dst, width, fallthrough).unwrap();
-        lemma_read_operand_perm_mono(s_sub, s_sup, src_op, width, has_rex, fallthrough);
-        lemma_read_loc_perm_mono(s_sub, s_sup, loc, width, has_rex);
-        let (vb, _) = spec_read_operand_concrete(s_sub, src_op, width, has_rex, fallthrough).unwrap();
-        let va = spec_read_loc_concrete(s_sub, loc, width, has_rex).unwrap();
-        let (res, f_out) = spec_compute_alu(bin_op, width, va, vb, s_sub.flags.cf, s_sub.flags.df);
-        if bin_op != AluOp::Cmp && bin_op != AluOp::Test {
-            lemma_write_loc_perm_frame(s_sub, s_sup, loc, width, has_rex, res, f_out, fallthrough);
-        }
-    }
+    lemma_eval_perm_frame_alu_bin_ext(inst, inst_len, spec_default_ext_input(), s_sub, s_sup);
 }
 
 proof fn lemma_eval_perm_frame_alu_unary(
@@ -3474,7 +3569,226 @@ proof fn lemma_eval_perm_frame_alu_unary(
 }
 
 #[verifier::spinoff_prover]
-#[verifier::rlimit(35)]
+#[verifier::rlimit(40)]
+proof fn lemma_eval_perm_frame_shift_only_ext(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInput,
+    s_sub: SpecConcreteState,
+    s_sup: SpecConcreteState,
+)
+    requires
+        spec_perm_substate(s_sub, s_sup),
+        eval_inst_ext_spec(inst, inst_len, ext, s_sub).is_some(),
+        matches!(inst, X86Inst::Shift { .. }),
+    ensures
+        ({
+            let (s_sub_next, obs) = eval_inst_ext_spec(inst, inst_len, ext, s_sub).unwrap();
+            let s_sup_next = SpecConcreteState {
+                mem_readable: s_sup.mem_readable,
+                mem_writable: s_sup.mem_writable,
+                mem_sink: s_sup.mem_sink,
+                ..s_sub_next
+            };
+            eval_inst_ext_spec(inst, inst_len, ext, s_sup) == Some((s_sup_next, obs))
+                && s_sub_next.mem_readable == s_sub.mem_readable
+                && s_sub_next.mem_writable == s_sub.mem_writable
+                && s_sub_next.mem_sink == s_sub.mem_sink
+                && (forall|a: u64| !#[trigger] s_sub.mem_writable[a] ==> s_sub_next.mem[a] == s_sub.mem[a])
+        }),
+{
+    reveal(eval_inst_ext_spec);
+    reveal(eval_shift_spec);
+    let fallthrough = s_sub.rip.wrapping_add(inst_len);
+    if let X86Inst::Shift { sh_op, width, has_rex, dst, count } = inst {
+        let raw_c = match count {
+            ShiftCount::Imm(c) => c,
+            ShiftCount::Cl => (spec_read_reg_concrete(s_sub.regs, 1u8, Width::W8, true) & 0xffu64) as u8,
+        };
+        let (loc, _) = spec_resolve_rm_concrete(s_sub, dst, width, fallthrough).unwrap();
+        lemma_read_loc_perm_mono(s_sub, s_sup, loc, width, has_rex);
+        let va = spec_read_loc_concrete(s_sub, loc, width, has_rex).unwrap();
+        let (res, f_raw) = spec_compute_shift(sh_op, width, va, raw_c, s_sub.flags);
+        let cnt = (raw_c & spec_shift_mask(width)) as u64;
+        let bits = spec_width_bits(width);
+        let f_out = if cnt == 0u64 {
+            f_raw
+        } else if matches!(sh_op, ShiftOp::Rol | ShiftOp::Ror) {
+            ArchFlags { of: if cnt > 1u64 { ext.undef_flags.of } else { f_raw.of }, ..f_raw }
+        } else {
+            ArchFlags {
+                cf: if cnt > bits { ext.undef_flags.cf } else { f_raw.cf },
+                af: ext.undef_flags.af,
+                of: if cnt > 1u64 { ext.undef_flags.of } else { f_raw.of },
+                ..f_raw
+            }
+        };
+        lemma_write_loc_perm_frame(s_sub, s_sup, loc, width, has_rex, res, f_out, fallthrough);
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(80)]
+proof fn lemma_eval_perm_frame_dshift_ext(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInput,
+    s_sub: SpecConcreteState,
+    s_sup: SpecConcreteState,
+)
+    requires
+        spec_perm_substate(s_sub, s_sup),
+        eval_inst_ext_spec(inst, inst_len, ext, s_sub).is_some(),
+        matches!(inst, X86Inst::DoubleShift { .. }),
+    ensures
+        ({
+            let (s_sub_next, obs) = eval_inst_ext_spec(inst, inst_len, ext, s_sub).unwrap();
+            let s_sup_next = SpecConcreteState {
+                mem_readable: s_sup.mem_readable,
+                mem_writable: s_sup.mem_writable,
+                mem_sink: s_sup.mem_sink,
+                ..s_sub_next
+            };
+            eval_inst_ext_spec(inst, inst_len, ext, s_sup) == Some((s_sup_next, obs))
+                && s_sub_next.mem_readable == s_sub.mem_readable
+                && s_sub_next.mem_writable == s_sub.mem_writable
+                && s_sub_next.mem_sink == s_sub.mem_sink
+                && (forall|a: u64| !#[trigger] s_sub.mem_writable[a] ==> s_sub_next.mem[a] == s_sub.mem[a])
+        }),
+{
+    reveal(eval_inst_ext_spec);
+    reveal(eval_dshift_bt_spec);
+    let fallthrough = s_sub.rip.wrapping_add(inst_len);
+    if let X86Inst::DoubleShift { left, width, dst, src_reg, count } = inst {
+        let raw_c = match count {
+            ShiftCount::Imm(c) => c,
+            ShiftCount::Cl => (spec_read_reg_concrete(s_sub.regs, 1u8, Width::W8, true) & 0xffu64) as u8,
+        };
+        let vs = spec_read_reg_concrete(s_sub.regs, src_reg, width, true);
+        let (loc, _) = spec_resolve_rm_concrete(s_sub, dst, width, fallthrough).unwrap();
+        assert(spec_resolve_rm_concrete(s_sub, dst, width, fallthrough) == spec_resolve_rm_concrete(s_sup, dst, width, fallthrough));
+        lemma_read_loc_perm_mono(s_sub, s_sup, loc, width, true);
+        let vd = spec_read_loc_concrete(s_sub, loc, width, true).unwrap();
+        let cnt = (raw_c & spec_shift_mask(width)) as u64;
+        let bits = spec_width_bits(width);
+        if cnt == 0u64 {
+            let (res, f_out) = spec_compute_double_shift(left, width, vd, vs, raw_c, s_sub.flags);
+            lemma_write_loc_perm_frame(s_sub, s_sup, loc, width, true, res, f_out, fallthrough);
+        } else if cnt > bits {
+            let res = ext.undef_val & spec_width_mask(width);
+            let f_out = ArchFlags {
+                cf: ext.undef_flags.cf,
+                pf: ext.undef_flags.pf,
+                af: ext.undef_flags.af,
+                zf: ext.undef_flags.zf,
+                sf: ext.undef_flags.sf,
+                of: ext.undef_flags.of,
+                df: s_sub.flags.df,
+            };
+            lemma_write_loc_perm_frame(s_sub, s_sup, loc, width, true, res, f_out, fallthrough);
+        } else {
+            let (r, f_raw) = spec_compute_double_shift(left, width, vd, vs, raw_c, s_sub.flags);
+            let f_out = ArchFlags {
+                af: ext.undef_flags.af,
+                of: if cnt > 1u64 { ext.undef_flags.of } else { f_raw.of },
+                ..f_raw
+            };
+            lemma_write_loc_perm_frame(s_sub, s_sup, loc, width, true, r, f_out, fallthrough);
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(40)]
+proof fn lemma_eval_perm_frame_bt_ext(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInput,
+    s_sub: SpecConcreteState,
+    s_sup: SpecConcreteState,
+)
+    requires
+        spec_perm_substate(s_sub, s_sup),
+        eval_inst_ext_spec(inst, inst_len, ext, s_sub).is_some(),
+        matches!(inst, X86Inst::BitTest { .. }),
+    ensures
+        ({
+            let (s_sub_next, obs) = eval_inst_ext_spec(inst, inst_len, ext, s_sub).unwrap();
+            let s_sup_next = SpecConcreteState {
+                mem_readable: s_sup.mem_readable,
+                mem_writable: s_sup.mem_writable,
+                mem_sink: s_sup.mem_sink,
+                ..s_sub_next
+            };
+            eval_inst_ext_spec(inst, inst_len, ext, s_sup) == Some((s_sup_next, obs))
+                && s_sub_next.mem_readable == s_sub.mem_readable
+                && s_sub_next.mem_writable == s_sub.mem_writable
+                && s_sub_next.mem_sink == s_sub.mem_sink
+                && (forall|a: u64| !#[trigger] s_sub.mem_writable[a] ==> s_sub_next.mem[a] == s_sub.mem[a])
+        }),
+{
+    reveal(eval_inst_ext_spec);
+    reveal(eval_dshift_bt_spec);
+    let fallthrough = s_sub.rip.wrapping_add(inst_len);
+    if let X86Inst::BitTest { set_bit, width, base, bit_off } = inst {
+        let (loc, _) = spec_resolve_rm_concrete(s_sub, base, width, fallthrough).unwrap();
+        lemma_read_operand_perm_mono(s_sub, s_sup, bit_off, width, true, fallthrough);
+        lemma_read_loc_perm_mono(s_sub, s_sup, loc, width, true);
+        let (vb, _) = spec_read_operand_concrete(s_sub, bit_off, width, true, fallthrough).unwrap();
+        let va = spec_read_loc_concrete(s_sub, loc, width, true).unwrap();
+        let bidx = vb & spec_width_bits(width).wrapping_sub(1u64);
+        let cf = ((va >> bidx) & 1u64) != 0u64;
+        let f_out = ArchFlags {
+            cf,
+            pf: ext.undef_flags.pf,
+            af: ext.undef_flags.af,
+            zf: s_sub.flags.zf,
+            sf: ext.undef_flags.sf,
+            of: ext.undef_flags.of,
+            df: s_sub.flags.df,
+        };
+        if set_bit {
+            let res = (va | (1u64 << bidx)) & spec_width_mask(width);
+            lemma_write_loc_perm_frame(s_sub, s_sup, loc, width, true, res, f_out, fallthrough);
+        }
+    }
+}
+
+proof fn lemma_eval_perm_frame_shifts_ext(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInput,
+    s_sub: SpecConcreteState,
+    s_sup: SpecConcreteState,
+)
+    requires
+        spec_perm_substate(s_sub, s_sup),
+        eval_inst_ext_spec(inst, inst_len, ext, s_sub).is_some(),
+        matches!(inst, X86Inst::Shift { .. } | X86Inst::DoubleShift { .. } | X86Inst::BitTest { .. }),
+    ensures
+        ({
+            let (s_sub_next, obs) = eval_inst_ext_spec(inst, inst_len, ext, s_sub).unwrap();
+            let s_sup_next = SpecConcreteState {
+                mem_readable: s_sup.mem_readable,
+                mem_writable: s_sup.mem_writable,
+                mem_sink: s_sup.mem_sink,
+                ..s_sub_next
+            };
+            eval_inst_ext_spec(inst, inst_len, ext, s_sup) == Some((s_sup_next, obs))
+                && s_sub_next.mem_readable == s_sub.mem_readable
+                && s_sub_next.mem_writable == s_sub.mem_writable
+                && s_sub_next.mem_sink == s_sub.mem_sink
+                && (forall|a: u64| !#[trigger] s_sub.mem_writable[a] ==> s_sub_next.mem[a] == s_sub.mem[a])
+        }),
+{
+    match inst {
+        X86Inst::Shift { .. } => lemma_eval_perm_frame_shift_only_ext(inst, inst_len, ext, s_sub, s_sup),
+        X86Inst::DoubleShift { .. } => lemma_eval_perm_frame_dshift_ext(inst, inst_len, ext, s_sub, s_sup),
+        X86Inst::BitTest { .. } => lemma_eval_perm_frame_bt_ext(inst, inst_len, ext, s_sub, s_sup),
+        _ => {}
+    }
+}
+
 proof fn lemma_eval_perm_frame_shifts(
     inst: X86Inst,
     inst_len: u64,
@@ -3501,53 +3815,54 @@ proof fn lemma_eval_perm_frame_shifts(
                 && (forall|a: u64| !#[trigger] s_sub.mem_writable[a] ==> s_sub_next.mem[a] == s_sub.mem[a])
         }),
 {
+    lemma_eval_perm_frame_shifts_ext(inst, inst_len, spec_default_ext_input(), s_sub, s_sup);
+}
+
+#[verifier::rlimit(40)]
+proof fn lemma_eval_perm_frame_mul_div_ext(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInput,
+    s_sub: SpecConcreteState,
+    s_sup: SpecConcreteState,
+)
+    requires
+        spec_perm_substate(s_sub, s_sup),
+        eval_inst_ext_spec(inst, inst_len, ext, s_sub).is_some(),
+        matches!(inst, X86Inst::Mul { .. } | X86Inst::Div { .. }),
+    ensures
+        ({
+            let (s_sub_next, obs) = eval_inst_ext_spec(inst, inst_len, ext, s_sub).unwrap();
+            let s_sup_next = SpecConcreteState {
+                mem_readable: s_sup.mem_readable,
+                mem_writable: s_sup.mem_writable,
+                mem_sink: s_sup.mem_sink,
+                ..s_sub_next
+            };
+            eval_inst_ext_spec(inst, inst_len, ext, s_sup) == Some((s_sup_next, obs))
+                && s_sub_next.mem_readable == s_sub.mem_readable
+                && s_sub_next.mem_writable == s_sub.mem_writable
+                && s_sub_next.mem_sink == s_sub.mem_sink
+                && (forall|a: u64| !#[trigger] s_sub.mem_writable[a] ==> s_sub_next.mem[a] == s_sub.mem[a])
+        }),
+{
     reveal(eval_inst_ext_spec);
     reveal(eval_inst_raw_spec);
+    reveal(eval_mul_div_spec);
     let fallthrough = s_sub.rip.wrapping_add(inst_len);
     match inst {
-        X86Inst::Shift { sh_op, width, has_rex, dst, count } => {
-            reveal(eval_shift_spec);
-            let raw_c = match count {
-                ShiftCount::Imm(c) => c,
-                ShiftCount::Cl => (spec_read_reg_concrete(s_sub.regs, 1u8, Width::W8, true) & 0xffu64) as u8,
+        X86Inst::Mul { width, form, .. } => {
+            let src = match form {
+                MulForm::OneOp { src } => src,
+                MulForm::TwoOp { src, .. } => src,
+                MulForm::ThreeOp { src, .. } => src,
             };
-            let (loc, _) = spec_resolve_rm_concrete(s_sub, dst, width, fallthrough).unwrap();
-            lemma_read_loc_perm_mono(s_sub, s_sup, loc, width, has_rex);
-            let va = spec_read_loc_concrete(s_sub, loc, width, has_rex).unwrap();
-            let (res, f_out) = spec_compute_shift(sh_op, width, va, raw_c, s_sub.flags);
-            lemma_write_loc_perm_frame(s_sub, s_sup, loc, width, has_rex, res, f_out, fallthrough);
+            let (loc, _) = spec_resolve_rm_concrete(s_sub, src, width, fallthrough).unwrap();
+            lemma_read_loc_perm_mono(s_sub, s_sup, loc, width, true);
         }
-        X86Inst::DoubleShift { .. } | X86Inst::BitTest { .. } => {
-            reveal(eval_dshift_bt_spec);
-            match inst {
-                X86Inst::DoubleShift { left, width, dst, src_reg, count } => {
-                    let raw_c = match count {
-                        ShiftCount::Imm(c) => c,
-                        ShiftCount::Cl => (spec_read_reg_concrete(s_sub.regs, 1u8, Width::W8, true) & 0xffu64) as u8,
-                    };
-                    let vs = spec_read_reg_concrete(s_sub.regs, src_reg, width, true);
-                    let (loc, _) = spec_resolve_rm_concrete(s_sub, dst, width, fallthrough).unwrap();
-                    lemma_read_loc_perm_mono(s_sub, s_sup, loc, width, true);
-                    let vd = spec_read_loc_concrete(s_sub, loc, width, true).unwrap();
-                    let (res, f_out) = spec_compute_double_shift(left, width, vd, vs, raw_c, s_sub.flags);
-                    lemma_write_loc_perm_frame(s_sub, s_sup, loc, width, true, res, f_out, fallthrough);
-                }
-                X86Inst::BitTest { set_bit, width, base, bit_off } => {
-                    let (loc, _) = spec_resolve_rm_concrete(s_sub, base, width, fallthrough).unwrap();
-                    lemma_read_operand_perm_mono(s_sub, s_sup, bit_off, width, true, fallthrough);
-                    lemma_read_loc_perm_mono(s_sub, s_sup, loc, width, true);
-                    let (vb, _) = spec_read_operand_concrete(s_sub, bit_off, width, true, fallthrough).unwrap();
-                    let va = spec_read_loc_concrete(s_sub, loc, width, true).unwrap();
-                    let bidx = vb & spec_width_bits(width).wrapping_sub(1u64);
-                    let cf = ((va >> bidx) & 1u64) != 0u64;
-                    let f_out = ArchFlags { cf, pf: false, af: false, zf: s_sub.flags.zf, sf: false, of: false, df: s_sub.flags.df };
-                    if set_bit {
-                        let res = (va | (1u64 << bidx)) & spec_width_mask(width);
-                        lemma_write_loc_perm_frame(s_sub, s_sup, loc, width, true, res, f_out, fallthrough);
-                    }
-                }
-                _ => {}
-            }
+        X86Inst::Div { width, src, .. } => {
+            let (loc, _) = spec_resolve_rm_concrete(s_sub, src, width, fallthrough).unwrap();
+            lemma_read_loc_perm_mono(s_sub, s_sup, loc, width, true);
         }
         _ => {}
     }
@@ -3579,26 +3894,7 @@ proof fn lemma_eval_perm_frame_mul_div(
                 && (forall|a: u64| !#[trigger] s_sub.mem_writable[a] ==> s_sub_next.mem[a] == s_sub.mem[a])
         }),
 {
-    reveal(eval_inst_ext_spec);
-    reveal(eval_inst_raw_spec);
-    reveal(eval_mul_div_spec);
-    let fallthrough = s_sub.rip.wrapping_add(inst_len);
-    match inst {
-        X86Inst::Mul { width, form, .. } => {
-            let src = match form {
-                MulForm::OneOp { src } => src,
-                MulForm::TwoOp { src, .. } => src,
-                MulForm::ThreeOp { src, .. } => src,
-            };
-            let (loc, _) = spec_resolve_rm_concrete(s_sub, src, width, fallthrough).unwrap();
-            lemma_read_loc_perm_mono(s_sub, s_sup, loc, width, true);
-        }
-        X86Inst::Div { width, src, .. } => {
-            let (loc, _) = spec_resolve_rm_concrete(s_sub, src, width, fallthrough).unwrap();
-            lemma_read_loc_perm_mono(s_sub, s_sup, loc, width, true);
-        }
-        _ => {}
-    }
+    lemma_eval_perm_frame_mul_div_ext(inst, inst_len, spec_default_ext_input(), s_sub, s_sup);
 }
 
 proof fn lemma_eval_perm_frame_misc_cond(
@@ -3808,16 +4104,25 @@ proof fn lemma_eval_perm_frame_rmw(
             let v_acc = spec_read_reg_concrete(s_sub.regs, 0u8, width, true);
             let (_, f_out) = spec_compute_alu(AluOp::Cmp, width, v_acc, vd, false, s_sub.flags.df);
             let eq = f_out.zf;
-            let s_sub_acc = SpecConcreteState {
-                regs: if eq { s_sub.regs } else { spec_write_reg_concrete(s_sub.regs, 0u8, width, true, vd) },
-                ..s_sub
-            };
-            let s_sup_acc = SpecConcreteState {
-                regs: if eq { s_sup.regs } else { spec_write_reg_concrete(s_sup.regs, 0u8, width, true, vd) },
-                ..s_sup
-            };
-            let wval = if eq { vs } else { vd };
-            lemma_write_loc_perm_frame(s_sub_acc, s_sup_acc, loc, width, has_rex, wval, f_out, fallthrough);
+            match loc {
+                DstLoc::MemLoc(_) => {
+                    let s_sub_acc = SpecConcreteState {
+                        regs: if eq { s_sub.regs } else { spec_write_reg_concrete(s_sub.regs, 0u8, width, true, vd) },
+                        ..s_sub
+                    };
+                    let s_sup_acc = SpecConcreteState {
+                        regs: if eq { s_sup.regs } else { spec_write_reg_concrete(s_sup.regs, 0u8, width, true, vd) },
+                        ..s_sup
+                    };
+                    let wval = if eq { vs } else { vd };
+                    lemma_write_loc_perm_frame(s_sub_acc, s_sup_acc, loc, width, has_rex, wval, f_out, fallthrough);
+                }
+                DstLoc::RegLoc(_) => {
+                    if eq {
+                        lemma_write_loc_perm_frame(s_sub, s_sup, loc, width, has_rex, vs, f_out, fallthrough);
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -4180,6 +4485,15 @@ pub proof fn lemma_eval_inst_ext_perm_frame(
     lemma_eval_inst_preserves_mem_dma(inst, inst_len, ext, s_sub);
     reveal(eval_inst_ext_spec);
     match inst {
+        X86Inst::AluBin { .. } => {
+            lemma_eval_perm_frame_alu_bin_ext(inst, inst_len, ext, s_sub, s_sup);
+        }
+        X86Inst::Shift { .. } | X86Inst::DoubleShift { .. } | X86Inst::BitTest { .. } => {
+            lemma_eval_perm_frame_shifts_ext(inst, inst_len, ext, s_sub, s_sup);
+        }
+        X86Inst::Mul { .. } | X86Inst::Div { .. } => {
+            lemma_eval_perm_frame_mul_div_ext(inst, inst_len, ext, s_sub, s_sup);
+        }
         X86Inst::PortIn { .. } | X86Inst::PortOut { .. } => {
             reveal(eval_port_io_spec);
         }

@@ -1934,9 +1934,11 @@ pub fn exec_concrete_until(
                     write_loc_concrete(s, loc, width, has_rex, src)?;
                 } else {
                     write_reg_concrete(&mut s.regs, 0, width, true, d);
-                    // Per Intel SDM Vol. 2A (CMPXCHG), mismatch also writes DEST back to DEST
-                    // (which zero-extends upper 32 bits of a 64-bit register on Width::W32).
-                    write_loc_concrete(s, loc, width, has_rex, d)?;
+                    // Memory-dst CMPXCHG performs an atomic write-back on mismatch; register-dst
+                    // CMPXCHG leaves `dst` unmodified on real Intel/AMD silicon and QEMU TCG.
+                    if matches!(loc, DstLoc::MemLoc(_)) {
+                        write_loc_concrete(s, loc, width, has_rex, d)?;
+                    }
                 }
                 s.rip = fallthrough;
             }

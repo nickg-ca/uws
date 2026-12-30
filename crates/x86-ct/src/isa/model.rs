@@ -1628,7 +1628,8 @@ pub struct SpecConcreteState {
     pub rng_pos: nat,
 }
 
-/// Public external hardware, Virtio DMA, and interrupt input at a single execution step.
+/// Public external hardware, Virtio DMA, interrupt, and Intel-SDM-undefined input
+/// at a single execution step.
 pub struct ExtStepInput {
     pub port_in_val: u32,
     pub cpuid_out: (u32, u32, u32, u32),
@@ -1636,6 +1637,8 @@ pub struct ExtStepInput {
     pub rng_ok: bool,
     pub irq_deliver: bool,
     pub dma_writes: Seq<(u64, u8)>,
+    pub undef_flags: ArchFlags,
+    pub undef_val: u64,
 }
 
 pub open spec fn spec_default_ext_input() -> ExtStepInput {
@@ -1646,6 +1649,16 @@ pub open spec fn spec_default_ext_input() -> ExtStepInput {
         rng_ok: true,
         irq_deliver: false,
         dma_writes: Seq::empty(),
+        undef_flags: ArchFlags {
+            cf: false,
+            pf: false,
+            af: false,
+            zf: false,
+            sf: false,
+            of: false,
+            df: false,
+        },
+        undef_val: 0u64,
     }
 }
 

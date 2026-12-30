@@ -2957,11 +2957,11 @@ pub open spec fn spec_decode_after_prefixes(
                     spec_finish_decode(X86Inst::RepStos { width: Width::W8 }, off, p1, clen)
                 } else if op1 == 0xab {
                     spec_finish_decode(X86Inst::RepStos { width: spec_op_width(rex_w, has_66) }, off, p1, clen)
-                } else if op1 == 0x90 && !rex_b {
+                } else if op1 == 0x90 && !rex_b && !has_66 {
                     spec_finish_decode(X86Inst::Nop, off, p1, clen)
                 } else if op1 == 0x0f {
                     match spec_read_u8(code, p1 as int) {
-                        Some((0x1e, p2)) => match spec_read_u8(code, p2 as int) {
+                        Some((0x1e, p2)) if !has_66 => match spec_read_u8(code, p2 as int) {
                             Some((0xfa, p3)) => spec_finish_decode(X86Inst::Nop, off, p3, clen),
                             _ => None,
                         },
@@ -3225,14 +3225,14 @@ fn decode_after_prefixes(
             return finish_decode(X86Inst::RepStos { width: Width::W8 }, off, p1, clen);
         } else if op1 == 0xab {
             return finish_decode(X86Inst::RepStos { width: op_width(rex_w, has_66) }, off, p1, clen);
-        } else if op1 == 0x90 && !rex_b {
+        } else if op1 == 0x90 && !rex_b && !has_66 {
             return finish_decode(X86Inst::Nop, off, p1, clen);
         } else if op1 == 0x0f {
             let (op2, p2) = match read_u8(code, p1) {
                 Some(x) => x,
                 None => return None,
             };
-            if op2 == 0x1e {
+            if op2 == 0x1e && !has_66 {
                 let (op3, p3) = match read_u8(code, p2) {
                     Some(x) => x,
                     None => return None,

@@ -5481,7 +5481,7 @@ fn test_m1_strided_secret_ranges_enforces_field_secrecy_and_sinks() {
 }
 
 #[test]
-fn cmpxchg_w32_reg_mismatch_zero_extends_dst_and_loads_eax() {
+fn cmpxchg_w32_reg_mismatch_preserves_dst_upper_and_loads_eax() {
     // `0f b1 d1` (`cmpxchg ecx, edx`) followed by `c3` (`ret`).
     let code: &[u8] = &[0x0f, 0xb1, 0xd1, 0xc3];
     assert_eq!(
@@ -5519,9 +5519,10 @@ fn cmpxchg_w32_reg_mismatch_zero_extends_dst_and_loads_eax() {
     set_reg_w64(&mut entry_regs, 4, 1); // RSP
     set_reg_const_u64(&mut entry_regs, 0, 0xaaaa_aaaa_1111_1111); // RAX (EAX != ECX)
     set_reg_const_u64(&mut entry_regs, 1, 0xdead_beef_2222_2222); // RCX
-    // Pick EDX == ECX (low 32 bits) with distinct upper 32 bits so the joined
-    // symbolic post-state of RCX pins ALL 8 bytes to `0x0000_0000_2222_2222`
-    // (before the #11 fix, mismatch failed to zero-extend RCX[63:32], leaving it Secret).
+    // Pick EDX == ECX (low 32 bits) with distinct upper 32 bits: on real Intel/AMD silicon
+    // and QEMU TCG, `eq` zero-extends RCX[63:32] to 0 while `ne` leaves RCX untouched
+    // (`0xdead_beef_2222_2222`), so the path-merged post-state must pin RCX[31:0] == 0x2222_2222
+    // and keep RCX[63:32] Secret (rejecting both 0x0000_0000 and 0xdead_beef upper halves).
     set_reg_const_u64(&mut entry_regs, 2, 0x3333_3333_2222_2222); // RDX
 
     let entry_core = SymCoreState {
@@ -5555,12 +5556,20 @@ fn cmpxchg_w32_reg_mismatch_zero_extends_dst_and_loads_eax() {
     let b0_hints = [h0];
     let reg_eq = [None; 128];
 
-    let check_exit_rcx = |expected_rcx: u64| {
+    let check_exit_rcx = |expected_rcx: Option<u64>| {
         let mut exit_regs = [AbsByte::Secret; 128];
         // RAX is joined over `eq` (unchanged) and `ne` (zero-extended ECX), so keep it Secret
-        // in the path-merged post-state; concrete `EAX <- ECX` is proved by
-        // `lemma_cmpxchg_w32_reg_mismatch_zero_extends`.
-        set_reg_const_u64(&mut exit_regs, 1, expected_rcx); // RCX
+        // in the path-merged post-state; concrete `EAX <- ECX` and `RCX[63:32]` preservation
+        // are proved by `lemma_cmpxchg_w32_reg_mismatch_preserves_dst_upper`.
+        match expected_rcx {
+            Some(v) => set_reg_const_u64(&mut exit_regs, 1, v),
+            None => {
+                // Pin only low 32 bits of RCX (`0x2222_2222`), leaving upper 32 bits Secret.
+                for b in 0..4usize {
+                    exit_regs[8 + b] = AbsByte::Const(0x22);
+                }
+            }
+        }
         let exit_core = SymCoreState {
             regs: exit_regs,
             flags: default_sym_flags(),
@@ -5637,10 +5646,12 @@ fn cmpxchg_w32_reg_mismatch_zero_extends_dst_and_loads_eax() {
         )
     };
 
-    // On mismatch (`0x1111_1111 != 0x2222_2222`), both RAX and RCX are zero-extended to `0x2222_2222`.
-    assert!(check_exit_rcx(0x0000_0000_2222_2222));
-    // Claiming RCX retained its old upper 32 bits (`0xdead_beef`) MUST be rejected!
-    assert!(!check_exit_rcx(0xdead_beef_2222_2222));
+    // Claiming RCX was zero-extended to `0x0000_0000_2222_2222` on mismatch MUST be rejected!
+    assert!(!check_exit_rcx(Some(0x0000_0000_2222_2222)));
+    // Claiming RCX retained `0xdead_beef` on match MUST also be rejected!
+    assert!(!check_exit_rcx(Some(0xdead_beef_2222_2222)));
+    // Leaving RCX[63:32] Secret while pinning RCX[31:0] == 0x2222_2222 MUST be accepted.
+    assert!(check_exit_rcx(None));
 }
 
 #[test]

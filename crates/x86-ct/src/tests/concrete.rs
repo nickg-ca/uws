@@ -573,3 +573,359 @@ fn rejects_simd_exit_without_ymm0_zero_vzeroupper_or_xmm6_preservation() {
     ];
     assert_eq!(run_snippet(clean_exit, |_| {}), Ok(()));
 }
+
+#[test]
+fn rejects_66_prefix_on_endbr64_and_pause() {
+    use crate::isa::decoder::decode_x86_64;
+    use crate::isa::model::X86Inst;
+
+    // Valid endbr64 / pause encodings
+    assert_eq!(
+        decode_x86_64(&[0xf3, 0x0f, 0x1e, 0xfa], 0, 0x1000),
+        Some((X86Inst::Nop, 4))
+    );
+    assert_eq!(
+        decode_x86_64(&[0xf3, 0x48, 0x0f, 0x1e, 0xfa], 0, 0x1000),
+        Some((X86Inst::Nop, 5))
+    );
+    assert_eq!(
+        decode_x86_64(&[0xf3, 0x90], 0, 0x1000),
+        Some((X86Inst::Nop, 2))
+    );
+
+    // 0x66 prefix on endbr64 / pause must fail closed as None
+    assert_eq!(
+        decode_x86_64(&[0xf3, 0x66, 0x0f, 0x1e, 0xfa], 0, 0x1000),
+        None
+    );
+    assert_eq!(decode_x86_64(&[0xf3, 0x66, 0x90], 0, 0x1000), None);
+}
+
+#[test]
+fn eval_inst_ext_exec_respects_sdm_undef_and_system_opcodes() {
+    use crate::concrete::verifier::{ConcreteExecState, ExtStepInputExec, eval_inst_ext_exec};
+    use crate::isa::model::{
+        AluOp, ArchFlags, KERNEL_CS_SEL, KERNEL_SS_SEL, MulForm, Operand, PortIoObs, PortOperand,
+        RegOrMem, ShiftCount, ShiftOp, Width, X86Inst,
+    };
+
+    fn all_flags(b: bool) -> ArchFlags {
+        ArchFlags {
+            cf: b,
+            pf: b,
+            af: b,
+            zf: b,
+            sf: b,
+            of: b,
+            df: b,
+        }
+    }
+
+    fn set_reg(s: &mut ConcreteExecState<'_>, r: usize, v: u64) {
+        s.regs[r * 8..(r + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn get_reg(s: &ConcreteExecState<'_>, r: usize) -> u64 {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&s.regs[r * 8..(r + 1) * 8]);
+        u64::from_le_bytes(b)
+    }
+
+    let mut mem = [0u8; 128];
+    let perm = [3u8; 128];
+    let rng = [0x1122_3344_5566_7788u64, 0xaabb_ccdd_eeff_0099u64];
+    let base = 0x10_0000u64;
+
+    let mut s = ConcreteExecState {
+        regs: [0u8; 128],
+        ymm: [0u8; 512],
+        flags: all_flags(false),
+        if_flag: false,
+        rip: 0x2000,
+        irq_handler_rip: 0x9000,
+        mem_base: base,
+        mem: &mut mem,
+        mem_perm: &perm,
+        rng_tape: &rng,
+        rng_pos: 0,
+    };
+    assert!(s.check_wf());
+
+    let ext_t = ExtStepInputExec {
+        port_in_val: 0x1234_5678,
+        cpuid_out: (1, 2, 3, 4),
+        rdtsc_val: 0xdead_beef_cafe_babe,
+        rng_ok: true,
+        irq_deliver: true,
+        undef_flags: ArchFlags {
+            cf: true,
+            pf: true,
+            af: true,
+            zf: true,
+            sf: true,
+            of: true,
+            df: false,
+        },
+        undef_val: 0xface_b00c_1234_5678,
+    };
+    let ext_f = ExtStepInputExec {
+        undef_flags: all_flags(false),
+        undef_val: 0,
+        ..ext_t
+    };
+
+    // 1. Logical op: AF drawn from ext.undef_flags.af
+    let inst_and = X86Inst::AluBin {
+        bin_op: AluOp::And,
+        width: Width::W64,
+        has_rex: true,
+        dst: RegOrMem::Reg(0),
+        src_op: Operand::Reg(1),
+    };
+    assert!(eval_inst_ext_exec(inst_and, 3, ext_t, &mut s).is_some());
+    assert!(s.flags.af);
+    assert!(eval_inst_ext_exec(inst_and, 3, ext_f, &mut s).is_some());
+    assert!(!s.flags.af);
+
+    // 2. Shift W16 cnt=20 (> 16): CF, AF, OF drawn from ext.undef_flags
+    let inst_shl16 = X86Inst::Shift {
+        sh_op: ShiftOp::Shl,
+        width: Width::W16,
+        has_rex: false,
+        dst: RegOrMem::Reg(0),
+        count: ShiftCount::Imm(20),
+    };
+    assert!(eval_inst_ext_exec(inst_shl16, 4, ext_t, &mut s).is_some());
+    assert!(s.flags.cf && s.flags.af && s.flags.of);
+    assert!(eval_inst_ext_exec(inst_shl16, 4, ext_f, &mut s).is_some());
+    assert!(!s.flags.cf && !s.flags.af && !s.flags.of);
+
+    // 3. Rotate W64 cnt=3 (> 1): OF drawn from ext.undef_flags.of; AF preserved!
+    s.flags.af = true;
+    let inst_rol = X86Inst::Shift {
+        sh_op: ShiftOp::Rol,
+        width: Width::W64,
+        has_rex: true,
+        dst: RegOrMem::Reg(0),
+        count: ShiftCount::Imm(3),
+    };
+    assert!(eval_inst_ext_exec(inst_rol, 4, ext_f, &mut s).is_some());
+    assert!(!s.flags.of && s.flags.af);
+    s.flags.af = false;
+    assert!(eval_inst_ext_exec(inst_rol, 4, ext_t, &mut s).is_some());
+    assert!(s.flags.of && !s.flags.af);
+
+    // 4. DoubleShift W16 cnt=20 (> 16): dst (masked to 16 bits) + all arith flags from ext
+    set_reg(&mut s, 0, 0xaaaa_1111);
+    let inst_shld16 = X86Inst::DoubleShift {
+        left: true,
+        width: Width::W16,
+        dst: RegOrMem::Reg(0),
+        src_reg: 1,
+        count: ShiftCount::Imm(20),
+    };
+    assert!(eval_inst_ext_exec(inst_shld16, 5, ext_t, &mut s).is_some());
+    assert_eq!(get_reg(&s, 0), 0xaaaa_5678);
+    assert!(s.flags.cf && s.flags.pf && s.flags.af && s.flags.zf && s.flags.sf && s.flags.of);
+
+    // 5. BitTest: ZF preserved, PF/AF/SF/OF from ext.undef_flags, CF exact bit
+    set_reg(&mut s, 0, 0x0008);
+    s.flags.zf = false;
+    let inst_bt = X86Inst::BitTest {
+        set_bit: false,
+        width: Width::W64,
+        base: RegOrMem::Reg(0),
+        bit_off: Operand::Imm(3),
+    };
+    assert!(eval_inst_ext_exec(inst_bt, 4, ext_t, &mut s).is_some());
+    assert!(s.flags.cf && !s.flags.zf && s.flags.pf && s.flags.af && s.flags.sf && s.flags.of);
+
+    // 6. MUL & DIV undef flags
+    set_reg(&mut s, 0, 2);
+    set_reg(&mut s, 1, 3);
+    let inst_mul = X86Inst::Mul {
+        signed: false,
+        width: Width::W64,
+        form: MulForm::OneOp {
+            src: RegOrMem::Reg(1),
+        },
+    };
+    assert!(eval_inst_ext_exec(inst_mul, 3, ext_t, &mut s).is_some());
+    assert_eq!(get_reg(&s, 0), 6);
+    assert!(!s.flags.cf && !s.flags.of && s.flags.pf && s.flags.af && s.flags.zf && s.flags.sf);
+
+    set_reg(&mut s, 2, 0);
+    set_reg(&mut s, 0, 17);
+    set_reg(&mut s, 1, 5);
+    let inst_div = X86Inst::Div {
+        signed: false,
+        width: Width::W64,
+        src: RegOrMem::Reg(1),
+    };
+    assert!(eval_inst_ext_exec(inst_div, 3, ext_t, &mut s).is_some());
+    assert_eq!(get_reg(&s, 0), 3);
+    assert_eq!(get_reg(&s, 2), 2);
+    assert!(s.flags.cf && s.flags.pf && s.flags.af && s.flags.zf && s.flags.sf && s.flags.of);
+
+    // 7. System / atomic / I/O / control opcodes
+    set_reg(&mut s, 0, 10);
+    set_reg(&mut s, 1, 20);
+    assert!(
+        eval_inst_ext_exec(
+            X86Inst::Xchg {
+                width: Width::W64,
+                has_rex: true,
+                reg: 0,
+                rm: RegOrMem::Reg(1),
+            },
+            3,
+            ext_f,
+            &mut s,
+        )
+        .is_some()
+    );
+    assert_eq!((get_reg(&s, 0), get_reg(&s, 1)), (20, 10));
+
+    assert!(
+        eval_inst_ext_exec(
+            X86Inst::Xadd {
+                width: Width::W64,
+                has_rex: true,
+                dst: RegOrMem::Reg(0),
+                src_reg: 1,
+            },
+            4,
+            ext_f,
+            &mut s,
+        )
+        .is_some()
+    );
+    assert_eq!((get_reg(&s, 0), get_reg(&s, 1)), (30, 20));
+
+    set_reg(&mut s, 0, 30);
+    set_reg(&mut s, 3, 99);
+    assert!(
+        eval_inst_ext_exec(
+            X86Inst::Cmpxchg {
+                width: Width::W64,
+                has_rex: true,
+                dst: RegOrMem::Reg(0),
+                src_reg: 3,
+            },
+            4,
+            ext_f,
+            &mut s,
+        )
+        .is_some()
+    );
+    assert_eq!(get_reg(&s, 0), 99);
+    assert!(s.flags.zf);
+
+    let obs_in = eval_inst_ext_exec(
+        X86Inst::PortIn {
+            width: Width::W16,
+            port: PortOperand::Imm(0x80),
+        },
+        2,
+        ext_t,
+        &mut s,
+    )
+    .unwrap();
+    assert_eq!(
+        obs_in.port_io,
+        Some(PortIoObs::In {
+            port: 0x80,
+            width: Width::W16,
+        })
+    );
+    assert_eq!(get_reg(&s, 0) & 0xffff, 0x5678);
+
+    set_reg(&mut s, 2, 0x3f8);
+    let obs_out = eval_inst_ext_exec(
+        X86Inst::PortOut {
+            width: Width::W8,
+            port: PortOperand::Dx,
+        },
+        1,
+        ext_t,
+        &mut s,
+    )
+    .unwrap();
+    assert_eq!(
+        obs_out.port_io,
+        Some(PortIoObs::Out {
+            port: 0x3f8,
+            width: Width::W8,
+            val: 0x78,
+        })
+    );
+
+    assert!(
+        eval_inst_ext_exec(
+            X86Inst::Rdrand {
+                width: Width::W64,
+                dst_reg: 8,
+            },
+            4,
+            ext_t,
+            &mut s,
+        )
+        .is_some()
+    );
+    assert_eq!(get_reg(&s, 8), rng[0]);
+    assert_eq!(s.rng_pos, 1);
+
+    assert!(
+        eval_inst_ext_exec(
+            X86Inst::Rdseed {
+                width: Width::W64,
+                dst_reg: 9,
+            },
+            4,
+            ext_t,
+            &mut s,
+        )
+        .is_some()
+    );
+    assert_eq!(get_reg(&s, 9), rng[1]);
+    assert_eq!(s.rng_pos, 2);
+
+    assert!(eval_inst_ext_exec(X86Inst::Cpuid, 2, ext_t, &mut s).is_some());
+    assert_eq!(
+        (
+            get_reg(&s, 0),
+            get_reg(&s, 3),
+            get_reg(&s, 1),
+            get_reg(&s, 2)
+        ),
+        (1, 2, 3, 4)
+    );
+    assert!(eval_inst_ext_exec(X86Inst::Rdtsc, 2, ext_t, &mut s).is_some());
+    assert_eq!(get_reg(&s, 0), 0xcafe_babe);
+    assert_eq!(get_reg(&s, 2), 0xdead_beef);
+
+    // STI -> HLT (IRQ delivery) -> IRETQ roundtrip, then CLI, then UD2 -> None
+    assert!(eval_inst_ext_exec(X86Inst::Sti, 1, ext_f, &mut s).is_some());
+    assert!(s.if_flag);
+    let orig_rip = s.rip;
+    set_reg(&mut s, 4, base + 96);
+    let hlt_obs = eval_inst_ext_exec(X86Inst::Hlt, 1, ext_t, &mut s).unwrap();
+    assert_eq!(s.rip, 0x9000);
+    assert!(!s.if_flag);
+    assert_eq!(hlt_obs.mem_write, Some((base + 56, 40)));
+    // Confirm pushed CS/SS match KERNEL_CS_SEL / KERNEL_SS_SEL
+    let mut q = [0u8; 8];
+    q.copy_from_slice(&s.mem[56 + 8..56 + 16]);
+    assert_eq!(u64::from_le_bytes(q), KERNEL_CS_SEL);
+    q.copy_from_slice(&s.mem[56 + 32..56 + 40]);
+    assert_eq!(u64::from_le_bytes(q), KERNEL_SS_SEL);
+
+    assert!(eval_inst_ext_exec(X86Inst::Iretq, 2, ext_f, &mut s).is_some());
+    assert_eq!(s.rip, orig_rip + 1);
+    assert!(s.if_flag);
+    assert_eq!(get_reg(&s, 4), base + 96);
+
+    assert!(eval_inst_ext_exec(X86Inst::Cli, 1, ext_f, &mut s).is_some());
+    assert!(!s.if_flag);
+    assert!(eval_inst_ext_exec(X86Inst::Ud2, 2, ext_f, &mut s).is_none());
+}

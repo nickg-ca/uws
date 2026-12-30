@@ -527,17 +527,16 @@ proof fn lemma_scalar_step_preserves_ymm_misc_cond(inst: X86Inst, inst_len: u64,
 
 #[verifier::spinoff_prover]
 #[verifier::rlimit(80)]
-proof fn lemma_scalar_step_preserves_ymm_rmw(inst: X86Inst, inst_len: u64, rel: SpecRelState, ry: Seq<SecByte>)
+proof fn lemma_scalar_step_preserves_ymm_xchg_xadd(inst: X86Inst, inst_len: u64, rel: SpecRelState, ry: Seq<SecByte>)
     requires
         rel.ymm.is_none(),
-        matches!(inst, X86Inst::Xchg { .. } | X86Inst::Xadd { .. } | X86Inst::Cmpxchg { .. }),
+        matches!(inst, X86Inst::Xchg { .. } | X86Inst::Xadd { .. }),
         spec_step_rmw_ct(inst, inst_len, rel).is_some(),
     ensures
         spec_step_rmw_ct(inst, inst_len, rel).unwrap().ymm.is_none(),
         spec_step_rmw_ct(inst, inst_len, SpecRelState { ymm: Some(ry), ..rel })
             == Some(SpecRelState { ymm: Some(ry), ..spec_step_rmw_ct(inst, inst_len, rel).unwrap() }),
 {
-    let rel_y = SpecRelState { ymm: Some(ry), ..rel };
     assert forall|r: SpecRelState, a: u64, w: Width| r.ymm.is_none() implies
         #[trigger] spec_read_mem_rel(SpecRelState { ymm: Some(ry), ..r }, a, w) == spec_read_mem_rel(r, a, w)
     by { lemma_read_mem_rel_ymm(r, ry, a, w); };
@@ -552,6 +551,78 @@ proof fn lemma_scalar_step_preserves_ymm_rmw(inst: X86Inst, inst_len: u64, rel: 
         }
     by { lemma_write_loc_ct_ymm(r, ry, loc, w, hr, sw, fl, nr); };
     reveal(spec_step_rmw_ct);
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(40)]
+proof fn lemma_scalar_step_preserves_ymm_cmpxchg(inst: X86Inst, inst_len: u64, rel: SpecRelState, ry: Seq<SecByte>)
+    requires
+        rel.ymm.is_none(),
+        matches!(inst, X86Inst::Cmpxchg { .. }),
+        spec_step_rmw_ct(inst, inst_len, rel).is_some(),
+    ensures
+        spec_step_rmw_ct(inst, inst_len, rel).unwrap().ymm.is_none(),
+        spec_step_rmw_ct(inst, inst_len, SpecRelState { ymm: Some(ry), ..rel })
+            == Some(SpecRelState { ymm: Some(ry), ..spec_step_rmw_ct(inst, inst_len, rel).unwrap() }),
+{
+    reveal(spec_step_rmw_ct);
+    if let X86Inst::Cmpxchg { width, has_rex, dst, src_reg } = inst {
+        let fallthrough = rel.rip.wrapping_add(inst_len);
+        let rel_y = SpecRelState { ymm: Some(ry), ..rel };
+        reveal(spec_resolve_rm_ct);
+        let (loc, _) = spec_resolve_rm_ct(rel, dst, width, fallthrough).unwrap();
+        if let DstLoc::MemLoc(ea) = loc {
+            lemma_read_mem_rel_ymm(rel, ry, ea, width);
+        }
+        let sw_d = spec_read_loc_ct(rel, loc, width, has_rex).unwrap();
+        let sw_s = spec_read_reg_rel(rel.regs, src_reg, width, has_rex);
+        let sw_acc = spec_read_reg_rel(rel.regs, 0u8, width, true);
+        let v_acc = spec_word_to_public(sw_acc, width).unwrap();
+        let vd = spec_word_to_public(sw_d, width).unwrap();
+        let (_, f_out) = spec_compute_alu(AluOp::Cmp, width, v_acc, vd, false, false);
+        let eq = f_out.zf;
+        let rf_out = RelFlags {
+            cf: SecBit::Public(f_out.cf),
+            pf: SecBit::Public(f_out.pf),
+            af: SecBit::Public(f_out.af),
+            zf: SecBit::Public(f_out.zf),
+            sf: SecBit::Public(f_out.sf),
+            of: SecBit::Public(f_out.of),
+            df: rel.flags.df,
+        };
+        match loc {
+            DstLoc::MemLoc(_) => {
+                let regs_acc = if eq { rel.regs } else { spec_write_reg_rel(rel.regs, 0u8, width, true, sw_d) };
+                let rel_acc = SpecRelState { regs: regs_acc, ..rel };
+                let sw_w = if eq { sw_s } else { sw_d };
+                assert(SpecRelState { regs: regs_acc, ..rel_y } == SpecRelState { ymm: Some(ry), ..rel_acc });
+                lemma_write_loc_ct_ymm(rel_acc, ry, loc, width, has_rex, sw_w, rf_out, fallthrough);
+            }
+            DstLoc::RegLoc(_) => {
+                if eq {
+                    lemma_write_loc_ct_ymm(rel, ry, loc, width, has_rex, sw_s, rf_out, fallthrough);
+                }
+            }
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(40)]
+proof fn lemma_scalar_step_preserves_ymm_rmw(inst: X86Inst, inst_len: u64, rel: SpecRelState, ry: Seq<SecByte>)
+    requires
+        rel.ymm.is_none(),
+        matches!(inst, X86Inst::Xchg { .. } | X86Inst::Xadd { .. } | X86Inst::Cmpxchg { .. }),
+        spec_step_rmw_ct(inst, inst_len, rel).is_some(),
+    ensures
+        spec_step_rmw_ct(inst, inst_len, rel).unwrap().ymm.is_none(),
+        spec_step_rmw_ct(inst, inst_len, SpecRelState { ymm: Some(ry), ..rel })
+            == Some(SpecRelState { ymm: Some(ry), ..spec_step_rmw_ct(inst, inst_len, rel).unwrap() }),
+{
+    match inst {
+        X86Inst::Cmpxchg { .. } => lemma_scalar_step_preserves_ymm_cmpxchg(inst, inst_len, rel, ry),
+        _ => lemma_scalar_step_preserves_ymm_xchg_xadd(inst, inst_len, rel, ry),
+    }
 }
 
 #[verifier::spinoff_prover]
@@ -988,22 +1059,6 @@ pub(crate) proof fn lemma_scalar_step_preserves_ymm(
 {
     lemma_scalar_step_preserves_ymm_ct(inst, inst_len, rel, ry);
     lemma_scalar_obs_preserves_ymm(inst, inst_len, rel, ry);
-}
-
-/// For any non-SIMD, non-external, non-`PortOut`, non-`Iretq` instruction, `eval_inst_ext_spec`
-/// equals `eval_inst_spec`.
-proof fn lemma_simd_leaf_inst_ext_eq(
-    inst: X86Inst,
-    inst_len: u64,
-    ext: ExtStepInput,
-    s: SpecConcreteState,
-)
-    requires
-        !matches!(inst, X86Inst::PortOut { .. } | X86Inst::PortIn { .. } | X86Inst::Rdrand { .. } | X86Inst::Rdseed { .. } | X86Inst::Cpuid | X86Inst::Rdtsc | X86Inst::Hlt | X86Inst::Iretq | X86Inst::Ud2),
-    ensures
-        eval_inst_ext_spec(inst, inst_len, ext, s) == eval_inst_spec(inst, inst_len, s),
-{
-    reveal(eval_inst_ext_spec);
 }
 
 #[verifier::spinoff_prover]
@@ -2509,8 +2564,25 @@ proof fn lemma_eval_simd_preserves_irq(
     reveal(eval_simd_inst_spec);
 }
 
+proof fn lemma_eval_inst_ext_simd_eq(
+    si: SimdInst,
+    inst_len: u64,
+    ext: ExtStepInput,
+    s: SpecConcreteState,
+)
+    requires
+        eval_inst_spec(X86Inst::Simd(si), inst_len, s).is_some(),
+    ensures
+        eval_inst_ext_spec(X86Inst::Simd(si), inst_len, ext, s) == eval_inst_spec(X86Inst::Simd(si), inst_len, s),
+        eval_simd_inst_spec(si, inst_len, s).is_some(),
+        eval_simd_inst_spec(si, inst_len, s).unwrap().0 == eval_inst_spec(X86Inst::Simd(si), inst_len, s).unwrap().0,
+{
+    reveal(eval_inst_ext_spec);
+    reveal(eval_inst_raw_spec);
+}
+
 #[verifier::spinoff_prover]
-#[verifier::rlimit(120)]
+#[verifier::rlimit(200)]
 proof fn lemma_simd_step_extends_inv(
     func: FuncCert<'_>,
     m3_func_opt: Option<M3FuncCert<'_>>,
@@ -2720,22 +2792,8 @@ proof fn lemma_simd_step_extends_inv(
         let (s2_next, obs2) = eval_inst_spec(X86Inst::Simd(si), inst_len, s2_dma).unwrap();
         lemma_simd_step_ct_noninterference(si, inst_len, rel_dma, param_env1, s1_dma);
         lemma_simd_step_ct_noninterference(si, inst_len, rel_dma, param_env2, s2_dma);
-        assert(eval_inst_ext_spec(X86Inst::Simd(si), inst_len, ext, s1_dma) == Some((s1_next, obs1))) by {
-            reveal(eval_inst_ext_spec);
-            reveal(eval_inst_raw_spec);
-        };
-        assert(eval_inst_ext_spec(X86Inst::Simd(si), inst_len, ext, s2_dma) == Some((s2_next, obs2))) by {
-            reveal(eval_inst_ext_spec);
-            reveal(eval_inst_raw_spec);
-        };
-        assert(eval_simd_inst_spec(si, inst_len, s1_dma).unwrap().0 == s1_next) by {
-            reveal(eval_inst_ext_spec);
-            reveal(eval_inst_raw_spec);
-        };
-        assert(eval_simd_inst_spec(si, inst_len, s2_dma).unwrap().0 == s2_next) by {
-            reveal(eval_inst_ext_spec);
-            reveal(eval_inst_raw_spec);
-        };
+        lemma_eval_inst_ext_simd_eq(si, inst_len, ext, s1_dma);
+        lemma_eval_inst_ext_simd_eq(si, inst_len, ext, s2_dma);
         lemma_exec_one_step_no_rel(code, code_base, rps, spec_ext_drop(ext_tape, idx), s1_i, X86Inst::Simd(si), inst_len, s1_next, obs1);
         lemma_exec_one_step_no_rel(code, code_base, rps, spec_ext_drop(ext_tape, idx), s2_i, X86Inst::Simd(si), inst_len, s2_next, obs2);
         lemma_exec_concrete_steps_concat(code, code_base, rps, ext_tape, s1, idx, 1);
@@ -3000,11 +3058,10 @@ proof fn lemma_scalar_step_extends_inv(
         let rel_step_y = SpecRelState { ymm: Some(ry), ..rel_step_no };
         assert(spec_step_inst_ct(inst, inst_len, rel_dma_y) == Some(rel_step_y));
 
-        lemma_step_ct_noninterference(inst, inst_len, rel_dma_y, rel_step_y, param_env1, param_env2, s1_dma, s2_dma);
-        let (s1_next, obs1) = eval_inst_spec(inst, inst_len, s1_dma).unwrap();
-        let (s2_next, obs2) = eval_inst_spec(inst, inst_len, s2_dma).unwrap();
-        lemma_simd_leaf_inst_ext_eq(inst, inst_len, ext, s1_dma);
-        lemma_simd_leaf_inst_ext_eq(inst, inst_len, ext, s2_dma);
+        lemma_step_ext_single_refinement(inst, inst_len, ext, rel_dma_y, rel_step_y, param_env1, s1_dma);
+        lemma_step_ext_single_refinement(inst, inst_len, ext, rel_dma_y, rel_step_y, param_env2, s2_dma);
+        let (s1_next, obs1) = eval_inst_ext_spec(inst, inst_len, ext, s1_dma).unwrap();
+        let (s2_next, obs2) = eval_inst_ext_spec(inst, inst_len, ext, s2_dma).unwrap();
         lemma_collect_releases_empty_at_rip(rps, s1_dma);
         lemma_collect_releases_empty_at_rip(rps, s2_dma);
         assert(s1_dma.rip == pre_core.rip && s2_dma.rip == pre_core.rip);
@@ -3061,10 +3118,8 @@ proof fn lemma_scalar_step_extends_inv(
             assert(rel_step_no.rip == rel_step_y.rip);
             assert(rel_step_no.ymm.is_none());
         };
-        lemma_step_single_refinement(inst, inst_len, rel_dma_y, rel_step_y, param_env1, s1_dma);
-        lemma_step_single_refinement(inst, inst_len, rel_dma_y, rel_step_y, param_env2, s2_dma);
-        lemma_simd_leaf_inst_ext_eq(inst, inst_len, ext, s1_dma);
-        lemma_simd_leaf_inst_ext_eq(inst, inst_len, ext, s2_dma);
+        lemma_step_ext_single_refinement(inst, inst_len, ext, rel_dma_y, rel_step_y, param_env1, s1_dma);
+        lemma_step_ext_single_refinement(inst, inst_len, ext, rel_dma_y, rel_step_y, param_env2, s2_dma);
         assert(eval_inst_ext_spec(inst, inst_len, ext, s1_dma) == Some((s1_next, spec_step_obs_ct(inst, inst_len, rel_dma_no))));
         assert(eval_inst_ext_spec(inst, inst_len, ext, s2_dma) == Some((s2_next, spec_step_obs_ct(inst, inst_len, rel_dma_no))));
         assert(spec_region_invs_hold(block.nodes@, func.regions@, func.region_invs@, env_post, s1_next));
@@ -3806,11 +3861,10 @@ proof fn lemma_simd_term_branch_sound(
         let rel_step_y = SpecRelState { ymm: Some(ry), ..rel_step_no };
         lemma_scalar_step_preserves_ymm(term_inst, term_len, rel_dma_no, ry);
         lemma_step_single_refinement(term_inst, term_len, rel_dma_y, rel_step_y, param_env1, s1_dma);
-        lemma_step_single_refinement(term_inst, term_len, rel_dma_y, rel_step_y, param_env2, s2_dma);
-        let (s1_m, obs1) = eval_inst_spec(term_inst, term_len, s1_dma).unwrap();
-        let (s2_m, obs2) = eval_inst_spec(term_inst, term_len, s2_dma).unwrap();
-        lemma_simd_leaf_inst_ext_eq(term_inst, term_len, ext, s1_dma);
-        lemma_simd_leaf_inst_ext_eq(term_inst, term_len, ext, s2_dma);
+        lemma_step_ext_single_refinement(term_inst, term_len, ext, rel_dma_y, rel_step_y, param_env1, s1_dma);
+        lemma_step_ext_single_refinement(term_inst, term_len, ext, rel_dma_y, rel_step_y, param_env2, s2_dma);
+        let (s1_m, obs1) = eval_inst_ext_spec(term_inst, term_len, ext, s1_dma).unwrap();
+        let (s2_m, obs2) = eval_inst_ext_spec(term_inst, term_len, ext, s2_dma).unwrap();
         assert(eval_inst_ext_spec(term_inst, term_len, ext, s1_dma) == Some((s1_m, spec_step_obs_ct(term_inst, term_len, rel_dma_no))));
         assert(eval_inst_ext_spec(term_inst, term_len, ext, s2_dma) == Some((s2_m, spec_step_obs_ct(term_inst, term_len, rel_dma_no))));
         assert(s1_dma.rip == core.rip && s2_dma.rip == core.rip);
@@ -3878,6 +3932,53 @@ proof fn lemma_simd_term_branch_sound(
         assert(tr1_m.final_state == s1_m && tr2_m.final_state == s2_m);
         assert(tr1_m.obs == tr2_m.obs && tr1_m.released.len() == 0 && tr2_m.released.len() == 0 && s1_m.rip == s2_m.rip);
     };
+}
+
+/// Helper: proves single-step `ext` refinement + observation/RIP equality for a scalar
+/// terminator instruction inside a `uses_simd == true` leaf function.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(80)]
+proof fn lemma_simd_term_ret_step_pair(
+    term_inst: X86Inst,
+    term_len: u64,
+    ext: ExtStepInput,
+    rel_dma_no: SpecRelState,
+    rel_step_no: SpecRelState,
+    rel_dma_y: SpecRelState,
+    rel_step_y: SpecRelState,
+    ry: Seq<SecByte>,
+    param_env1: Seq<u8>,
+    param_env2: Seq<u8>,
+    s1_dma: SpecConcreteState,
+    s2_dma: SpecConcreteState,
+)
+    requires
+        rel_dma_no.ymm.is_none(),
+        rel_step_no.ymm.is_none(),
+        rel_dma_y == (SpecRelState { ymm: Some(ry), ..rel_dma_no }),
+        rel_step_y == (SpecRelState { ymm: Some(ry), ..rel_step_no }),
+        spec_step_inst_ct(term_inst, term_len, rel_dma_no) == Some(rel_step_no),
+        spec_step_inst_ct(term_inst, term_len, rel_dma_y) == Some(rel_step_y),
+        spec_step_obs_ct(term_inst, term_len, rel_dma_y) == spec_step_obs_ct(term_inst, term_len, rel_dma_no),
+        rel_matches(rel_dma_y, param_env1, s1_dma),
+        rel_matches(rel_dma_y, param_env2, s2_dma),
+    ensures
+        eval_inst_ext_spec(term_inst, term_len, ext, s1_dma).is_some(),
+        eval_inst_ext_spec(term_inst, term_len, ext, s2_dma).is_some(),
+        eval_inst_ext_spec(term_inst, term_len, ext, s1_dma).unwrap().1 == spec_step_obs_ct(term_inst, term_len, rel_dma_no),
+        eval_inst_ext_spec(term_inst, term_len, ext, s2_dma).unwrap().1 == spec_step_obs_ct(term_inst, term_len, rel_dma_no),
+        eval_inst_ext_spec(term_inst, term_len, ext, s1_dma).unwrap().1 == eval_inst_ext_spec(term_inst, term_len, ext, s2_dma).unwrap().1,
+        rel_matches(rel_dma_no, param_env1, s1_dma),
+        rel_matches(rel_dma_no, param_env2, s2_dma),
+        rel_matches(rel_step_y, param_env1, eval_inst_ext_spec(term_inst, term_len, ext, s1_dma).unwrap().0),
+        rel_matches(rel_step_y, param_env2, eval_inst_ext_spec(term_inst, term_len, ext, s2_dma).unwrap().0),
+        rel_matches(rel_step_no, param_env1, eval_inst_ext_spec(term_inst, term_len, ext, s1_dma).unwrap().0),
+        rel_matches(rel_step_no, param_env2, eval_inst_ext_spec(term_inst, term_len, ext, s2_dma).unwrap().0),
+        eval_inst_ext_spec(term_inst, term_len, ext, s1_dma).unwrap().0.rip == rel_step_no.rip,
+        eval_inst_ext_spec(term_inst, term_len, ext, s2_dma).unwrap().0.rip == rel_step_no.rip,
+{
+    lemma_step_ext_single_refinement(term_inst, term_len, ext, rel_dma_y, rel_step_y, param_env1, s1_dma);
+    lemma_step_ext_single_refinement(term_inst, term_len, ext, rel_dma_y, rel_step_y, param_env2, s2_dma);
 }
 
 /// Helper: proves `spec_m3_block_local_sound_core` for `BlockTermCert::Ret` in a `uses_simd == true` leaf function.
@@ -4102,11 +4203,12 @@ proof fn lemma_simd_term_ret_sound(
         let rel_step_no = spec_step_inst_ct(term_inst, term_len, rel_dma_no).unwrap();
         let rel_step_y = SpecRelState { ymm: Some(ry), ..rel_step_no };
         lemma_scalar_step_preserves_ymm(term_inst, term_len, rel_dma_no, ry);
-        lemma_step_ct_noninterference(term_inst, term_len, rel_dma_y, rel_step_y, param_env1, param_env2, s1_dma, s2_dma);
-        let (s1_m, obs1) = eval_inst_spec(term_inst, term_len, s1_dma).unwrap();
-        let (s2_m, obs2) = eval_inst_spec(term_inst, term_len, s2_dma).unwrap();
-        lemma_simd_leaf_inst_ext_eq(term_inst, term_len, ext, s1_dma);
-        lemma_simd_leaf_inst_ext_eq(term_inst, term_len, ext, s2_dma);
+        lemma_simd_term_ret_step_pair(
+            term_inst, term_len, ext, rel_dma_no, rel_step_no, rel_dma_y, rel_step_y, ry,
+            param_env1, param_env2, s1_dma, s2_dma,
+        );
+        let (s1_m, obs1) = eval_inst_ext_spec(term_inst, term_len, ext, s1_dma).unwrap();
+        let (s2_m, obs2) = eval_inst_ext_spec(term_inst, term_len, ext, s2_dma).unwrap();
         assert(s1_dma.rip == core.rip && s2_dma.rip == core.rip);
         lemma_exec_one_step_no_rel(code, code_base, rps, spec_ext_drop(ext_tape, nh), s1_n, term_inst, term_len, s1_m, obs1);
         lemma_exec_one_step_no_rel(code, code_base, rps, spec_ext_drop(ext_tape, nh), s2_n, term_inst, term_len, s2_m, obs2);
@@ -4144,10 +4246,6 @@ proof fn lemma_simd_term_ret_sound(
             func.func_nodes@, block.nodes@, func.exit_ymm.unwrap().bytes@, ymm.bytes@,
             env_dma, exit_env, param_env2, s2_m.ymm,
         );
-        lemma_step_single_refinement(term_inst, term_len, rel_dma_y, rel_step_y, param_env1, s1_dma);
-        lemma_step_single_refinement(term_inst, term_len, rel_dma_y, rel_step_y, param_env2, s2_dma);
-        lemma_simd_leaf_inst_ext_eq(term_inst, term_len, ext, s1_dma);
-        lemma_simd_leaf_inst_ext_eq(term_inst, term_len, ext, s2_dma);
         assert(eval_inst_ext_spec(term_inst, term_len, ext, s1_dma) == Some((s1_m, spec_step_obs_ct(term_inst, term_len, rel_dma_no))));
         assert(eval_inst_ext_spec(term_inst, term_len, ext, s2_dma) == Some((s2_m, spec_step_obs_ct(term_inst, term_len, rel_dma_no))));
         assert(rel_matches(rel_dma_no, param_env1, s1_dma) && rel_matches(rel_dma_no, param_env2, s2_dma));
@@ -4741,8 +4839,6 @@ proof fn lemma_simd_term_fallthrough_sound(
         let env_ext = spec_m3_post_env(block.nodes@, func.regions@, pre_core, pre_ovs, cur_var, cur_var, None, None, term_inst, term_len, ext, env_dma);
         let (s1_m, obs1) = eval_inst_ext_spec(term_inst, term_len, ext, s1_dma).unwrap();
         let (s2_m, obs2) = eval_inst_ext_spec(term_inst, term_len, ext, s2_dma).unwrap();
-        lemma_simd_leaf_inst_ext_eq(term_inst, term_len, ext, s1_dma);
-        lemma_simd_leaf_inst_ext_eq(term_inst, term_len, ext, s2_dma);
         lemma_scalar_eval_preserves_ymm(term_inst, term_len, ext, s1_dma, s1_m, obs1);
         lemma_scalar_eval_preserves_ymm(term_inst, term_len, ext, s2_dma, s2_m, obs2);
         assert(s1_dma.rip == pre_core.rip && s2_dma.rip == pre_core.rip);

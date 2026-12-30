@@ -783,6 +783,7 @@ pub open spec fn eval_sext_lea_spec(
 pub open spec fn eval_alu_bin_spec(
     inst: X86Inst,
     inst_len: u64,
+    ext: ExtStepInput,
     s: SpecConcreteState,
 ) -> Option<(SpecConcreteState, SpecObs)> {
     let curr_rip = s.rip;
@@ -800,8 +801,14 @@ pub open spec fn eval_alu_bin_spec(
                         Some(va) => {
                             let mr = if dst_mem.is_some() { dst_mem } else { src_mem };
                             let is_cmp_test = bin_op == AluOp::Cmp || bin_op == AluOp::Test;
+                            let is_logic = bin_op == AluOp::And || bin_op == AluOp::Or || bin_op == AluOp::Xor || bin_op == AluOp::Test;
                             let mw = if is_cmp_test { None } else { dst_mem };
-                            let (res, f_out) = spec_compute_alu(bin_op, width, va, vb, s.flags.cf, s.flags.df);
+                            let (res, f_raw) = spec_compute_alu(bin_op, width, va, vb, s.flags.cf, s.flags.df);
+                            let f_out = if is_logic {
+                                ArchFlags { af: ext.undef_flags.af, ..f_raw }
+                            } else {
+                                f_raw
+                            };
                             if is_cmp_test {
                                 Some((
                                     SpecConcreteState { flags: f_out, rip: fallthrough, ..s },
@@ -859,6 +866,7 @@ pub open spec fn eval_alu_unary_spec(
 pub open spec fn eval_shift_spec(
     inst: X86Inst,
     inst_len: u64,
+    ext: ExtStepInput,
     s: SpecConcreteState,
 ) -> Option<(SpecConcreteState, SpecObs)> {
     let curr_rip = s.rip;
@@ -875,7 +883,24 @@ pub open spec fn eval_shift_spec(
             match spec_resolve_rm_concrete(s, dst, width, fallthrough) {
                 Some((loc, dm)) => match spec_read_loc_concrete(s, loc, width, has_rex) {
                     Some(va) => {
-                        let (res, f_out) = spec_compute_shift(sh_op, width, va, raw_c, s.flags);
+                        let (res, f_raw) = spec_compute_shift(sh_op, width, va, raw_c, s.flags);
+                        let cnt = (raw_c & spec_shift_mask(width)) as u64;
+                        let bits = spec_width_bits(width);
+                        let f_out = if cnt == 0u64 {
+                            f_raw
+                        } else if matches!(sh_op, ShiftOp::Rol | ShiftOp::Ror) {
+                            ArchFlags {
+                                of: if cnt > 1u64 { ext.undef_flags.of } else { f_raw.of },
+                                ..f_raw
+                            }
+                        } else {
+                            ArchFlags {
+                                cf: if cnt > bits { ext.undef_flags.cf } else { f_raw.cf },
+                                af: ext.undef_flags.af,
+                                of: if cnt > 1u64 { ext.undef_flags.of } else { f_raw.of },
+                                ..f_raw
+                            }
+                        };
                         match spec_write_loc_concrete(s, loc, width, has_rex, res, f_out, fallthrough) {
                             Some(s2) => Some((
                                 s2,
@@ -897,6 +922,7 @@ pub open spec fn eval_shift_spec(
 pub open spec fn eval_dshift_bt_spec(
     inst: X86Inst,
     inst_len: u64,
+    ext: ExtStepInput,
     s: SpecConcreteState,
 ) -> Option<(SpecConcreteState, SpecObs)> {
     let curr_rip = s.rip;
@@ -917,7 +943,34 @@ pub open spec fn eval_dshift_bt_spec(
                 match spec_resolve_rm_concrete(s, dst, width, fallthrough) {
                     Some((loc, dm)) => match spec_read_loc_concrete(s, loc, width, true) {
                         Some(vd) => {
-                            let (res, f_out) = spec_compute_double_shift(left, width, vd, vs, raw_c, s.flags);
+                            let cnt = (raw_c & spec_shift_mask(width)) as u64;
+                            let bits = spec_width_bits(width);
+                            let (res, f_out) = if cnt == 0u64 {
+                                spec_compute_double_shift(left, width, vd, vs, raw_c, s.flags)
+                            } else if cnt > bits {
+                                (
+                                    ext.undef_val & spec_width_mask(width),
+                                    ArchFlags {
+                                        cf: ext.undef_flags.cf,
+                                        pf: ext.undef_flags.pf,
+                                        af: ext.undef_flags.af,
+                                        zf: ext.undef_flags.zf,
+                                        sf: ext.undef_flags.sf,
+                                        of: ext.undef_flags.of,
+                                        df: s.flags.df,
+                                    },
+                                )
+                            } else {
+                                let (r, f_raw) = spec_compute_double_shift(left, width, vd, vs, raw_c, s.flags);
+                                (
+                                    r,
+                                    ArchFlags {
+                                        af: ext.undef_flags.af,
+                                        of: if cnt > 1u64 { ext.undef_flags.of } else { f_raw.of },
+                                        ..f_raw
+                                    },
+                                )
+                            };
                             match spec_write_loc_concrete(s, loc, width, true, res, f_out, fallthrough) {
                                 Some(s2) => Some((
                                     s2,
@@ -945,7 +998,15 @@ pub open spec fn eval_dshift_bt_spec(
                             let bits = spec_width_bits(width);
                             let bidx = vb & bits.wrapping_sub(1u64);
                             let cf = ((va >> bidx) & 1u64) != 0u64;
-                            let f_out = ArchFlags { cf, pf: false, af: false, zf: s.flags.zf, sf: false, of: false, df: s.flags.df };
+                            let f_out = ArchFlags {
+                                cf,
+                                pf: ext.undef_flags.pf,
+                                af: ext.undef_flags.af,
+                                zf: s.flags.zf,
+                                sf: ext.undef_flags.sf,
+                                of: ext.undef_flags.of,
+                                df: s.flags.df,
+                            };
                             if set_bit {
                                 let res = (va | (1u64 << bidx)) & spec_width_mask(width);
                                 match spec_write_loc_concrete(s, loc, width, true, res, f_out, fallthrough) {
@@ -1182,6 +1243,7 @@ pub open spec fn spec_step_bmi2_adx_obs_ct(
 pub open spec fn eval_mul_div_spec(
     inst: X86Inst,
     inst_len: u64,
+    ext: ExtStepInput,
     s: SpecConcreteState,
 ) -> Option<(SpecConcreteState, SpecObs)> {
     let curr_rip = s.rip;
@@ -1194,7 +1256,15 @@ pub open spec fn eval_mul_div_spec(
                         Some(vb) => {
                             let va = spec_read_reg_concrete(s.regs, 0u8, width, true);
                             let (lo, hi, ovf) = spec_compute_mul128(signed, width, va, vb);
-                            let f_out = ArchFlags { cf: ovf, pf: false, af: false, zf: false, sf: false, of: ovf, df: s.flags.df };
+                            let f_out = ArchFlags {
+                                cf: ovf,
+                                pf: ext.undef_flags.pf,
+                                af: ext.undef_flags.af,
+                                zf: ext.undef_flags.zf,
+                                sf: ext.undef_flags.sf,
+                                of: ovf,
+                                df: s.flags.df,
+                            };
                             let regs_out = if width == Width::W8 {
                                 spec_write_reg_concrete(s.regs, 0u8, Width::W16, true, lo)
                             } else {
@@ -1218,7 +1288,15 @@ pub open spec fn eval_mul_div_spec(
                             Some(vb) => {
                                 let va = spec_read_reg_concrete(s.regs, dst_reg, width, true);
                                 let (lo, _hi, ovf) = spec_compute_mul128(true, width, va, vb);
-                                let f_out = ArchFlags { cf: ovf, pf: false, af: false, zf: false, sf: false, of: ovf, df: s.flags.df };
+                                let f_out = ArchFlags {
+                                    cf: ovf,
+                                    pf: ext.undef_flags.pf,
+                                    af: ext.undef_flags.af,
+                                    zf: ext.undef_flags.zf,
+                                    sf: ext.undef_flags.sf,
+                                    of: ovf,
+                                    df: s.flags.df,
+                                };
                                 Some((
                                     SpecConcreteState {
                                         regs: spec_write_reg_concrete(s.regs, dst_reg, width, true, lo),
@@ -1241,7 +1319,15 @@ pub open spec fn eval_mul_div_spec(
                         Some((loc, mr)) => match spec_read_loc_concrete(s, loc, width, true) {
                             Some(va) => {
                                 let (lo, _hi, ovf) = spec_compute_mul128(true, width, va, imm);
-                                let f_out = ArchFlags { cf: ovf, pf: false, af: false, zf: false, sf: false, of: ovf, df: s.flags.df };
+                                let f_out = ArchFlags {
+                                    cf: ovf,
+                                    pf: ext.undef_flags.pf,
+                                    af: ext.undef_flags.af,
+                                    zf: ext.undef_flags.zf,
+                                    sf: ext.undef_flags.sf,
+                                    of: ovf,
+                                    df: s.flags.df,
+                                };
                                 Some((
                                     SpecConcreteState {
                                         regs: spec_write_reg_concrete(s.regs, dst_reg, width, true, lo),
@@ -1282,7 +1368,15 @@ pub open spec fn eval_mul_div_spec(
                                     let r1 = spec_write_reg_concrete(s.regs, 0u8, width, true, q);
                                     spec_write_reg_concrete(r1, 2u8, width, true, r)
                                 };
-                                let f_out = ArchFlags { cf: false, pf: false, af: false, zf: false, sf: false, of: false, df: s.flags.df };
+                                let f_out = ArchFlags {
+                                    cf: ext.undef_flags.cf,
+                                    pf: ext.undef_flags.pf,
+                                    af: ext.undef_flags.af,
+                                    zf: ext.undef_flags.zf,
+                                    sf: ext.undef_flags.sf,
+                                    of: ext.undef_flags.of,
+                                    df: s.flags.df,
+                                };
                                 Some((
                                     SpecConcreteState { regs: regs_out, flags: f_out, rip: fallthrough, ..s },
                                     SpecObs {
@@ -1807,16 +1901,18 @@ pub open spec fn eval_rmw_spec(
                                     }
                                 }
                                 DstLoc::RegLoc(_) => {
-                                    let regs_acc = if eq {
-                                        s.regs
+                                    if eq {
+                                        match spec_write_loc_concrete(s, loc, width, has_rex, vs, f_out, fallthrough) {
+                                            Some(s_post) => Some((s_post, spec_obs_base(curr_rip, fallthrough))),
+                                            None => None,
+                                        }
                                     } else {
-                                        spec_write_reg_concrete(s.regs, 0u8, width, true, vd)
-                                    };
-                                    let s_acc = SpecConcreteState { regs: regs_acc, ..s };
-                                    let wval = if eq { vs } else { vd };
-                                    match spec_write_loc_concrete(s_acc, loc, width, has_rex, wval, f_out, fallthrough) {
-                                        Some(s_post) => Some((s_post, spec_obs_base(curr_rip, fallthrough))),
-                                        None => None,
+                                        // Real Intel/AMD x86-64 silicon and QEMU TCG do NOT write `dst` on
+                                        // register-dst `CMPXCHG` mismatch (preserving upper 32 bits on W32);
+                                        // only the accumulator (`r0`) is updated (zero-extending RAX on W32).
+                                        let regs_acc = spec_write_reg_concrete(s.regs, 0u8, width, true, vd);
+                                        let s_post = SpecConcreteState { regs: regs_acc, flags: f_out, rip: fallthrough, ..s };
+                                        Some((s_post, spec_obs_base(curr_rip, fallthrough)))
                                     }
                                 }
                             }
@@ -1901,15 +1997,15 @@ pub open spec fn eval_inst_raw_spec(
         X86Inst::Movsx { .. } | X86Inst::Cdqe { .. } | X86Inst::Cqo { .. } | X86Inst::Lea { .. } =>
             eval_sext_lea_spec(inst, inst_len, s),
         X86Inst::AluBin { .. } =>
-            eval_alu_bin_spec(inst, inst_len, s),
+            eval_alu_bin_spec(inst, inst_len, spec_default_ext_input(), s),
         X86Inst::AluUnary { .. } =>
             eval_alu_unary_spec(inst, inst_len, s),
         X86Inst::Shift { .. } =>
-            eval_shift_spec(inst, inst_len, s),
+            eval_shift_spec(inst, inst_len, spec_default_ext_input(), s),
         X86Inst::DoubleShift { .. } | X86Inst::BitTest { .. } =>
-            eval_dshift_bt_spec(inst, inst_len, s),
+            eval_dshift_bt_spec(inst, inst_len, spec_default_ext_input(), s),
         X86Inst::Mul { .. } | X86Inst::Div { .. } =>
-            eval_mul_div_spec(inst, inst_len, s),
+            eval_mul_div_spec(inst, inst_len, spec_default_ext_input(), s),
         X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. } =>
             eval_bmi2_adx_spec(inst, inst_len, s),
         X86Inst::Simd(si) =>
@@ -1943,6 +2039,10 @@ pub open spec fn eval_inst_ext_spec(
     s: SpecConcreteState,
 ) -> Option<(SpecConcreteState, SpecObs)> {
     let raw = match inst {
+        X86Inst::AluBin { .. } => eval_alu_bin_spec(inst, inst_len, ext, s),
+        X86Inst::Shift { .. } => eval_shift_spec(inst, inst_len, ext, s),
+        X86Inst::DoubleShift { .. } | X86Inst::BitTest { .. } => eval_dshift_bt_spec(inst, inst_len, ext, s),
+        X86Inst::Mul { .. } | X86Inst::Div { .. } => eval_mul_div_spec(inst, inst_len, ext, s),
         X86Inst::PortIn { .. } | X86Inst::PortOut { .. } => eval_port_io_spec(inst, inst_len, ext, s),
         X86Inst::Rdrand { .. } | X86Inst::Rdseed { .. } => eval_hw_rng_spec(inst, inst_len, ext, s),
         X86Inst::Cpuid | X86Inst::Rdtsc => eval_cpuid_rdtsc_spec(inst, inst_len, ext, s),
@@ -3132,14 +3232,12 @@ pub open spec fn spec_step_rmw_ct(
                                             spec_write_loc_ct(rel_acc, loc, width, has_rex, sw_w, rf_out, fallthrough)
                                         }
                                         DstLoc::RegLoc(_) => {
-                                            let regs_acc = if eq {
-                                                rel.regs
+                                            if eq {
+                                                spec_write_loc_ct(rel, loc, width, has_rex, sw_s, rf_out, fallthrough)
                                             } else {
-                                                spec_write_reg_rel(rel.regs, 0u8, width, true, sw_d)
-                                            };
-                                            let rel_acc = SpecRelState { regs: regs_acc, ..rel };
-                                            let sw_w = if eq { sw_s } else { sw_d };
-                                            spec_write_loc_ct(rel_acc, loc, width, has_rex, sw_w, rf_out, fallthrough)
+                                                let regs_acc = spec_write_reg_rel(rel.regs, 0u8, width, true, sw_d);
+                                                Some(SpecRelState { regs: regs_acc, flags: rf_out, rip: fallthrough, ..rel })
+                                            }
                                         }
                                     }
                                 }
@@ -4229,22 +4327,32 @@ proof fn lemma_eval_rmw_mem_write_frame(
             let v_acc = spec_read_reg_concrete(s.regs, 0u8, width, true);
             let (_, f_out) = spec_compute_alu(AluOp::Cmp, width, v_acc, vd, false, s.flags.df);
             let eq = f_out.zf;
-            let regs_acc = if eq {
-                s.regs
-            } else {
-                spec_write_reg_concrete(s.regs, 0u8, width, true, vd)
-            };
-            let s_acc = SpecConcreteState { regs: regs_acc, ..s };
-            let wval = if eq { vs } else { vd };
             reveal(spec_resolve_rm_concrete);
-            lemma_write_loc_concrete_frame(s_acc, loc, width, has_rex, wval, f_out, fallthrough);
+            match loc {
+                DstLoc::MemLoc(_) => {
+                    let regs_acc = if eq {
+                        s.regs
+                    } else {
+                        spec_write_reg_concrete(s.regs, 0u8, width, true, vd)
+                    };
+                    let s_acc = SpecConcreteState { regs: regs_acc, ..s };
+                    let wval = if eq { vs } else { vd };
+                    lemma_write_loc_concrete_frame(s_acc, loc, width, has_rex, wval, f_out, fallthrough);
+                }
+                DstLoc::RegLoc(_) => {
+                    if eq {
+                        lemma_write_loc_concrete_frame(s, loc, width, has_rex, vs, f_out, fallthrough);
+                    }
+                }
+            }
         }
         _ => {}
     }
 }
 
 #[verifier::spinoff_prover]
-#[verifier::rlimit(35)]
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
 proof fn lemma_eval_shifts_mem_write_frame(
     inst: X86Inst,
     inst_len: u64,
@@ -4278,7 +4386,21 @@ proof fn lemma_eval_shifts_mem_write_frame(
             };
             let (loc, _) = spec_resolve_rm_concrete(s, dst, width, fallthrough).unwrap();
             let va = spec_read_loc_concrete(s, loc, width, has_rex).unwrap();
-            let (res, f_out) = spec_compute_shift(sh_op, width, va, raw_c, s.flags);
+            let (res, f_raw) = spec_compute_shift(sh_op, width, va, raw_c, s.flags);
+            let cnt = (raw_c & spec_shift_mask(width)) as u64;
+            let bits = spec_width_bits(width);
+            let f_out = if cnt == 0u64 {
+                f_raw
+            } else if matches!(sh_op, ShiftOp::Rol | ShiftOp::Ror) {
+                ArchFlags { of: if cnt > 1u64 { ext.undef_flags.of } else { f_raw.of }, ..f_raw }
+            } else {
+                ArchFlags {
+                    cf: if cnt > bits { ext.undef_flags.cf } else { f_raw.cf },
+                    af: ext.undef_flags.af,
+                    of: if cnt > 1u64 { ext.undef_flags.of } else { f_raw.of },
+                    ..f_raw
+                }
+            };
             reveal(spec_resolve_rm_concrete);
             lemma_write_loc_concrete_frame(s, loc, width, has_rex, res, f_out, fallthrough);
         }
@@ -4291,7 +4413,34 @@ proof fn lemma_eval_shifts_mem_write_frame(
             let vs = spec_read_reg_concrete(s.regs, src_reg, width, true);
             let (loc, _) = spec_resolve_rm_concrete(s, dst, width, fallthrough).unwrap();
             let vd = spec_read_loc_concrete(s, loc, width, true).unwrap();
-            let (res, f_out) = spec_compute_double_shift(left, width, vd, vs, raw_c, s.flags);
+            let cnt = (raw_c & spec_shift_mask(width)) as u64;
+            let bits = spec_width_bits(width);
+            let (res, f_out) = if cnt == 0u64 {
+                spec_compute_double_shift(left, width, vd, vs, raw_c, s.flags)
+            } else if cnt > bits {
+                (
+                    ext.undef_val & spec_width_mask(width),
+                    ArchFlags {
+                        cf: ext.undef_flags.cf,
+                        pf: ext.undef_flags.pf,
+                        af: ext.undef_flags.af,
+                        zf: ext.undef_flags.zf,
+                        sf: ext.undef_flags.sf,
+                        of: ext.undef_flags.of,
+                        df: s.flags.df,
+                    },
+                )
+            } else {
+                let (r, f_raw) = spec_compute_double_shift(left, width, vd, vs, raw_c, s.flags);
+                (
+                    r,
+                    ArchFlags {
+                        af: ext.undef_flags.af,
+                        of: if cnt > 1u64 { ext.undef_flags.of } else { f_raw.of },
+                        ..f_raw
+                    },
+                )
+            };
             reveal(spec_resolve_rm_concrete);
             lemma_write_loc_concrete_frame(s, loc, width, true, res, f_out, fallthrough);
         }
@@ -4304,7 +4453,15 @@ proof fn lemma_eval_shifts_mem_write_frame(
                 let bits = spec_width_bits(width);
                 let bidx = vb & bits.wrapping_sub(1u64);
                 let cf = ((va >> bidx) & 1u64) != 0u64;
-                let f_out = ArchFlags { cf, pf: false, af: false, zf: s.flags.zf, sf: false, of: false, df: s.flags.df };
+                let f_out = ArchFlags {
+                    cf,
+                    pf: ext.undef_flags.pf,
+                    af: ext.undef_flags.af,
+                    zf: s.flags.zf,
+                    sf: ext.undef_flags.sf,
+                    of: ext.undef_flags.of,
+                    df: s.flags.df,
+                };
                 let res = (va | (1u64 << bidx)) & spec_width_mask(width);
                 reveal(spec_resolve_rm_concrete);
                 lemma_write_loc_concrete_frame(s, loc, width, true, res, f_out, fallthrough);
@@ -4498,14 +4655,65 @@ proof fn lemma_eval_simd_mem_write_frame(
 }
 
 #[verifier::spinoff_prover]
-#[verifier::rlimit(120)]
-pub proof fn lemma_eval_inst_mem_write_frame(
+#[verifier::rlimit(60)]
+proof fn lemma_eval_alu_bin_mem_write_frame(
     inst: X86Inst,
     inst_len: u64,
     ext: ExtStepInput,
     s: SpecConcreteState,
 )
     requires
+        matches!(inst, X86Inst::AluBin { .. }),
+        eval_inst_ext_spec(inst, inst_len, ext, s).is_some(),
+    ensures
+        ({
+            let (s_next, obs) = eval_inst_ext_spec(inst, inst_len, ext, s).unwrap();
+            match obs.mem_write {
+                None => s_next.mem == s.mem,
+                Some((w_addr, w_len)) =>
+                    (w_addr as int) + (w_len as int) <= (u64::MAX as int) + 1
+                    && (forall|a: u64| !((w_addr as int) <= (a as int) && (a as int) < (w_addr as int) + (w_len as int)) ==>
+                        #[trigger] s_next.mem[a] == s.mem[a]),
+            }
+        }),
+{
+    reveal(eval_inst_ext_spec);
+    reveal(eval_alu_bin_spec);
+    let fallthrough = s.rip.wrapping_add(inst_len);
+    if let X86Inst::AluBin { bin_op, width, has_rex, dst, src_op } = inst {
+        let is_cmp_test = bin_op == AluOp::Cmp || bin_op == AluOp::Test;
+        if !is_cmp_test {
+            let (loc, _) = spec_resolve_rm_concrete(s, dst, width, fallthrough).unwrap();
+            let (vb, _) = spec_read_operand_concrete(s, src_op, width, has_rex, fallthrough).unwrap();
+            let va = spec_read_loc_concrete(s, loc, width, has_rex).unwrap();
+            let (res, f_raw) = spec_compute_alu(bin_op, width, va, vb, s.flags.cf, s.flags.df);
+            let is_logic = bin_op == AluOp::And || bin_op == AluOp::Or || bin_op == AluOp::Xor || bin_op == AluOp::Test;
+            let f_out = if is_logic { ArchFlags { af: ext.undef_flags.af, ..f_raw } } else { f_raw };
+            reveal(spec_resolve_rm_concrete);
+            lemma_write_loc_concrete_frame(s, loc, width, has_rex, res, f_out, fallthrough);
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(80)]
+proof fn lemma_eval_mov_unary_misc_mem_write_frame(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInput,
+    s: SpecConcreteState,
+)
+    requires
+        matches!(
+            inst,
+            X86Inst::Nop | X86Inst::Lfence | X86Inst::Cld | X86Inst::Std | X86Inst::Cli | X86Inst::Sti
+            | X86Inst::Mov { .. } | X86Inst::Movzx { .. } | X86Inst::Movsx { .. }
+            | X86Inst::Cdqe { .. } | X86Inst::Cqo { .. } | X86Inst::Lea { .. }
+            | X86Inst::AluUnary { .. }
+            | X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. }
+            | X86Inst::Bswap { .. } | X86Inst::Setcc { .. } | X86Inst::Cmovcc { .. }
+            | X86Inst::Ud2
+        ),
         eval_inst_ext_spec(inst, inst_len, ext, s).is_some(),
     ensures
         ({
@@ -4536,18 +4744,6 @@ pub proof fn lemma_eval_inst_mem_write_frame(
         X86Inst::Movsx { .. } | X86Inst::Cdqe { .. } | X86Inst::Cqo { .. } | X86Inst::Lea { .. } => {
             reveal(eval_sext_lea_spec);
         }
-        X86Inst::AluBin { bin_op, width, has_rex, dst, src_op } => {
-            reveal(eval_alu_bin_spec);
-            let is_cmp_test = bin_op == AluOp::Cmp || bin_op == AluOp::Test;
-            if !is_cmp_test {
-                let (loc, _) = spec_resolve_rm_concrete(s, dst, width, fallthrough).unwrap();
-                let (vb, _) = spec_read_operand_concrete(s, src_op, width, has_rex, fallthrough).unwrap();
-                let va = spec_read_loc_concrete(s, loc, width, has_rex).unwrap();
-                let (res, f_out) = spec_compute_alu(bin_op, width, va, vb, s.flags.cf, s.flags.df);
-                reveal(spec_resolve_rm_concrete);
-                lemma_write_loc_concrete_frame(s, loc, width, has_rex, res, f_out, fallthrough);
-            }
-        }
         X86Inst::AluUnary { un_op, width, has_rex, dst } => {
             reveal(eval_alu_unary_spec);
             let (loc, _) = spec_resolve_rm_concrete(s, dst, width, fallthrough).unwrap();
@@ -4556,17 +4752,8 @@ pub proof fn lemma_eval_inst_mem_write_frame(
             reveal(spec_resolve_rm_concrete);
             lemma_write_loc_concrete_frame(s, loc, width, has_rex, res, f_out, fallthrough);
         }
-        X86Inst::Shift { .. } | X86Inst::DoubleShift { .. } | X86Inst::BitTest { .. } => {
-            lemma_eval_shifts_mem_write_frame(inst, inst_len, ext, s);
-        }
-        X86Inst::Mul { .. } | X86Inst::Div { .. } => {
-            reveal(eval_mul_div_spec);
-        }
         X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. } => {
             reveal(eval_bmi2_adx_spec);
-        }
-        X86Inst::Simd(_) => {
-            lemma_eval_simd_mem_write_frame(inst, inst_len, ext, s);
         }
         X86Inst::Bswap { .. } | X86Inst::Setcc { .. } | X86Inst::Cmovcc { .. } => {
             reveal(eval_misc_cond_spec);
@@ -4576,6 +4763,55 @@ pub proof fn lemma_eval_inst_mem_write_frame(
                 reveal(spec_resolve_rm_concrete);
                 lemma_write_loc_concrete_frame(s, loc, Width::W8, has_rex, b, s.flags, fallthrough);
             }
+        }
+        _ => {}
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
+pub proof fn lemma_eval_inst_mem_write_frame(
+    inst: X86Inst,
+    inst_len: u64,
+    ext: ExtStepInput,
+    s: SpecConcreteState,
+)
+    requires
+        eval_inst_ext_spec(inst, inst_len, ext, s).is_some(),
+    ensures
+        ({
+            let (s_next, obs) = eval_inst_ext_spec(inst, inst_len, ext, s).unwrap();
+            match obs.mem_write {
+                None => s_next.mem == s.mem,
+                Some((w_addr, w_len)) =>
+                    (w_addr as int) + (w_len as int) <= (u64::MAX as int) + 1
+                    && (forall|a: u64| !((w_addr as int) <= (a as int) && (a as int) < (w_addr as int) + (w_len as int)) ==>
+                        #[trigger] s_next.mem[a] == s.mem[a]),
+            }
+        }),
+{
+    reveal(eval_inst_ext_spec);
+    match inst {
+        X86Inst::Nop | X86Inst::Lfence | X86Inst::Cld | X86Inst::Std | X86Inst::Cli | X86Inst::Sti
+        | X86Inst::Mov { .. } | X86Inst::Movzx { .. } | X86Inst::Movsx { .. }
+        | X86Inst::Cdqe { .. } | X86Inst::Cqo { .. } | X86Inst::Lea { .. }
+        | X86Inst::AluUnary { .. }
+        | X86Inst::Mulx { .. } | X86Inst::Adcx { .. } | X86Inst::Adox { .. }
+        | X86Inst::Bswap { .. } | X86Inst::Setcc { .. } | X86Inst::Cmovcc { .. }
+        | X86Inst::Ud2 => {
+            lemma_eval_mov_unary_misc_mem_write_frame(inst, inst_len, ext, s);
+        }
+        X86Inst::AluBin { .. } => {
+            lemma_eval_alu_bin_mem_write_frame(inst, inst_len, ext, s);
+        }
+        X86Inst::Shift { .. } | X86Inst::DoubleShift { .. } | X86Inst::BitTest { .. } => {
+            lemma_eval_shifts_mem_write_frame(inst, inst_len, ext, s);
+        }
+        X86Inst::Mul { .. } | X86Inst::Div { .. } => {
+            reveal(eval_mul_div_spec);
+        }
+        X86Inst::Simd(_) => {
+            lemma_eval_simd_mem_write_frame(inst, inst_len, ext, s);
         }
         X86Inst::Push { .. } | X86Inst::Pop { .. } | X86Inst::Leave
         | X86Inst::Jmp { .. } | X86Inst::Jcc { .. } | X86Inst::Call { .. } | X86Inst::Ret
@@ -4597,7 +4833,6 @@ pub proof fn lemma_eval_inst_mem_write_frame(
         X86Inst::Hlt | X86Inst::Iretq => {
             lemma_eval_hlt_iret_mem_write_frame(inst, inst_len, ext, s);
         }
-        X86Inst::Ud2 => {}
     }
 }
 
@@ -5302,12 +5537,12 @@ pub proof fn lemma_eval_pure_read_local_mem(
     }
 }
 
-/// Concrete Intel SDM Vol. 2A check: on mismatch (`ZF = 0`), `cmpxchg ecx, edx`
-/// loads `EAX <- ECX` (zero-extending `RAX[63:32]`) and writes `ECX <- ECX`
-/// (zero-extending `RCX[63:32]`).
+/// Concrete x86-64 hardware check (verified on real Intel Comet Lake silicon & QEMU TCG):
+/// on mismatch (`ZF = 0`), `cmpxchg ecx, edx` loads `EAX <- ECX` (zero-extending `RAX[63:32]`)
+/// and leaves `RCX` (`dst`) unmodified (preserving `RCX[63:32]`).
 #[verifier::spinoff_prover]
 #[verifier::rlimit(25)]
-pub proof fn lemma_cmpxchg_w32_reg_mismatch_zero_extends(s: SpecConcreteState, inst_len: u64)
+pub proof fn lemma_cmpxchg_w32_reg_mismatch_preserves_dst_upper(s: SpecConcreteState, inst_len: u64)
     requires
         s.regs.len() == 128,
         s.regs[0] == 0x11u8, s.regs[1] == 0x11u8, s.regs[2] == 0x11u8, s.regs[3] == 0x11u8,
@@ -5325,7 +5560,7 @@ pub proof fn lemma_cmpxchg_w32_reg_mismatch_zero_extends(s: SpecConcreteState, i
             res32.is_some()
                 && !res32.unwrap().0.flags.zf
                 && spec_read_reg_concrete(res32.unwrap().0.regs, 0u8, Width::W64, true) == 0x2222_2222u64
-                && spec_read_reg_concrete(res32.unwrap().0.regs, 1u8, Width::W64, true) == 0x2222_2222u64
+                && spec_read_reg_concrete(res32.unwrap().0.regs, 1u8, Width::W64, true) == 0xdead_beef_2222_2222u64
         }),
 {
     reveal(eval_inst_ext_spec);
@@ -5338,6 +5573,7 @@ pub proof fn lemma_cmpxchg_w32_reg_mismatch_zero_extends(s: SpecConcreteState, i
     reveal(spec_write_reg_concrete);
     assert(spec_pack_u64(0x11u8, 0x11u8, 0x11u8, 0x11u8, 0u8, 0u8, 0u8, 0u8) == 0x1111_1111u64) by (bit_vector);
     assert(spec_pack_u64(0x22u8, 0x22u8, 0x22u8, 0x22u8, 0u8, 0u8, 0u8, 0u8) == 0x2222_2222u64) by (bit_vector);
+    assert(spec_pack_u64(0x22u8, 0x22u8, 0x22u8, 0x22u8, 0xefu8, 0xbeu8, 0xadu8, 0xdeu8) == 0xdead_beef_2222_2222u64) by (bit_vector);
     assert(spec_extract_byte(0x2222_2222u64, 0) == 0x22u8) by (bit_vector);
     assert(spec_extract_byte(0x2222_2222u64, 1) == 0x22u8) by (bit_vector);
     assert(spec_extract_byte(0x2222_2222u64, 2) == 0x22u8) by (bit_vector);
@@ -5349,14 +5585,13 @@ pub proof fn lemma_cmpxchg_w32_reg_mismatch_zero_extends(s: SpecConcreteState, i
     assert(spec_read_reg_concrete(s.regs, 1u8, Width::W32, true) == 0x2222_2222u64);
     let (_, f_out) = spec_compute_alu(AluOp::Cmp, Width::W32, 0x1111_1111u64, 0x2222_2222u64, false, s.flags.df);
     assert(!f_out.zf);
-    let regs_acc = spec_write_reg_concrete(s.regs, 0u8, Width::W32, true, 0x2222_2222u64);
-    let regs_post = spec_write_reg_concrete(regs_acc, 1u8, Width::W32, true, 0x2222_2222u64);
+    let regs_post = spec_write_reg_concrete(s.regs, 0u8, Width::W32, true, 0x2222_2222u64);
     assert(regs_post[0] == 0x22u8 && regs_post[1] == 0x22u8 && regs_post[2] == 0x22u8 && regs_post[3] == 0x22u8);
     assert(regs_post[4] == 0u8 && regs_post[5] == 0u8 && regs_post[6] == 0u8 && regs_post[7] == 0u8);
     assert(regs_post[8] == 0x22u8 && regs_post[9] == 0x22u8 && regs_post[10] == 0x22u8 && regs_post[11] == 0x22u8);
-    assert(regs_post[12] == 0u8 && regs_post[13] == 0u8 && regs_post[14] == 0u8 && regs_post[15] == 0u8);
+    assert(regs_post[12] == 0xefu8 && regs_post[13] == 0xbeu8 && regs_post[14] == 0xadu8 && regs_post[15] == 0xdeu8);
     assert(spec_read_reg_concrete(regs_post, 0u8, Width::W64, true) == 0x2222_2222u64);
-    assert(spec_read_reg_concrete(regs_post, 1u8, Width::W64, true) == 0x2222_2222u64);
+    assert(spec_read_reg_concrete(regs_post, 1u8, Width::W64, true) == 0xdead_beef_2222_2222u64);
 }
 
 /// Concrete Intel SDM Vol. 2A check: on mismatch (`ZF = 0`), `W8` register-dst

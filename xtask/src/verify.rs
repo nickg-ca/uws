@@ -57,6 +57,12 @@ fn verify_inner(skip_verus: bool, skip_m2: bool, skip_m3: bool) -> Result {
                 .current_dir(root().join(krate))
                 .env("PATH", &path))?;
         }
+        // Verify `crates/asm-equiv` against `uws-tls` + `uws-x86-ct` specs via `verus focus`
+        // (avoids re-verifying `uws-tls` and `uws-x86-ct` a second time).
+        run(Command::new(verus.join("cargo-verus"))
+            .args(["verus", "focus", "--", "--num-threads", &threads])
+            .current_dir(root().join("crates/asm-equiv"))
+            .env("PATH", &path))?;
     }
     // Enforce the post-link x86_64 machine-code constant-time proof gate on BOOTX64.EFI.
     kernel(
@@ -78,8 +84,13 @@ fn verify_inner(skip_verus: bool, skip_m2: bool, skip_m3: bool) -> Result {
     )?;
     let boot_efi = build_dir().join("esp/EFI/BOOT/BOOTX64.EFI");
     let map_path = build_dir().join("uws-kernel.map");
-    model_checks::verify_decoder_against_objdump(&boot_efi, &map_path)?;
+    model_checks::verify_decoder_against_iced(&boot_efi, &map_path)?;
+    model_checks::verify_proved_asm_kernels_match_efi(&boot_efi, &map_path)?;
+    model_checks::verify_decoder_fuzz_against_iced(12_000, 0x5036_4953_415f_465a)?;
     model_checks::verify_semantics_against_qemu()?;
+    model_checks::verify_simd_semantics_against_qemu()?;
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    model_checks::verify_semantics_on_native_x86_64()?;
     if !skip_m2 {
         verify_safety_binary(&boot_efi, &map_path, false)?;
     }

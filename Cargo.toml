@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/asm-equiv",
     "crates/gcp-codecs",
     "crates/content-format",
     "crates/content-gen",
@@ -18,6 +19,7 @@ members = [
 ]
 # The kernel only builds for x86_64-unknown-uefi; build it via `cargo xtask`.
 default-members = [
+    "crates/asm-equiv",
     "crates/gcp-codecs",
     "crates/content-format",
     "crates/content-gen",
@@ -41,6 +43,7 @@ publish = false
 [workspace.dependencies]
 # Verus' vstd is pinned to the exact release matching .tools/verus (see scripts/install-verus.sh).
 vstd = { version = "=0.0.0-2026-11-01-0251", default-features = false }
+uws-asm-equiv = { path = "crates/asm-equiv" }
 uws-gcp-codecs = { path = "crates/gcp-codecs" }
 uws-content-format = { path = "crates/content-format" }
 uws-ct-contracts = { path = "crates/ct-contracts" }

@@ -5079,7 +5079,7 @@ proof fn lemma_strided_copy_preserves_invs(
 /// copying a window `[win_lo, win_hi)` within one strided slot from a distinct non-DMA override
 /// region where every destination offset outside secret ranges comes from a live constant `PubMemRange`.
 #[verifier::spinoff_prover]
-#[verifier::rlimit(280)]
+#[verifier::rlimit(400)]
 pub(crate) fn check_m3_term_rep_nonzero_strided_copy_exec(
     func: &FuncCert<'_>,
     m3_func: &M3FuncCert<'_>,

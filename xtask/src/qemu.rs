@@ -148,7 +148,7 @@ pub(crate) fn qemu_base_command_with_cpu_and_net_device(
         ovmf.display()
     ));
     if let Some(vars) = ovmf_vars(&ovmf) {
-        let copy = build_dir().join("ovmf-vars.fd");
+        let copy = disk_raw.with_extension("ovmf-vars.fd");
         fs::copy(&vars, &copy).map_err(|e| format!("copy {}: {e}", vars.display()))?;
         c.arg("-drive")
             .arg(format!("if=pflash,format=raw,file={}", copy.display()));
@@ -209,14 +209,19 @@ pub(crate) fn run_qemu_test_disk_with_cpu_and_device(
         .skip_while(|l| !l.starts_with("uws "))
         .map(|l| format!("  | {}\n", l.trim_end_matches('\r')))
         .collect();
+    let tail = {
+        let lines: Vec<&str> = output.lines().collect();
+        let start = lines.len().saturating_sub(25);
+        lines[start..].join("\n")
+    };
     match status {
         Some(s) if s.code() == Some(QEMU_SUCCESS_STATUS) => Ok(kernel_output),
         Some(s) => Err(format!(
-            "QEMU boot test failed ({s}); full log in {}",
+            "QEMU boot test failed ({s}); full log in {}\n--- tail ---\n{tail}",
             log.display()
         )),
         None => Err(format!(
-            "QEMU boot test timed out; full log in {}",
+            "QEMU boot test timed out; full log in {}\n--- tail ---\n{tail}",
             log.display()
         )),
     }

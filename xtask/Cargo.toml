@@ -13,9 +13,14 @@ uws-http.workspace = true
 uws-net.workspace = true
 uws-tls = { workspace = true, features = ["test-helpers"] }
 uws-x86-ct.workspace = true
+uws-asm-equiv.workspace = true
 uws-ct-dag.workspace = true
 uws-ct-explorer.workspace = true
 uws-ct-contracts.workspace = true
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder"] }
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
+libc = "0.2"
 
 [lints]
 workspace = true
