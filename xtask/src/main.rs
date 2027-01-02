@@ -11,8 +11,9 @@
 //! verify-safety  standalone BOOTX64.EFI steady-state safety & CFI verification (alias: verify-m2)
 //! verify-secrecy standalone BOOTX64.EFI policy & secrecy verifier (`--policy-only`; alias: verify-m3)
 //! fuzz      adversarial state-machine attack suite & structure-aware fuzzer
-//! test-e2e  run 6-scenario QEMU E2E suite for Secret Manager + ACME v2 DNS-01
+//! test-e2e  run 9-scenario QEMU E2E suite (Secret Manager UWSTLS02, IPv6, SMP, --pod-vault)
 //! ci        host tests + fuzz gate + verify + headless modern & legacy QEMU boot + E2E ACME/SM suite
+//! bench     release host microbenchmarks (handshakes, keep-alive, 1,338 B / 16,238 B bulk AEAD)
 //!
 //! flags: --release        optimised kernel
 //!        --test           (qemu) headless with timeout; succeed iff the kernel reports success

@@ -1302,11 +1302,13 @@ pub(crate) fn self_test_drbg() {
 }
 
 #[inline(never)]
-pub(crate) fn self_test_aead_simd(simd_caps: u64) {
+pub(crate) fn verify_aead_simd_silent(simd_caps: u64) {
     use uws_tls::aead::{
         aes128_gcm_decrypt, aes128_gcm_encrypt, chacha20_poly1305_decrypt,
         chacha20_poly1305_encrypt,
     };
+
+    let active_caps = simd_caps & 0x0f;
 
     // 1. NIST SP 800-38D AES-128-GCM Test Case 4 KAT
     let gcm_key: [u8; 16] = [
@@ -1337,6 +1339,7 @@ pub(crate) fn self_test_aead_simd(simd_caps: u64) {
         0x47,
     ];
     let mut out = [0u8; 593];
+    let mut out_sc = [0u8; 295];
     let mut dec = [0u8; 577];
     let n = aes128_gcm_encrypt(&gcm_key, &gcm_iv, &gcm_aad, &gcm_pt, &mut out[..76]);
     assert!(n == 76 && out[..60] == gcm_ct && out[60..76] == gcm_tag);
@@ -1389,13 +1392,61 @@ pub(crate) fn self_test_aead_simd(simd_caps: u64) {
         .is_none()
     );
 
-    // 3. Multi-block 577 B round-trips exercising 4-block VPCLMUL GHASH & 8-block AVX2 ChaCha20
+    // 3. Multi-block + non-64B-tail SIMD-vs-scalar (`caps = 0`) byte-for-byte cross-checks:
+    //    - 135 B (2 * 64 + 7): >= 2 iterations of stitched AES-GCM / AVX2 Poly1305 + 7 B tail
+    //    - 279 B (4 * 64 + 23): 4 iterations + 23 B tail
     let mut pt577 = [0u8; 577];
     let mut i = 0usize;
     while i < pt577.len() {
         pt577[i] = (i.wrapping_mul(37).wrapping_add(13)) as u8;
         i += 1;
     }
+    let cross_lens: [usize; 2] = [135, 279];
+    let mut ci = 0usize;
+    while ci < cross_lens.len() {
+        let len = cross_lens[ci];
+        let out_len = len + 16;
+        let pt_slice = &pt577[..len];
+
+        let g_simd = aes128_gcm_encrypt(&gcm_key, &gcm_iv, &gcm_aad, pt_slice, &mut out[..out_len]);
+        uws_tls::set_tls_simd_caps(0);
+        let g_sc = aes128_gcm_encrypt(
+            &gcm_key,
+            &gcm_iv,
+            &gcm_aad,
+            pt_slice,
+            &mut out_sc[..out_len],
+        );
+        uws_tls::set_tls_simd_caps(active_caps);
+        assert!(g_simd == out_len && g_sc == out_len && out[..out_len] == out_sc[..out_len]);
+        assert!(
+            aes128_gcm_decrypt(
+                &gcm_key,
+                &gcm_iv,
+                &gcm_aad,
+                &out[..out_len],
+                &mut dec[..len]
+            ) == Some(len)
+        );
+        assert!(dec[..len] == pt_slice[..]);
+
+        let c_simd =
+            chacha20_poly1305_encrypt(&cc_key, &cc_iv, &cc_aad, pt_slice, &mut out[..out_len]);
+        uws_tls::set_tls_simd_caps(0);
+        let c_sc =
+            chacha20_poly1305_encrypt(&cc_key, &cc_iv, &cc_aad, pt_slice, &mut out_sc[..out_len]);
+        uws_tls::set_tls_simd_caps(active_caps);
+        assert!(c_simd == out_len && c_sc == out_len && out[..out_len] == out_sc[..out_len]);
+        assert!(
+            chacha20_poly1305_decrypt(&cc_key, &cc_iv, &cc_aad, &out[..out_len], &mut dec[..len])
+                == Some(len)
+        );
+        assert!(dec[..len] == pt_slice[..]);
+
+        ci += 1;
+    }
+
+    // 4. Multi-block 577 B round-trips exercising 4-block VPCLMUL GHASH & 8-block AVX2 ChaCha20
     let gn = aes128_gcm_encrypt(&gcm_key, &gcm_iv, &gcm_aad, &pt577, &mut out);
     assert!(gn == 593);
     assert!(aes128_gcm_decrypt(&gcm_key, &gcm_iv, &gcm_aad, &out, &mut dec) == Some(577));
@@ -1404,13 +1455,17 @@ pub(crate) fn self_test_aead_simd(simd_caps: u64) {
     assert!(qn == 593);
     assert!(chacha20_poly1305_decrypt(&cc_key, &cc_iv, &cc_aad, &out, &mut dec) == Some(577));
     assert!(dec == pt577);
+}
 
+#[inline(never)]
+pub(crate) fn self_test_aead_simd(simd_caps: u64) {
+    verify_aead_simd_silent(simd_caps);
     println!(
         "uws: AEAD SIMD self-test OK (caps=",
         serial::Hex(simd_caps & 0x0f),
         " tls_caps=",
         serial::Hex(uws_tls::tls_simd_caps()),
-        " AES-GCM+ChaCha20-Poly1305 KAT+577B)"
+        " AES-GCM+ChaCha20-Poly1305 KAT+135B+279B-vs-scalar+577B)"
     );
 }
 

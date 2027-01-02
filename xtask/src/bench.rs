@@ -20,6 +20,48 @@ fn run_bench<F: FnMut()>(name: &str, iters: u32, mut f: F) -> f64 {
     us_per_op
 }
 
+fn run_aead_throughput_bench<F: FnMut()>(name: &str, iters: u32, pt_len: usize, mut f: F) -> f64 {
+    let us_per_op = run_bench(name, iters, &mut f);
+    let mib_s = ((pt_len as f64) / (1024.0 * 1024.0)) / (us_per_op * 1e-6);
+    let gbps = ((pt_len as f64) * 8.0) / (us_per_op * 1e3);
+    println!("  -> throughput: {mib_s:>10.1} MiB/s  ({gbps:>6.2} Gbps)");
+    us_per_op
+}
+
+fn init_host_simd_caps() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use uws_tls::primitives::{
+            SIMD_CAP_AESNI_PCLMUL, SIMD_CAP_AVX2, SIMD_CAP_BMI2_ADX, SIMD_CAP_PROBED,
+        };
+        let mut caps = SIMD_CAP_PROBED;
+        if std::is_x86_feature_detected!("bmi2") && std::is_x86_feature_detected!("adx") {
+            caps |= SIMD_CAP_BMI2_ADX;
+        }
+        if std::is_x86_feature_detected!("ssse3")
+            && std::is_x86_feature_detected!("sse4.1")
+            && std::is_x86_feature_detected!("aes")
+            && std::is_x86_feature_detected!("pclmulqdq")
+        {
+            caps |= SIMD_CAP_AESNI_PCLMUL;
+        }
+        if std::is_x86_feature_detected!("ssse3")
+            && std::is_x86_feature_detected!("sse4.1")
+            && std::is_x86_feature_detected!("avx")
+            && std::is_x86_feature_detected!("avx2")
+        {
+            caps |= SIMD_CAP_AVX2;
+        }
+        uws_tls::set_tls_simd_caps(caps);
+        caps
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        uws_tls::set_tls_simd_caps(0);
+        0
+    }
+}
+
 pub(crate) fn bench() -> Result {
     use std::hint::black_box;
     use uws_content_format::{Content, EncodeEntry, encode};
@@ -28,10 +70,12 @@ pub(crate) fn bench() -> Result {
         write_tcp_ipv4_frame,
     };
     use uws_tls::aead::{
-        TLS_CHACHA20_POLY1305_SHA256, aes128_gcm_encrypt, chacha20_poly1305_encrypt,
+        TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256, aes128_gcm_encrypt,
+        chacha20_poly1305_encrypt,
     };
     use uws_tls::p256::p256_ecdsa_verify_der;
     use uws_tls::p384::{build_self_signed_p384_cert_der, p384_ecdsa_sign_der};
+    use uws_tls::record::derive_traffic_keys;
     use uws_tls::sha256::{Sha256, sha256};
     use uws_tls::x25519::{x25519, x25519_basepoint};
     use uws_tls::{
@@ -176,7 +220,16 @@ pub(crate) fn bench() -> Result {
         parse_client_hello_record(&ch_psk[..ch_psk_len]).ok_or("parse PSK ClientHello")?;
     let ch_psk_hs = &ch_psk[5..ch_psk_len];
 
+    let host_simd_caps = init_host_simd_caps();
     println!("=== uws Release Single-Core Cryptographic & Unikernel Benchmarks ===");
+    println!(
+        "active tls_simd_caps = {host_simd_caps:#x} ({})",
+        if host_simd_caps == 0 {
+            "pure-Rust scalar fallback"
+        } else {
+            "x86_64 SIMD/BMI2/ADX/AES-NI/PCLMULQDQ/AVX2"
+        }
+    );
 
     run_bench("p384_ecdsa_sign_der (64-bit Mont + comb)", 5_000, || {
         let mut out = [0u8; 104];
@@ -209,42 +262,155 @@ pub(crate) fn bench() -> Result {
     let key32 = [0x77u8; 32];
     let key16 = [0x77u8; 16];
     let nonce = [0x88u8; 12];
-    let aad = [0x17, 0x03, 0x03, 0x05, 0x4a];
-    let pt = [0xaau8; 1338];
-    let mut ct = [0u8; 1400];
+    let aad_mss = [0x17, 0x03, 0x03, 0x05, 0x4b];
+    let aad_gso = [0x17, 0x03, 0x03, 0x3f, 0x7f];
+    let pt_mss = [0xaau8; 1338];
+    let pt_gso = [0xaau8; 16_238];
+    let mut ct_mss = [0u8; 1400];
+    let mut ct_gso = [0u8; 16_300];
+    let tk_chacha = derive_traffic_keys(TLS_CHACHA20_POLY1305_SHA256, &key32);
+    let tk_aesgcm = derive_traffic_keys(TLS_AES_128_GCM_SHA256, &key32);
+    let gcm_simd = (host_simd_caps & uws_tls::primitives::SIMD_CAP_AESNI_PCLMUL) != 0;
+    let chacha_simd = (host_simd_caps & uws_tls::primitives::SIMD_CAP_AVX2) != 0;
+    let gcm_iters_gso: u32 = if gcm_simd { 2_000 } else { 200 };
+    let gcm_iters_mss: u32 = if gcm_simd { 20_000 } else { 2_000 };
+    println!(
+        "--- Bulk AEAD (TLS_AES_128_GCM_SHA256 path: {}) ---",
+        if gcm_simd {
+            "4x stitched single-pass AES-NI CTR + PCLMULQDQ GHASH"
+        } else {
+            "16-lane bitsliced scalar AES + scalar GHASH"
+        }
+    );
+    println!(
+        "--- Bulk AEAD (TLS_CHACHA20_POLY1305_SHA256 path: {}) ---",
+        if chacha_simd {
+            "AVX2 8-block ChaCha20 + 4-way AVX2 Poly1305"
+        } else {
+            "scalar ChaCha20 + Poly1305"
+        }
+    );
 
-    let cc_us = run_bench(
+    run_aead_throughput_bench(
         "chacha20_poly1305_encrypt (1338 B MSS record)",
         20_000,
+        pt_mss.len(),
         || {
             let n = chacha20_poly1305_encrypt(
                 black_box(&key32),
                 black_box(&nonce),
-                black_box(&aad),
-                black_box(&pt),
-                &mut ct,
+                black_box(&aad_mss),
+                black_box(&pt_mss),
+                &mut ct_mss,
             );
-            black_box((n, ct[0]));
+            black_box((n, ct_mss[0]));
         },
     );
-    println!(
-        "  -> ChaCha20-Poly1305 throughput:               {:>8.1} MiB/s",
-        (1338.0 / (1024.0 * 1024.0)) / (cc_us * 1e-6)
+    run_aead_throughput_bench(
+        "aes128_gcm_encrypt (1338 B MSS record)",
+        gcm_iters_mss,
+        pt_mss.len(),
+        || {
+            let n = aes128_gcm_encrypt(
+                black_box(&key16),
+                black_box(&nonce),
+                black_box(&aad_mss),
+                black_box(&pt_mss),
+                &mut ct_mss,
+            );
+            black_box((n, ct_mss[0]));
+        },
+    );
+    run_aead_throughput_bench(
+        "TLS 1.3 rec CHACHA20_POLY1305 (1338 B MSS)",
+        20_000,
+        pt_mss.len(),
+        || {
+            let n = encrypt_tls13_record(
+                black_box(&tk_chacha),
+                black_box(1),
+                TLS_CONTENT_APPLICATION_DATA,
+                black_box(&pt_mss),
+                &mut ct_mss,
+            );
+            black_box((n, ct_mss[0]));
+        },
+    );
+    run_aead_throughput_bench(
+        "TLS 1.3 rec AES_128_GCM (1338 B MSS)",
+        gcm_iters_mss,
+        pt_mss.len(),
+        || {
+            let n = encrypt_tls13_record(
+                black_box(&tk_aesgcm),
+                black_box(1),
+                TLS_CONTENT_APPLICATION_DATA,
+                black_box(&pt_mss),
+                &mut ct_mss,
+            );
+            black_box((n, ct_mss[0]));
+        },
     );
 
-    let gcm_us = run_bench("aes128_gcm_encrypt (1338 B MSS record)", 5_000, || {
-        let n = aes128_gcm_encrypt(
-            black_box(&key16),
-            black_box(&nonce),
-            black_box(&aad),
-            black_box(&pt),
-            &mut ct,
-        );
-        black_box((n, ct[0]));
-    });
-    println!(
-        "  -> AES-128-GCM (bitsliced) throughput:         {:>8.1} MiB/s",
-        (1338.0 / (1024.0 * 1024.0)) / (gcm_us * 1e-6)
+    run_aead_throughput_bench(
+        "chacha20_poly1305_encrypt (16238 B GSO record)",
+        2_000,
+        pt_gso.len(),
+        || {
+            let n = chacha20_poly1305_encrypt(
+                black_box(&key32),
+                black_box(&nonce),
+                black_box(&aad_gso),
+                black_box(&pt_gso),
+                &mut ct_gso,
+            );
+            black_box((n, ct_gso[0]));
+        },
+    );
+    run_aead_throughput_bench(
+        "aes128_gcm_encrypt (16238 B GSO record)",
+        gcm_iters_gso,
+        pt_gso.len(),
+        || {
+            let n = aes128_gcm_encrypt(
+                black_box(&key16),
+                black_box(&nonce),
+                black_box(&aad_gso),
+                black_box(&pt_gso),
+                &mut ct_gso,
+            );
+            black_box((n, ct_gso[0]));
+        },
+    );
+    run_aead_throughput_bench(
+        "TLS 1.3 rec CHACHA20_POLY1305 (16238 B GSO)",
+        2_000,
+        pt_gso.len(),
+        || {
+            let n = encrypt_tls13_record(
+                black_box(&tk_chacha),
+                black_box(1),
+                TLS_CONTENT_APPLICATION_DATA,
+                black_box(&pt_gso),
+                &mut ct_gso,
+            );
+            black_box((n, ct_gso[0]));
+        },
+    );
+    run_aead_throughput_bench(
+        "TLS 1.3 rec AES_128_GCM (16238 B GSO)",
+        gcm_iters_gso,
+        pt_gso.len(),
+        || {
+            let n = encrypt_tls13_record(
+                black_box(&tk_aesgcm),
+                black_box(1),
+                TLS_CONTENT_APPLICATION_DATA,
+                black_box(&pt_gso),
+                &mut ct_gso,
+            );
+            black_box((n, ct_gso[0]));
+        },
     );
 
     let mlkem_m = [0x44u8; 32];

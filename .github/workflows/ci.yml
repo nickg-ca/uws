@@ -44,6 +44,12 @@ jobs:
         run: cargo xtask ci --skip-verus --skip-m2 --skip-m3 --skip-ct-contracts
         env:
           UWS_OVMF: /usr/share/OVMF/OVMF_CODE_4M.fd
+      - name: QEMU SMP=2 & pod-vault SMP=2 boot smoke checks
+        run: |
+          cargo xtask qemu --release --test --smp=2
+          cargo xtask qemu --release --test --smp=2 --pod-vault
+        env:
+          UWS_OVMF: /usr/share/OVMF/OVMF_CODE_4M.fd
 
   ct-contracts:
     runs-on: ubuntu-24.04

@@ -482,7 +482,8 @@ extern "sysv64" fn ap_rust_init(core_id: u64) -> ! {
 
     // 2. Match BSP CPU hardware mitigations, RNG caps, XSAVE/XCR0/AVX2, and MXCSR = 0x1F80.
     let _ = arch::init_cpu_rng_caps();
-    let _ = arch::init_cpu_simd_caps();
+    let simd_caps = arch::init_cpu_simd_caps();
+    crate::self_test::verify_aead_simd_silent(simd_caps);
     let _ = arch::enable_hardware_doit();
     let _ = arch::enable_spec_ctrl();
 

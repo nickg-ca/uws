@@ -675,14 +675,14 @@ fn decoder_and_exec_high_byte_ah_bh_vs_rex_spl_dil() {
 
     // Helper: set distinct bytes in AH/CH/DH/BH (byte 1 of r0..r3) and SPL/BPL/SIL/DIL (byte 0 of r4..r7)
     let init_regs = |h: &mut ConcreteHarness| {
-        h.set_reg(0, 0x0000_0000_0000_a1_01); // AH = 0xa1, AL = 0x01
-        h.set_reg(1, 0x0000_0000_0000_b2_02); // CH = 0xb2, CL = 0x02
-        h.set_reg(2, 0x0000_0000_0000_c3_03); // DH = 0xc3, DL = 0x03
-        h.set_reg(3, 0x0000_0000_0000_d4_04); // BH = 0xd4, BL = 0x04
+        h.set_reg(0, 0x0000_0000_0000_a101); // AH = 0xa1, AL = 0x01
+        h.set_reg(1, 0x0000_0000_0000_b202); // CH = 0xb2, CL = 0x02
+        h.set_reg(2, 0x0000_0000_0000_c303); // DH = 0xc3, DL = 0x03
+        h.set_reg(3, 0x0000_0000_0000_d404); // BH = 0xd4, BL = 0x04
         h.set_reg(4, MEM_BASE + 0x80 + 0x11); // SPL = 0x91
-        h.set_reg(5, 0x0000_0000_0000_00_22); // BPL = 0x22
-        h.set_reg(6, 0x0000_0000_0000_00_33); // SIL = 0x33
-        h.set_reg(7, 0x0000_0000_0000_00_44); // DIL = 0x44
+        h.set_reg(5, 0x0000_0000_0000_0022); // BPL = 0x22
+        h.set_reg(6, 0x0000_0000_0000_0033); // SIL = 0x33
+        h.set_reg(7, 0x0000_0000_0000_0044); // DIL = 0x44
     };
 
     // 1. MOV: `88 e0` = mov al, ah vs `40 88 e0` = mov al, spl
@@ -716,7 +716,7 @@ fn decoder_and_exec_high_byte_ah_bh_vs_rex_spl_dil() {
     // 2. MOVZX / MOVSX: `0f b6 c4` (movzx eax, ah) vs `40 0f b6 c4` (movzx eax, spl)
     //                   `0f be c7` (movsx eax, bh) vs `40 0f be c7` (movsx eax, dil)
     init_regs(&mut h);
-    h.set_reg(0, 0xffff_ffff_0000_a1_01);
+    h.set_reg(0, 0xffff_ffff_0000_a101);
     assert!(h.decode_and_exec(&[0x0f, 0xb6, 0xc4], ext).is_some());
     assert_eq!(h.get_reg(0), 0x0000_0000_0000_00a1);
     init_regs(&mut h);
@@ -772,7 +772,7 @@ fn decoder_and_exec_high_byte_ah_bh_vs_rex_spl_dil() {
     }
     // `40 f6 e5` = mul bpl (`AL * BPL -> AX`)
     init_regs(&mut h);
-    h.set_reg(0, 0x1234_5678_9abc_00_03); // AL = 3
+    h.set_reg(0, 0x1234_5678_9abc_0003); // AL = 3
     assert!(h.decode_and_exec(&[0x40, 0xf6, 0xe5], ext).is_some()); // 3 * 0x22 = 0x0066
     assert_eq!(h.get_reg(0), 0x1234_5678_9abc_0066);
     // `40 f6 f5` = div bpl (`AX / BPL -> AL=q, AH=r`)
@@ -815,7 +815,7 @@ fn decoder_and_exec_high_byte_ah_bh_vs_rex_spl_dil() {
 
     // `0f b0 ec` = cmpxchg ah, ch (compares AL with AH; if eq, AH <- CH, else AL <- AH)
     init_regs(&mut h);
-    h.set_reg(0, 0x0000_0000_0000_a1_a1); // AL == AH == 0xa1 (HIT)
+    h.set_reg(0, 0x0000_0000_0000_a1a1); // AL == AH == 0xa1 (HIT)
     assert!(h.decode_and_exec(&[0x0f, 0xb0, 0xec], ext).is_some());
     assert!(h.flags.zf);
     assert_eq!((h.get_reg(0) >> 8) & 0xff, 0xb2); // AH <- CH
@@ -830,8 +830,8 @@ fn decoder_and_exec_high_byte_ah_bh_vs_rex_spl_dil() {
 
     // Cross-check `step_inst_ct_exec` agrees on AH vs SPL
     let mut rh = RelHarness::new();
-    rh.set_reg_pub(0, 0x0000_0000_0000_a1_01);
-    rh.set_reg_pub(4, 0x0000_0000_0000_00_91);
+    rh.set_reg_pub(0, 0x0000_0000_0000_a101);
+    rh.set_reg_pub(4, 0x0000_0000_0000_0091);
     assert_eq!(rh.decode_and_step(&[0x88, 0xe0]), Ok(())); // mov al, ah
     assert_eq!(rh.get_reg_pub(0), Some(0xa1a1));
     assert_eq!(rh.decode_and_step(&[0x40, 0x88, 0xe0]), Ok(())); // mov al, spl
