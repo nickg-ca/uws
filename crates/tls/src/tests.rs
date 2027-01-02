@@ -5005,6 +5005,85 @@ fn simd_aead_kats_and_differential_lengths() {
 }
 
 #[test]
+fn test_aes128_gcm_stitched_roundtrip_and_multilen() {
+    use crate::aead::{aes128_gcm_decrypt, aes128_gcm_encrypt};
+    use crate::primitives::{
+        SIMD_CAP_AESNI_PCLMUL, SIMD_CAP_AVX2, SIMD_CAP_PROBED, set_tls_simd_caps, tls_simd_caps,
+    };
+
+    let prev_caps = tls_simd_caps();
+    let key: [u8; 16] = [
+        0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c, 0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83,
+        0x08,
+    ];
+    let nonce: [u8; 12] = [
+        0xca, 0xfe, 0xba, 0xbe, 0xfa, 0xce, 0xdb, 0xad, 0xde, 0xca, 0xf8, 0x88,
+    ];
+    let aad: [u8; 13] = [
+        0x17, 0x03, 0x03, 0x00, 0x50, 0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef,
+    ];
+
+    let mut pt = [0u8; 16238];
+    for (i, b) in pt.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(131).wrapping_add(17)) ^ (i >> 5)) as u8;
+    }
+    let mut ct_scalar = [0u8; 16254];
+    let mut ct_aesni = [0u8; 16254];
+    let mut ct_all = [0u8; 16254];
+    let mut dec = [0u8; 16238];
+
+    // Sweep every length 0..=512 plus TLS 1.3 MSS (1338) and near-max record (16238).
+    for len in (0usize..=512).chain([1338usize, 16238usize]) {
+        let pt_slice = &pt[..len];
+        let out_len = len + 16;
+
+        set_tls_simd_caps(0);
+        assert_eq!(
+            aes128_gcm_encrypt(&key, &nonce, &aad, pt_slice, &mut ct_scalar[..out_len]),
+            out_len
+        );
+
+        // Verify AESNI+PCLMUL without AVX2 exercises the VEX/stitched path.
+        set_tls_simd_caps(SIMD_CAP_PROBED | SIMD_CAP_AESNI_PCLMUL);
+        assert_eq!(
+            aes128_gcm_encrypt(&key, &nonce, &aad, pt_slice, &mut ct_aesni[..out_len]),
+            out_len
+        );
+        assert_eq!(
+            &ct_aesni[..out_len],
+            &ct_scalar[..out_len],
+            "AESNI-only mismatch at len={len}"
+        );
+
+        // Verify AESNI+PCLMUL+AVX2 matches identically.
+        set_tls_simd_caps(SIMD_CAP_PROBED | SIMD_CAP_AESNI_PCLMUL | SIMD_CAP_AVX2);
+        assert_eq!(
+            aes128_gcm_encrypt(&key, &nonce, &aad, pt_slice, &mut ct_all[..out_len]),
+            out_len
+        );
+        assert_eq!(
+            &ct_all[..out_len],
+            &ct_scalar[..out_len],
+            "AESNI+AVX2 mismatch at len={len}"
+        );
+
+        // Round-trip decrypt under both scalar and hardware paths.
+        for &caps in &[0u64, SIMD_CAP_PROBED | SIMD_CAP_AESNI_PCLMUL] {
+            set_tls_simd_caps(caps);
+            dec[..len].fill(0);
+            assert_eq!(
+                aes128_gcm_decrypt(&key, &nonce, &aad, &ct_aesni[..out_len], &mut dec[..len]),
+                Some(len),
+                "decrypt failed at len={len}, caps={caps:#x}"
+            );
+            assert_eq!(&dec[..len], pt_slice, "round-trip mismatch at len={len}");
+        }
+    }
+
+    set_tls_simd_caps(prev_caps);
+}
+
+#[test]
 fn test_hs_simd_kats_and_diff() {
     use crate::keccak::{keccak_f1600, keccak_f1600_x4};
     use crate::mlkem::ntt::{inv_ntt, multiply_ntts_acc, ntt};

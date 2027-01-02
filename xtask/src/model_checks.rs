@@ -7828,9 +7828,9 @@ fn verify_proved_asm_kernels_in_pe(
 /// matches the linked `BOOTX64.EFI` `.text` bytes byte-for-byte with zero relocations.
 pub fn verify_proved_asm_kernels_match_efi(efi_path: &Path, map_path: &Path) -> Result<usize> {
     let kernels = uws_asm_equiv::kernel_bytes::ALL_PROVED_KERNELS;
-    if kernels.len() != 12 {
+    if kernels.len() != 13 {
         return Err(format!(
-            "expected 12 Tier-3 proved asm kernels in ALL_PROVED_KERNELS, found {}",
+            "expected 13 Tier-3 proved asm kernels in ALL_PROVED_KERNELS, found {}",
             kernels.len()
         ));
     }

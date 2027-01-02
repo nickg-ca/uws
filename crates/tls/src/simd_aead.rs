@@ -431,6 +431,234 @@ core::arch::global_asm!(
     "add rsp, 184",
     "ret",
     // =========================================================================
+    // 3b. uws_aes128_ctr_ghash_stitched_aesni(
+    //         rk: *const u8, nonce: *const u8, h_be: *const u8, y_be: *mut u8,
+    //         in_pt: *const u8, out_ct: *mut u8, bulk_len: usize,
+    //     )
+    //     MS x64 ABI: rcx=rk, rdx=nonce, r8=h_be, r9=y_be,
+    //                 [entry_rsp+0x28]=in_pt, [entry_rsp+0x30]=out_ct,
+    //                 [entry_rsp+0x38]=bulk_len
+    //     Frame: push rsi; push rdi; sub rsp, 248 (264 B + 8 B ret = 272 B <= 512 B):
+    //       [rsp + 0x00..0x40): prev_ct_le[0..4] (zeroized at exit)
+    //       [rsp + 0x40..0x50): nonce_rk0 = [nonce[0..12], 0, 0, 0, 0] ^ rk[0] (zeroized at exit)
+    //       [rsp + 0x50..0xf0): saved Win64 xmm6..xmm15
+    //       [rsp + 0x130]: in_pt, [rsp + 0x138]: out_ct, [rsp + 0x140]: bulk_len
+    // =========================================================================
+    // Helper: initialize 4 AES-128-CTR blocks (ctr+0..3 ^ rk[0]) into xmm0..xmm3, advancing edx += 4.
+    ".macro UWS_AEAD_AES_INIT4",
+    "vmovdqu xmm15, xmmword ptr [rsp + 0x40]",
+    "mov eax, edx",
+    "bswap eax",
+    "vmovd xmm0, eax",
+    "vpslldq xmm0, xmm0, 12",
+    "vpxor xmm0, xmm0, xmm15",
+    "inc edx",
+    "mov eax, edx",
+    "bswap eax",
+    "vmovd xmm1, eax",
+    "vpslldq xmm1, xmm1, 12",
+    "vpxor xmm1, xmm1, xmm15",
+    "inc edx",
+    "mov eax, edx",
+    "bswap eax",
+    "vmovd xmm2, eax",
+    "vpslldq xmm2, xmm2, 12",
+    "vpxor xmm2, xmm2, xmm15",
+    "inc edx",
+    "mov eax, edx",
+    "bswap eax",
+    "vmovd xmm3, eax",
+    "vpslldq xmm3, xmm3, 12",
+    "vpxor xmm3, xmm3, xmm15",
+    "inc edx",
+    ".endm",
+    // Helper: 1 middle AES-128 round across xmm0..xmm3 using xmm14 for rk[roff].
+    ".macro UWS_AEAD_AES_ROUND4 roff",
+    "vmovdqu xmm14, xmmword ptr [rcx + \\roff]",
+    "vaesenc xmm0, xmm0, xmm14",
+    "vaesenc xmm1, xmm1, xmm14",
+    "vaesenc xmm2, xmm2, xmm14",
+    "vaesenc xmm3, xmm3, xmm14",
+    ".endm",
+    // Helper: final AES-128 round across xmm0..xmm3 using xmm14 for rk[160].
+    ".macro UWS_AEAD_AES_ROUND4_LAST",
+    "vmovdqu xmm14, xmmword ptr [rcx + 160]",
+    "vaesenclast xmm0, xmm0, xmm14",
+    "vaesenclast xmm1, xmm1, xmm14",
+    "vaesenclast xmm2, xmm2, xmm14",
+    "vaesenclast xmm3, xmm3, xmm14",
+    ".endm",
+    // Helper: XOR plaintext [rsi+0..48], write ciphertext [rdi+0..48], byte-swap & stage [rsp+0x00..0x30].
+    ".macro UWS_AEAD_AES_XOR_STAGE4",
+    "vmovdqu xmm14, xmmword ptr [rsi + 0]",
+    "vpxor xmm0, xmm0, xmm14",
+    "vmovdqu xmmword ptr [rdi + 0], xmm0",
+    "vpshufb xmm0, xmm0, xmm12",
+    "vmovdqu xmmword ptr [rsp + 0x00], xmm0",
+    "vmovdqu xmm14, xmmword ptr [rsi + 16]",
+    "vpxor xmm1, xmm1, xmm14",
+    "vmovdqu xmmword ptr [rdi + 16], xmm1",
+    "vpshufb xmm1, xmm1, xmm12",
+    "vmovdqu xmmword ptr [rsp + 0x10], xmm1",
+    "vmovdqu xmm14, xmmword ptr [rsi + 32]",
+    "vpxor xmm2, xmm2, xmm14",
+    "vmovdqu xmmword ptr [rdi + 32], xmm2",
+    "vpshufb xmm2, xmm2, xmm12",
+    "vmovdqu xmmword ptr [rsp + 0x20], xmm2",
+    "vmovdqu xmm14, xmmword ptr [rsi + 48]",
+    "vpxor xmm3, xmm3, xmm14",
+    "vmovdqu xmmword ptr [rdi + 48], xmm3",
+    "vpshufb xmm3, xmm3, xmm12",
+    "vmovdqu xmmword ptr [rsp + 0x30], xmm3",
+    ".endm",
+    ".text",
+    ".p2align 4",
+    ".global uws_aes128_ctr_ghash_stitched_aesni",
+    "uws_aes128_ctr_ghash_stitched_aesni:",
+    "push rsi",
+    "push rdi",
+    "sub rsp, 248",
+    "vmovdqu xmmword ptr [rsp + 0x50], xmm6",
+    "vmovdqu xmmword ptr [rsp + 0x60], xmm7",
+    "vmovdqu xmmword ptr [rsp + 0x70], xmm8",
+    "vmovdqu xmmword ptr [rsp + 0x80], xmm9",
+    "vmovdqu xmmword ptr [rsp + 0x90], xmm10",
+    "vmovdqu xmmword ptr [rsp + 0xa0], xmm11",
+    "vmovdqu xmmword ptr [rsp + 0xb0], xmm12",
+    "vmovdqu xmmword ptr [rsp + 0xc0], xmm13",
+    "vmovdqu xmmword ptr [rsp + 0xd0], xmm14",
+    "vmovdqu xmmword ptr [rsp + 0xe0], xmm15",
+    "mov rsi, qword ptr [rsp + 0x130]",
+    "mov rdi, qword ptr [rsp + 0x138]",
+    "mov r11, qword ptr [rsp + 0x140]",
+    "and r11, -64",
+    "cmp r11, 64",
+    "jb .Lstitched_done",
+    // Build nonce_rk0 = [nonce[0..12], 0, 0, 0, 0] ^ rk[0] (exact 8+4 B nonce read).
+    "vmovq xmm0, qword ptr [rdx]",
+    "vmovd xmm1, dword ptr [rdx + 8]",
+    "vpunpcklqdq xmm0, xmm0, xmm1",
+    "vmovdqu xmm1, xmmword ptr [rcx]",
+    "vpxor xmm0, xmm0, xmm1",
+    "vmovdqu xmmword ptr [rsp + 0x40], xmm0",
+    // AES-GCM payload encryption counter starts at 2.
+    "mov edx, 2",
+    // xmm12 = bswap128 mask ([15..0]).
+    "mov rax, 0x08090a0b0c0d0e0f",
+    "vmovq xmm12, rax",
+    "mov rax, 0x0001020304050607",
+    "vmovq xmm0, rax",
+    "vpunpcklqdq xmm12, xmm12, xmm0",
+    // xmm13 = poly_const = (q0=1, q1=0xc200_0000_0000_0000).
+    "mov eax, 1",
+    "vmovq xmm13, rax",
+    "mov rax, 0xc200000000000000",
+    "vmovq xmm0, rax",
+    "vpunpcklqdq xmm13, xmm13, xmm0",
+    // Load Y (xmm7) and H (xmm0) in reflected basis, precompute H^1_prep..H^4_prep in xmm8..11.
+    "vmovdqu xmm7, xmmword ptr [r9]",
+    "vpshufb xmm7, xmm7, xmm12",
+    "vmovdqu xmm0, xmmword ptr [r8]",
+    "vpshufb xmm0, xmm0, xmm12",
+    "UWS_AEAD_GHASH_PREP xmm8, xmm0",
+    "UWS_AEAD_GHASH_KMUL_SET xmm0, xmm8, xmm4, xmm5, xmm6",
+    "UWS_AEAD_GHASH_REDUCE xmm1, xmm4, xmm5, xmm6",
+    "UWS_AEAD_GHASH_PREP xmm9, xmm1",
+    "UWS_AEAD_GHASH_KMUL_SET xmm1, xmm8, xmm4, xmm5, xmm6",
+    "UWS_AEAD_GHASH_REDUCE xmm1, xmm4, xmm5, xmm6",
+    "UWS_AEAD_GHASH_PREP xmm10, xmm1",
+    "UWS_AEAD_GHASH_KMUL_SET xmm1, xmm8, xmm4, xmm5, xmm6",
+    "UWS_AEAD_GHASH_REDUCE xmm1, xmm4, xmm5, xmm6",
+    "UWS_AEAD_GHASH_PREP xmm11, xmm1",
+    // Prime Group 0: encrypt 64 B and stage byte-swapped ciphertext in [rsp + 0x00..0x40).
+    "UWS_AEAD_AES_INIT4",
+    "UWS_AEAD_AES_ROUND4 16",
+    "UWS_AEAD_AES_ROUND4 32",
+    "UWS_AEAD_AES_ROUND4 48",
+    "UWS_AEAD_AES_ROUND4 64",
+    "UWS_AEAD_AES_ROUND4 80",
+    "UWS_AEAD_AES_ROUND4 96",
+    "UWS_AEAD_AES_ROUND4 112",
+    "UWS_AEAD_AES_ROUND4 128",
+    "UWS_AEAD_AES_ROUND4 144",
+    "UWS_AEAD_AES_ROUND4_LAST",
+    "UWS_AEAD_AES_XOR_STAGE4",
+    "add rsi, 64",
+    "add rdi, 64",
+    "sub r11, 64",
+    // Stitched main loop: interleave AES-CTR group t with GHASH on group t-1.
+    ".Lstitched_loop:",
+    "cmp r11, 64",
+    "jb .Lstitched_drain_ghash",
+    "UWS_AEAD_AES_INIT4",
+    "vpxor xmm7, xmm7, xmmword ptr [rsp + 0x00]",
+    "UWS_AEAD_GHASH_KMUL_SET xmm7, xmm11, xmm4, xmm5, xmm6",
+    "UWS_AEAD_AES_ROUND4 16",
+    "UWS_AEAD_AES_ROUND4 32",
+    "vmovdqu xmm7, xmmword ptr [rsp + 0x10]",
+    "UWS_AEAD_GHASH_KMUL_ACC xmm7, xmm10, xmm4, xmm5, xmm6",
+    "UWS_AEAD_AES_ROUND4 48",
+    "UWS_AEAD_AES_ROUND4 64",
+    "vmovdqu xmm7, xmmword ptr [rsp + 0x20]",
+    "UWS_AEAD_GHASH_KMUL_ACC xmm7, xmm9, xmm4, xmm5, xmm6",
+    "UWS_AEAD_AES_ROUND4 80",
+    "UWS_AEAD_AES_ROUND4 96",
+    "vmovdqu xmm7, xmmword ptr [rsp + 0x30]",
+    "UWS_AEAD_GHASH_KMUL_ACC xmm7, xmm8, xmm4, xmm5, xmm6",
+    "UWS_AEAD_AES_ROUND4 112",
+    "UWS_AEAD_AES_ROUND4 128",
+    "UWS_AEAD_GHASH_REDUCE xmm7, xmm4, xmm5, xmm6",
+    "UWS_AEAD_AES_ROUND4 144",
+    "UWS_AEAD_AES_ROUND4_LAST",
+    "UWS_AEAD_AES_XOR_STAGE4",
+    "add rsi, 64",
+    "add rdi, 64",
+    "sub r11, 64",
+    "jmp .Lstitched_loop",
+    // Drain final group's staged ciphertext into Y and write big-endian Y back to [r9].
+    ".Lstitched_drain_ghash:",
+    "vpxor xmm7, xmm7, xmmword ptr [rsp + 0x00]",
+    "UWS_AEAD_GHASH_KMUL_SET xmm7, xmm11, xmm4, xmm5, xmm6",
+    "vmovdqu xmm7, xmmword ptr [rsp + 0x10]",
+    "UWS_AEAD_GHASH_KMUL_ACC xmm7, xmm10, xmm4, xmm5, xmm6",
+    "vmovdqu xmm7, xmmword ptr [rsp + 0x20]",
+    "UWS_AEAD_GHASH_KMUL_ACC xmm7, xmm9, xmm4, xmm5, xmm6",
+    "vmovdqu xmm7, xmmword ptr [rsp + 0x30]",
+    "UWS_AEAD_GHASH_KMUL_ACC xmm7, xmm8, xmm4, xmm5, xmm6",
+    "UWS_AEAD_GHASH_REDUCE xmm7, xmm4, xmm5, xmm6",
+    "vpshufb xmm7, xmm7, xmm12",
+    "vmovdqu xmmword ptr [r9], xmm7",
+    // Uniform epilogue: zero stack scratch [rsp+0x00..0x50), zero xmm0..5, restore xmm6..15, vzeroupper.
+    ".Lstitched_done:",
+    "vpxor xmm0, xmm0, xmm0",
+    "vmovdqu xmmword ptr [rsp + 0x00], xmm0",
+    "vmovdqu xmmword ptr [rsp + 0x10], xmm0",
+    "vmovdqu xmmword ptr [rsp + 0x20], xmm0",
+    "vmovdqu xmmword ptr [rsp + 0x30], xmm0",
+    "vmovdqu xmmword ptr [rsp + 0x40], xmm0",
+    "vpxor xmm1, xmm1, xmm1",
+    "vpxor xmm2, xmm2, xmm2",
+    "vpxor xmm3, xmm3, xmm3",
+    "vpxor xmm4, xmm4, xmm4",
+    "vpxor xmm5, xmm5, xmm5",
+    "vmovdqu xmm6, xmmword ptr [rsp + 0x50]",
+    "vmovdqu xmm7, xmmword ptr [rsp + 0x60]",
+    "vmovdqu xmm8, xmmword ptr [rsp + 0x70]",
+    "vmovdqu xmm9, xmmword ptr [rsp + 0x80]",
+    "vmovdqu xmm10, xmmword ptr [rsp + 0x90]",
+    "vmovdqu xmm11, xmmword ptr [rsp + 0xa0]",
+    "vmovdqu xmm12, xmmword ptr [rsp + 0xb0]",
+    "vmovdqu xmm13, xmmword ptr [rsp + 0xc0]",
+    "vmovdqu xmm14, xmmword ptr [rsp + 0xd0]",
+    "vmovdqu xmm15, xmmword ptr [rsp + 0xe0]",
+    "vzeroupper",
+    "xor eax, eax",
+    "xor edx, edx",
+    "add rsp, 248",
+    "pop rdi",
+    "pop rsi",
+    "ret",
+    // =========================================================================
     // 4. uws_chacha20_xor_avx2(
     //        key: *const u8, start_ctr: u32, nonce: *const u8,
     //        input: *const u8, len: usize, out: *mut u8,
@@ -1093,6 +1321,15 @@ unsafe extern "win64" {
         out: *mut u8,
     );
     fn uws_ghash_update_padded_pclmul(h: *const u8, state: *mut u8, data: *const u8, len: usize);
+    fn uws_aes128_ctr_ghash_stitched_aesni(
+        rk: *const u8,
+        nonce: *const u8,
+        h_be: *const u8,
+        y_be: *mut u8,
+        in_pt: *const u8,
+        out_ct: *mut u8,
+        bulk_len: usize,
+    );
     fn uws_chacha20_xor_avx2(
         key: *const u8,
         start_ctr: u32,
@@ -1213,6 +1450,78 @@ pub fn ghash_update_padded_pclmul(h: &[u8; 16], state: &mut [u8; 16], data: &[u8
         crate::aead::ghash_update_padded(&mut y_hi, &mut y_lo, h_hi, h_lo, data);
         crate::aead::write_u64_be(state, 0, y_hi);
         crate::aead::write_u64_be(state, 8, y_lo);
+    }
+}
+
+/// Hardware 4-block stitched single-pass `VAES*` AES-128-CTR (counter starting at 2)
+/// + `VPCLMULQDQ` GHASH bulk kernel over 64-byte multiples.
+#[verifier::external_body]
+#[inline(always)]
+pub fn aes128_ctr_ghash_stitched_aesni(
+    rk: &[u8; 176],
+    nonce: &[u8; 12],
+    h_be: &[u8; 16],
+    y_be: &mut [u8; 16],
+    in_pt: &[u8],
+    out_ct: &mut [u8],
+)
+    requires
+        in_pt@.len() % 64 == 0,
+        in_pt@.len() <= old(out_ct)@.len(),
+        in_pt@.len() <= 0x1000_0000,
+    ensures
+        final(out_ct)@.len() == old(out_ct)@.len(),
+        forall|k: int|
+            0 <= k < in_pt@.len()
+                ==> #[trigger] final(out_ct)@[k]
+                    == (in_pt@[k] ^ spec_aes128_ctr_stream_byte(rk@, nonce@, 2, k)),
+        forall|k: int|
+            in_pt@.len() <= k < final(out_ct)@.len() ==> final(out_ct)@[k] == old(out_ct)@[k],
+        (spec_read_u64_be(final(y_be)@, 0), spec_read_u64_be(final(y_be)@, 8))
+            == spec_ghash_update_padded(
+                spec_read_u64_be(old(y_be)@, 0),
+                spec_read_u64_be(old(y_be)@, 8),
+                spec_read_u64_be(h_be@, 0),
+                spec_read_u64_be(h_be@, 8),
+                final(out_ct)@.subrange(0, in_pt@.len() as int),
+            ),
+{
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: `rk` is 176 B, `nonce` is 12 B, `h_be`/`y_be` are 16 B,
+        // `in_pt` is `in_pt.len()` B, `out_ct` has `>= in_pt.len()` B, non-aliasing by Rust borrows.
+        // Caller gates dispatch on `SIMD_CAP_AESNI_PCLMUL`.
+        unsafe {
+            uws_aes128_ctr_ghash_stitched_aesni(
+                rk.as_ptr(),
+                nonce.as_ptr(),
+                h_be.as_ptr(),
+                y_be.as_mut_ptr(),
+                in_pt.as_ptr(),
+                out_ct.as_mut_ptr(),
+                in_pt.len(),
+            );
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let bulk_len = in_pt.len() & !63usize;
+        if bulk_len > 0 {
+            crate::aead::aes128_ctr_xor(rk, nonce, 2, &in_pt[..bulk_len], &mut out_ct[..bulk_len]);
+            let h_hi = crate::aead::read_u64_be(h_be, 0);
+            let h_lo = crate::aead::read_u64_be(h_be, 8);
+            let mut y_hi = crate::aead::read_u64_be(y_be, 0);
+            let mut y_lo = crate::aead::read_u64_be(y_be, 8);
+            crate::aead::ghash_update_padded(
+                &mut y_hi,
+                &mut y_lo,
+                h_hi,
+                h_lo,
+                &out_ct[..bulk_len],
+            );
+            crate::aead::write_u64_be(y_be, 0, y_hi);
+            crate::aead::write_u64_be(y_be, 8, y_lo);
+        }
     }
 }
 

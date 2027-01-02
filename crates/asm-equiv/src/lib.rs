@@ -9,6 +9,14 @@ pub mod aes_ctr;
 #[cfg(verus_only)]
 pub mod aes_expand;
 #[cfg(verus_only)]
+pub mod aes_gcm_stitched;
+#[cfg(verus_only)]
+pub mod aes_gcm_stitched_frame;
+#[cfg(verus_only)]
+pub mod aes_gcm_stitched_isa;
+#[cfg(verus_only)]
+pub mod aes_gcm_stitched_steps;
+#[cfg(verus_only)]
 pub mod chacha20;
 #[cfg(verus_only)]
 pub mod decode_lemmas;

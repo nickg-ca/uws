@@ -294,7 +294,7 @@ jobs:
           - shard: hs_avx2
             args: --verify-module simd_exec_hs --verify-module mlkem_ntt --verify-module mlkem_invntt --verify-module mlkem_basemul --verify-module keccak_x4
           - shard: aead
-            args: --verify-module simd_exec_aead --verify-module aes_expand --verify-module aes_ctr --verify-module ghash --verify-module chacha20
+            args: --verify-module simd_exec_aead --verify-module aes_expand --verify-module aes_ctr --verify-module ghash --verify-module chacha20 --verify-module aes_gcm_stitched_isa --verify-module aes_gcm_stitched_steps --verify-module aes_gcm_stitched_frame --verify-module aes_gcm_stitched
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Verify shard coverage of every verus! module in crates/asm-equiv/src

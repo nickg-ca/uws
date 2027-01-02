@@ -516,6 +516,33 @@ pub(crate) fn verify_bootx64_machine_code_ct(
     }
 
     {
+        let vma = uws_ct_contracts::steady_state::find_symbol_vma(
+            &symbols,
+            "uws_aes128_ctr_ghash_stitched_aesni",
+        )?;
+        h.reset(vma);
+        let rk = h.alloc_ro(176);
+        let nonce = h.alloc_ro(12);
+        let h_be = h.alloc_ro(16);
+        let y_be = h.alloc_rw(16);
+        let bulk_len = 192usize;
+        let in_pt = h.alloc_ro(bulk_len);
+        let out_ct = h.alloc_rw(bulk_len);
+        h.set_reg_pub(1, rk);
+        h.set_reg_pub(2, nonce);
+        h.set_reg_pub(8, h_be);
+        h.set_reg_pub(9, y_be);
+        h.set_stack_u64_pub(0x28, in_pt);
+        h.set_stack_u64_pub(0x30, out_ct);
+        h.set_stack_u64_pub(0x38, bulk_len as u64);
+        h.verify(
+            "simd_aead::uws_aes128_ctr_ghash_stitched_aesni(192 B)",
+            100_000,
+            &[],
+        )?;
+    }
+
+    {
         let vma = find_tls_symbol(&symbols, "aead", "chacha20_block")?;
         h.reset(vma);
         let sret = h.alloc_rw(64);

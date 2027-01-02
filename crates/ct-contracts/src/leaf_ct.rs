@@ -7,7 +7,7 @@ use uws_tls::mlkem::hash::SamplerScratch;
 use uws_tls::mlkem::pke::PkeScratch;
 use uws_tls::sha256::Sha256;
 use uws_tls::{ClientHandshakeKeys, Tls13ResumableSessionKeys, TrafficKeys};
-use uws_x86_ct::isa::model::{ShiftOp, Width};
+use uws_x86_ct::isa::model::{AluOp, ShiftOp, Width};
 use uws_x86_ct::symbolic::domain::{AbsByte, Constraint, RegionKind};
 
 use super::{ORIGIN_VERIFY_TOKEN_LEN, RootEntryBuilder, find_origin_verify_token_vma};
@@ -546,6 +546,40 @@ pub fn collect_all_leaf_ct_specs(
         let b = mk_root();
         let label = "aead::ghash_mul";
         push_leaf_ct_spec(&mut specs, label, vma, b);
+    }
+
+    // 22b. `uws_aes128_ctr_ghash_stitched_aesni` — ALL public `bulk_len <= 16384`!
+    {
+        let vma =
+            crate::steady_state::find_symbol_vma(symbols, "uws_aes128_ctr_ghash_stitched_aesni")?;
+        let mut b = mk_root();
+        let (_, rk) = b.alloc_region_const(RegionKind::SecretRo, 176);
+        let (_, nonce) = b.alloc_region_const(RegionKind::SecretRo, 12);
+        let (_, h_be) = b.alloc_region_const(RegionKind::SecretRo, 16);
+        let (_, y_be) = b.alloc_region_const(RegionKind::BufferRw, 16);
+        let v_bulk_len = b.alloc_scalar_var();
+        let c_16384 = b.dag.const_u64(16384);
+        b.add_precond(Constraint::Ule {
+            a: v_bulk_len,
+            b: c_16384,
+        });
+        let c_mask64 = b.dag.const_u64(!63u64);
+        let bulk_masked = b.dag.alu_val(Width::W64, AluOp::And, v_bulk_len, c_mask64);
+        let (_, in_pt) = b.alloc_region_node(RegionKind::SecretRo, bulk_masked);
+        let (_, out_ct) = b.alloc_region_node(RegionKind::BufferRw, bulk_masked);
+        b.set_reg_node(1, rk);
+        b.set_reg_node(2, nonce);
+        b.set_reg_node(8, h_be);
+        b.set_reg_node(9, y_be);
+        b.set_stack_arg_node(0x28, in_pt);
+        b.set_stack_arg_node(0x30, out_ct);
+        b.set_stack_arg_node(0x38, v_bulk_len);
+        push_leaf_ct_spec(
+            &mut specs,
+            "simd_aead::uws_aes128_ctr_ghash_stitched_aesni(all bulk_len <= 16384)",
+            vma,
+            b,
+        );
     }
 
     // 23. `aead::chacha20_block`

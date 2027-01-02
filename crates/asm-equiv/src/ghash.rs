@@ -2737,7 +2737,7 @@ proof fn lemma_mul_acc_prep_left_ind(v: (u64, u64), vs: (u64, u64), c: (u64, u64
     }
 }
 
-proof fn lemma_ghash_sext_u8_small_eq(b: u8)
+pub proof fn lemma_ghash_sext_u8_small_eq(b: u8)
     requires
         b < 128u8,
     ensures
@@ -3277,7 +3277,7 @@ proof fn lemma_ghash_epilogue(
 // GHASH XMM/Pair Conversion & Macro Execution Helpers
 // ============================================================================
 
-proof fn lemma_u64_byte_eq_shift(x: u64, i: int)
+pub proof fn lemma_u64_byte_eq_shift(x: u64, i: int)
     requires
         0 <= i < 8,
     ensures
@@ -3288,7 +3288,7 @@ proof fn lemma_u64_byte_eq_shift(x: u64, i: int)
     }
 }
 
-proof fn lemma_get_u64_le_pair(q0: u64, q1: u64)
+pub proof fn lemma_get_u64_le_pair(q0: u64, q1: u64)
     ensures
         spec_get_u64_le(spec_pad_zero_32(spec_pair_to_xmm(q0, q1)), 0) == q0,
         spec_get_u64_le(spec_pad_zero_32(spec_pair_to_xmm(q0, q1)), 8) == q1,
@@ -3336,7 +3336,7 @@ proof fn lemma_get_u64_le_pair(q0: u64, q1: u64)
     };
 }
 
-proof fn lemma_bswap128_eq_be_pair(b: Seq<u8>)
+pub proof fn lemma_bswap128_eq_be_pair(b: Seq<u8>)
     requires
         b.len() == 16,
     ensures
@@ -3407,7 +3407,7 @@ proof fn lemma_bswap128_eq_be_pair(b: Seq<u8>)
     assert(out =~= spec_pair_to_xmm(q0, q1));
 }
 
-proof fn lemma_bswap128_pair_read_be(q0: u64, q1: u64)
+pub proof fn lemma_bswap128_pair_read_be(q0: u64, q1: u64)
     ensures
         ({
             let out = Seq::new(
@@ -3461,7 +3461,7 @@ proof fn lemma_bswap128_pair_read_be(q0: u64, q1: u64)
     };
 }
 
-proof fn lemma_vmovq_to_xmm_pair(
+pub proof fn lemma_vmovq_to_xmm_pair(
     s0: SpecConcreteState,
     s1: SpecConcreteState,
     dst: u8,
@@ -3502,7 +3502,7 @@ proof fn lemma_vmovq_to_xmm_pair(
     };
 }
 
-proof fn lemma_vpunpcklqdq_xmm_pair(
+pub proof fn lemma_vpunpcklqdq_xmm_pair(
     s0: SpecConcreteState,
     s1: SpecConcreteState,
     dst: u8,
@@ -3549,7 +3549,7 @@ proof fn lemma_vpunpcklqdq_xmm_pair(
     };
 }
 
-proof fn lemma_vpxor_xmm_pair(
+pub proof fn lemma_vpxor_xmm_pair(
     s0: SpecConcreteState,
     s1: SpecConcreteState,
     dst: u8,
@@ -3587,7 +3587,7 @@ proof fn lemma_vpxor_xmm_pair(
     assert(spec_xmm(s1, dst) =~= spec_pair_to_xmm(a.0 ^ b.0, a.1 ^ b.1));
 }
 
-proof fn lemma_vpxor_pair(a: (u64, u64), b: (u64, u64))
+pub proof fn lemma_vpxor_pair(a: (u64, u64), b: (u64, u64))
     ensures
         Seq::new(
             16,
@@ -3630,7 +3630,7 @@ proof fn lemma_vpxor_pair(a: (u64, u64), b: (u64, u64))
     assert(out =~= spec_pair_to_xmm(a.0 ^ b.0, a.1 ^ b.1));
 }
 
-proof fn lemma_vpshufd_4e_pair(v: (u64, u64))
+pub proof fn lemma_vpshufd_4e_pair(v: (u64, u64))
     ensures
         Seq::new(
             16,
@@ -3653,7 +3653,7 @@ proof fn lemma_vpshufd_4e_pair(v: (u64, u64))
     assert(out =~= spec_pair_to_xmm(v.1, v.0));
 }
 
-proof fn lemma_vpclmulqdq_pair(a: (u64, u64), b: (u64, u64), imm: u8)
+pub proof fn lemma_vpclmulqdq_pair(a: (u64, u64), b: (u64, u64), imm: u8)
     requires
         imm == 0x00u8 || imm == 0x10u8 || imm == 0x11u8,
     ensures
@@ -3692,7 +3692,7 @@ proof fn lemma_vpclmulqdq_pair(a: (u64, u64), b: (u64, u64), imm: u8)
     assert(out =~= spec_pair_to_xmm(lo, hi));
 }
 
-proof fn lemma_vpshufd_128_low(a: Seq<u8>, imm: u8)
+pub proof fn lemma_vpshufd_128_low(a: Seq<u8>, imm: u8)
     requires
         a.len() == 32,
     ensures
@@ -3709,7 +3709,7 @@ proof fn lemma_vpshufd_128_low(a: Seq<u8>, imm: u8)
     };
 }
 
-proof fn lemma_vpslldq_128_low(a: Seq<u8>, imm: u8)
+pub proof fn lemma_vpslldq_128_low(a: Seq<u8>, imm: u8)
     requires
         a.len() == 32,
     ensures
@@ -3719,7 +3719,7 @@ proof fn lemma_vpslldq_128_low(a: Seq<u8>, imm: u8)
 {
 }
 
-proof fn lemma_vpsrldq_128_low(a: Seq<u8>, imm: u8)
+pub proof fn lemma_vpsrldq_128_low(a: Seq<u8>, imm: u8)
     requires
         a.len() == 32,
     ensures
@@ -3729,7 +3729,7 @@ proof fn lemma_vpsrldq_128_low(a: Seq<u8>, imm: u8)
 {
 }
 
-proof fn lemma_vpshufb_128_low(a: Seq<u8>, b: Seq<u8>)
+pub proof fn lemma_vpshufb_128_low(a: Seq<u8>, b: Seq<u8>)
     requires
         a.len() == 32 && b.len() == 32,
     ensures
@@ -3747,7 +3747,7 @@ proof fn lemma_vpshufb_128_low(a: Seq<u8>, b: Seq<u8>)
     };
 }
 
-proof fn lemma_vpxor_128_low(a: Seq<u8>, b: Seq<u8>)
+pub proof fn lemma_vpxor_128_low(a: Seq<u8>, b: Seq<u8>)
     requires
         a.len() == 32 && b.len() == 32,
     ensures
@@ -3757,7 +3757,7 @@ proof fn lemma_vpxor_128_low(a: Seq<u8>, b: Seq<u8>)
 {
 }
 
-proof fn lemma_vpclmulqdq_128_low(a: Seq<u8>, b: Seq<u8>, imm: u8)
+pub proof fn lemma_vpclmulqdq_128_low(a: Seq<u8>, b: Seq<u8>, imm: u8)
     requires
         a.len() == 32 && b.len() == 32,
     ensures
@@ -3767,7 +3767,7 @@ proof fn lemma_vpclmulqdq_128_low(a: Seq<u8>, b: Seq<u8>, imm: u8)
 {
 }
 
-proof fn lemma_ghash_vex_bits()
+pub proof fn lemma_ghash_vex_bits()
     ensures
         forall|x: u8| (x | 0u8) == x,
         (0xc1u8 & 0x1fu8) == 1u8 && (0xc1u8 & 0x80u8) != 0u8 && (0xc1u8 & 0x40u8) != 0u8 && (0xc1u8 & 0x20u8) == 0u8,

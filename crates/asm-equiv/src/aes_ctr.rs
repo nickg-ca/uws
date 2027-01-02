@@ -356,7 +356,7 @@ proof fn lemma_vex_common_bits(dst: u8)
 
 #[verifier::rlimit(40)]
 #[verifier::spinoff_prover]
-proof fn lemma_aes_round_post(
+pub proof fn lemma_aes_round_post(
     s_in: SpecConcreteState,
     s_out: SpecConcreteState,
     dst: u8,
