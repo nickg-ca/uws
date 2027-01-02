@@ -100,7 +100,7 @@ pub const BUDDY_RX_SEC_LEN: u64 = 8_192; // 2 pages (R-- | NX, Secret, sink=fals
 pub const BUDDY_RX_CT_BASE: u64 = 0x1_6040_6000;
 pub const BUDDY_RX_CT_LEN: u64 = 262_144; // 64 pages (R-- | NX, sink=false, dma=true)
 pub const SG_TX_HDRS_BYTES: u64 = 2_048; // `[[u8; 128]; 16]` (aligned 4096 in `.bss`)
-pub const LIVE_BUDDY_STATE_BYTES: u64 = 2_712; // `size_of::<BuddyRuntimeState>()`
+pub const LIVE_BUDDY_STATE_BYTES: u64 = 15_208; // `size_of::<BuddyRuntimeState>()`
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SteadyStatePlacement {

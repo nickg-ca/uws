@@ -124,6 +124,7 @@ global_asm!(
     "lea rsp, [rip + {kstack} + 528384]",
     "lea rcx, [rip + {live_nic}]",
     "lea rdx, [rip + {live_content}]",
+    // Pass `not_after_unix = 0` on APs: safe because only Core 0 runs the GCE heartbeat that reads `not_after_unix`.
     "xor r8d, r8d",
     "call {serve_loop}",
     "ud2",

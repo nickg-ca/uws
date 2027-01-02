@@ -21,11 +21,13 @@ pub(super) fn test_build_server_handshake_flight(
 ) -> (usize, uws_tls::Tls13SessionKeys) {
     let mut keys = uws_tls::Tls13ResumableSessionKeys::zeroed();
     let mlkem_m = [0u8; 32];
+    let server_x25519_pub = uws_tls::x25519::x25519_basepoint(server_x25519_priv);
     let r = uws_tls::build_server_handshake_flight_resumable_into(
         client_hello_hs,
         ch,
         server_random,
         server_x25519_priv,
+        &server_x25519_pub,
         &mlkem_m,
         cert_der,
         uws_tls::TLS_CERT_KEY_P384,

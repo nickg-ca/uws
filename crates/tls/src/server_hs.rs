@@ -9,7 +9,7 @@ use crate::p384::p384_ecdsa_sign_der;
 use crate::sha256::{
     Sha256, derive_secret, hkdf_expand_label, hkdf_extract, hmac_sha256, sha256, write_u32_be,
 };
-use crate::x25519::{x25519, x25519_basepoint};
+use crate::x25519::x25519;
 use crate::*;
 
 verus! {
@@ -583,7 +583,7 @@ pub fn server_mlkem768_encaps_into(
 }
 
 #[verifier::spinoff_prover]
-#[verifier::rlimit(60)]
+#[verifier::rlimit(120)]
 #[inline(never)]
 /// @ct_contract(id = ServerBuildHsFlight, sret_size = 32, m3_cap(client_hello_hs = 4091, cert_der = 6144), len(client_hello_hs = 0..=4091, cert_der = 1..=6144), dae_len(out_flight = 7680), m2_secret(server_random), secret(server_x25519_priv, server_mlkem_encaps_m, cert_priv), opt_ptr(ticket_key), pub_buf(out_flight), exit_pub(sret, 0..25))
 pub fn build_server_handshake_flight_resumable_into(
@@ -591,6 +591,7 @@ pub fn build_server_handshake_flight_resumable_into(
     ch: &ClientHelloParsed,
     server_random: &[u8; 32],
     server_x25519_priv: &[u8; 32],
+    server_x25519_pub: &[u8; 32],
     server_mlkem_encaps_m: &[u8; 32],
     cert_der: &[u8],
     cert_key_alg: u8,
@@ -720,7 +721,6 @@ pub fn build_server_handshake_flight_resumable_into(
             resumed: false,
         };
     }
-    let server_x25519_pub = x25519_basepoint(&x25519_priv_local);
     let mut shared_secret = x25519(&x25519_priv_local, &ch.client_x25519_pub);
     zeroize_32(&mut x25519_priv_local);
     if ct_is_zero_32(&shared_secret) {

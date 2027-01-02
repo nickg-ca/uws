@@ -3,7 +3,7 @@ use uws_tls::aead::{ct_barrier_u64, zeroize_32};
 use uws_tls::sha256::sha256;
 use vstd::prelude::*;
 
-use crate::buddy::{BuddyAeadKeyIv, BuddyReqPub};
+use crate::buddy::{BUDDY_CH_WIRE_CAP, BuddyAeadKeyIv, BuddyHsSecrets, BuddyReqPub};
 use crate::ipv6::*;
 use crate::l2_l3::*;
 use crate::tcp::*;
@@ -3838,6 +3838,376 @@ impl NetState {
             };
         }
         r
+    }
+
+    /// Peek whether an inbound Ethernet frame targets an active `:443` TLS slot, returning
+    /// `Some((conn_idx, tcp_flags))` without mutating state or reading secret fields.
+    pub fn peek_tls_frame_conn_slot(&self, rx: &[u8]) -> (res: Option<(usize, u8)>)
+        requires
+            self.wf(),
+        ensures
+            res matches Some((idx, _)) ==> idx < TLS_POOL_SIZE,
+    {
+        if rx.len() < ETH_HDR_LEN {
+            return None;
+        }
+        let Some(eth) = EthFrame::parse(rx) else {
+            return None;
+        };
+        if eth.ethertype == ETHERTYPE_IPV4 {
+            if rx.len() < ETH_HDR_LEN + IPV4_HDR_LEN + TCP_MIN_HDR_LEN
+                || self.phase != PHASE_BOUND
+                || !mac_eq(&eth.dst_mac, &self.mac)
+            {
+                return None;
+            }
+            let Some(ip) = Ipv4Packet::parse(eth.payload) else {
+                return None;
+            };
+            if ip.proto != IPV4_PROTO_TCP
+                || !ipv4_eq(&ip.dst, &self.ip)
+                || !is_valid_unicast_ipv4(&ip.src)
+                || ip.payload.len() < TCP_MIN_HDR_LEN
+            {
+                return None;
+            }
+            let Some(seg) = TcpSegment::parse(ip.payload) else {
+                return None;
+            };
+            if seg.dst_port != HTTPS_PORT {
+                return None;
+            }
+            let idx = self.find_matching_tls_slot(&ip.src, seg.src_port, seg.dst_port)?;
+            return Some((idx, seg.flags));
+        }
+        if eth.ethertype == ETHERTYPE_IPV6 {
+            if rx.len() < ETH_HDR_LEN + IPV6_HDR_LEN + TCP_MIN_HDR_LEN
+                || !mac_eq(&eth.dst_mac, &self.mac)
+            {
+                return None;
+            }
+            let Some(ip) = Ipv6Packet::parse(eth.payload) else {
+                return None;
+            };
+            if ip.next_header != IPV4_PROTO_TCP
+                || !self.ipv6.owns_local_ip(&ip.dst)
+                || !is_valid_unicast_ipv6(&ip.src)
+                || ip.payload.len() < TCP_MIN_HDR_LEN
+            {
+                return None;
+            }
+            let Some(seg) = TcpSegment::parse(ip.payload) else {
+                return None;
+            };
+            if seg.dst_port != HTTPS_PORT {
+                return None;
+            }
+            let local_ip6 = ip.dst;
+            let idx =
+                self.find_matching_tls_slot_v6(&ip.src, &local_ip6, seg.src_port, seg.dst_port)?;
+            return Some((idx, seg.flags));
+        }
+        None
+    }
+
+    /// Attempt to extract a complete `<= BUDDY_CH_WIRE_CAP` TLS 1.3 `ClientHello` record
+    /// from an inbound TCP frame (combining with any previously buffered prefix in `conn.rx_buf`)
+    /// into `out_ch_wire`, buffer the segment without running a local handshake, and emit an ACK.
+    ///
+    /// Returns `Some((conn_idx, ch_rec_len, ack_len_opt))` on success, or `None` (without mutating
+    /// `self`) so the caller falls back seamlessly to `handle_frame_https`.
+    pub fn try_stage_buddy_ch_from_rx(
+        &mut self,
+        rx: &[u8],
+        out_ch_wire: &mut [u8; BUDDY_CH_WIRE_CAP],
+        tx: &mut [u8],
+    ) -> (res: Option<(usize, usize, Option<usize>)>)
+        requires
+            old(self).wf(),
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            res matches Some((idx, ch_len, ack_opt)) ==> (
+                idx < TLS_POOL_SIZE
+                    && 5 <= ch_len <= BUDDY_CH_WIRE_CAP
+                    && (ack_opt matches Some(n) ==> n <= final(tx)@.len())
+            ),
+    {
+        if rx.len() < ETH_HDR_LEN {
+            return None;
+        }
+        let Some(eth) = EthFrame::parse(rx) else {
+            return None;
+        };
+        if !mac_eq(&eth.dst_mac, &self.mac) || (eth.src_mac[0] & 1u8) != 0 {
+            return None;
+        }
+        let (idx, seg, is_v6, payload_off) = if eth.ethertype == ETHERTYPE_IPV4 {
+            if rx.len() < ETH_HDR_LEN + IPV4_HDR_LEN + TCP_MIN_HDR_LEN
+                || self.phase != PHASE_BOUND
+            {
+                return None;
+            }
+            let ip_hl = ((rx[ETH_HDR_LEN] & 0x0fu8) as usize) * 4;
+            if ip_hl < IPV4_HDR_LEN || ip_hl > rx.len() - ETH_HDR_LEN - TCP_MIN_HDR_LEN {
+                return None;
+            }
+            let tcp_off = ETH_HDR_LEN + ip_hl;
+            let tcp_off_12 = ct_barrier_u64((tcp_off + 12) as u64) as usize;
+            if tcp_off_12 >= rx.len() {
+                return None;
+            }
+            let tcp_hl = ((rx[tcp_off_12] >> 4u8) as usize) * 4;
+            if tcp_hl < TCP_MIN_HDR_LEN || tcp_hl > rx.len() - tcp_off {
+                return None;
+            }
+            let Some(ip) = Ipv4Packet::parse(eth.payload) else {
+                return None;
+            };
+            if ip.proto != IPV4_PROTO_TCP
+                || !ipv4_eq(&ip.dst, &self.ip)
+                || !is_valid_unicast_ipv4(&ip.src)
+                || !tcp_ipv4_checksum_valid(&ip.src, &ip.dst, ip.payload)
+            {
+                return None;
+            }
+            let Some(seg) = TcpSegment::parse(ip.payload) else {
+                return None;
+            };
+            if seg.dst_port != HTTPS_PORT {
+                return None;
+            }
+            let Some(idx) = self.find_matching_tls_slot(&ip.src, seg.src_port, seg.dst_port) else {
+                return None;
+            };
+            (idx, seg, false, tcp_off + tcp_hl)
+        } else if eth.ethertype == ETHERTYPE_IPV6 {
+            if rx.len() < ETH_HDR_LEN + IPV6_HDR_LEN + TCP_MIN_HDR_LEN {
+                return None;
+            }
+            let tcp_off = ETH_HDR_LEN + IPV6_HDR_LEN;
+            let tcp_hl = ((rx[tcp_off + 12] >> 4u8) as usize) * 4;
+            if tcp_hl < TCP_MIN_HDR_LEN || tcp_hl > rx.len() - tcp_off {
+                return None;
+            }
+            let Some(ip) = Ipv6Packet::parse(eth.payload) else {
+                return None;
+            };
+            if ip.next_header != IPV4_PROTO_TCP
+                || !self.ipv6.owns_local_ip(&ip.dst)
+                || !is_valid_unicast_ipv6(&ip.src)
+                || !tcp_ipv6_checksum_valid(&ip.src, &ip.dst, ip.payload)
+            {
+                return None;
+            }
+            let Some(seg) = TcpSegment::parse(ip.payload) else {
+                return None;
+            };
+            if seg.dst_port != HTTPS_PORT {
+                return None;
+            }
+            let local_ip6 = ip.dst;
+            let Some(idx) =
+                self.find_matching_tls_slot_v6(&ip.src, &local_ip6, seg.src_port, seg.dst_port)
+            else {
+                return None;
+            };
+            (idx, seg, true, tcp_off + tcp_hl)
+        } else {
+            return None;
+        };
+
+        if (seg.flags & (TCP_SYN | TCP_RST | TCP_FIN)) != 0 || seg.payload.len() == 0 {
+            return None;
+        }
+        let idx = (ct_barrier_u64(idx as u64) as usize) % TLS_POOL_SIZE;
+        let rx_prefix = self.tls[idx].rx_len;
+        let plen = seg.payload.len();
+        if payload_off >= rx.len() || plen > rx.len() - payload_off {
+            return None;
+        }
+        if self.tls[idx].state != TCP_ESTABLISHED
+            || self.tls[idx].tls_stage != TLS_STAGE_WAIT_CLIENT_HELLO
+            || self.tls[idx].resp_ready
+            || seg.seq != self.tls[idx].rcv_nxt
+            || rx_prefix > BUDDY_CH_WIRE_CAP
+            || plen > BUDDY_CH_WIRE_CAP - rx_prefix
+        {
+            return None;
+        }
+        let total = rx_prefix + plen;
+        if total < 5 {
+            return None;
+        }
+        // Check TLS record header (0x16 = Handshake) and complete length across `rx_buf || payload`.
+        // Note: if a client splits the initial 5-byte TLS record header across two TCP segments
+        // (`1 <= rx_prefix < 5`), fall back seamlessly to local `handle_frame_https`.
+        let (b0, b3, b4) = if rx_prefix >= 5 {
+            (
+                uws_tls::aead::ct_barrier_u8(self.tls[idx].rx_buf[0]),
+                uws_tls::aead::ct_barrier_u8(self.tls[idx].rx_buf[3]),
+                uws_tls::aead::ct_barrier_u8(self.tls[idx].rx_buf[4]),
+            )
+        } else if rx_prefix == 0 && rx.len() - payload_off >= 5 {
+            let o0 = ct_barrier_u64(payload_off as u64) as usize;
+            let o3 = ct_barrier_u64((payload_off + 3) as u64) as usize;
+            let o4 = ct_barrier_u64((payload_off + 4) as u64) as usize;
+            if o0 >= rx.len() || o3 >= rx.len() || o4 >= rx.len() {
+                return None;
+            }
+            (
+                uws_tls::aead::ct_barrier_u8(rx[o0]),
+                uws_tls::aead::ct_barrier_u8(rx[o3]),
+                uws_tls::aead::ct_barrier_u8(rx[o4]),
+            )
+        } else {
+            return None;
+        };
+        if b0 != uws_tls::TLS_CONTENT_HANDSHAKE {
+            return None;
+        }
+        let body_len = ((b3 as usize) << 8) | (b4 as usize);
+        if body_len == 0 || body_len > BUDDY_CH_WIRE_CAP - 5 {
+            return None;
+        }
+        let ch_rec_len = 5 + body_len;
+        if ch_rec_len > total {
+            return None;
+        }
+        let copy_prefix = if rx_prefix < ch_rec_len {
+            rx_prefix
+        } else {
+            ch_rec_len
+        };
+        if copy_prefix > 0 {
+            self.tls[idx].copy_rx_prefix(copy_prefix, out_ch_wire);
+        }
+        let copy_payload = ch_rec_len - copy_prefix;
+        let mut pj: usize = 0;
+        while pj < copy_payload
+            invariant
+                0 <= pj <= copy_payload,
+                plen == seg.payload@.len(),
+                copy_prefix + copy_payload == ch_rec_len,
+                ch_rec_len <= total,
+                total == rx_prefix + plen,
+                copy_prefix == (if rx_prefix < ch_rec_len { rx_prefix } else { ch_rec_len }),
+                ch_rec_len <= BUDDY_CH_WIRE_CAP,
+                payload_off < rx@.len(),
+                plen <= rx@.len() - payload_off,
+            decreases copy_payload - pj,
+        {
+            let k = ct_barrier_u64(pj as u64) as usize;
+            if k >= copy_payload
+                || k >= plen
+                || k >= BUDDY_CH_WIRE_CAP - copy_prefix
+                || k >= rx.len() - payload_off
+            {
+                break;
+            }
+            let src_off = ct_barrier_u64((payload_off + k) as u64) as usize;
+            if src_off >= rx.len() {
+                break;
+            }
+            out_ch_wire[copy_prefix + k] = uws_tls::aead::ct_barrier_u8(rx[src_off]);
+            pj += 1;
+        }
+
+        let reply_mac = if is_v6 && self.ipv6.router_known {
+            self.ipv6.router_mac
+        } else {
+            [rx[6], rx[7], rx[8], rx[9], rx[10], rx[11]]
+        };
+        let my_mac = self.mac;
+        let my_ip = self.ip;
+        let ip_id = self.next_ip_id();
+        assert((self.tls@[idx as int]).wf());
+        let (ack_opt, ok) = self.tls[idx].ingest_deferred_ch_segment(
+            seg.seq,
+            seg.payload,
+            seg.window,
+            &reply_mac,
+            &my_mac,
+            &my_ip,
+            ip_id,
+            tx,
+        );
+        self.last_tx_meta = TxMeta::plain();
+        proof {
+            assert forall|j: int| 0 <= j < TLS_POOL_SIZE implies (#[trigger] self.tls@[j]).wf() by {
+                if j != idx as int {
+                    assert((old(self).tls@[j]).wf());
+                }
+            }
+        }
+        self.sync_conn_meta(idx);
+        if !ok {
+            return None;
+        }
+        Some((idx, ch_rec_len, ack_opt))
+    }
+
+    /// Install a completed idle-buddy TLS 1.3 handshake result into slot `idx`, updating
+    /// handshake counters, `conn_meta`, and `TX_PENDING` bitmask.
+    #[inline(always)]
+    pub fn install_buddy_hs_result(
+        &mut self,
+        idx: usize,
+        tls_cfg: &TlsServerConfig,
+        ch_rec_len: usize,
+        flight_len: usize,
+        flight_bytes: &[u8],
+        cipher_suite: u16,
+        transcript_buf_len: usize,
+        transcript_total_bytes: u64,
+        resumed: bool,
+        sec: &BuddyHsSecrets,
+    ) -> (ok: bool)
+        requires
+            old(self).wf(),
+            idx < TLS_POOL_SIZE,
+            tls_cfg.wf(),
+        ensures
+            final(self).wf(),
+    {
+        let idx = (ct_barrier_u64(idx as u64) as usize) % TLS_POOL_SIZE;
+        assert((self.tls@[idx as int]).wf());
+        let ok = self.tls[idx].install_buddy_hs_result(
+            tls_cfg,
+            ch_rec_len,
+            flight_len,
+            flight_bytes,
+            cipher_suite,
+            transcript_buf_len,
+            transcript_total_bytes,
+            resumed,
+            sec,
+        );
+        proof {
+            assert forall|j: int| 0 <= j < TLS_POOL_SIZE implies (#[trigger] self.tls@[j]).wf() by {
+                if j != idx as int {
+                    assert((old(self).tls@[j]).wf());
+                }
+            }
+        }
+        self.sync_conn_meta(idx);
+        if ok {
+            let is_alert = flight_len == 7 && flight_bytes.len() >= 1 && flight_bytes[0] == uws_tls::TLS_CONTENT_ALERT;
+            if self.tls_handshakes_started < 0xffff_ffff_ffff_ffff {
+                self.tls_handshakes_started += 1;
+            } else {
+                self.tls_handshakes_started = 0;
+            }
+            if resumed && !is_alert && self.tls_resumptions_served < 0xffff_ffff_ffff_ffff {
+                self.tls_resumptions_served += 1;
+            }
+            if self.tx_rr_quantum == 0 && self.is_tx_pending_mask(idx) {
+                self.active_tx_slot = idx;
+                self.tx_rr_quantum = TX_RR_QUANTUM_MAX - 1;
+            }
+        }
+        ok
     }
 }
 

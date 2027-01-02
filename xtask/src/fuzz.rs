@@ -939,11 +939,13 @@ fn fuzz_tls13_server_and_tickets(rng: &mut Rng, iters: usize) -> Result<(usize, 
             let parsed =
                 parse_client_hello_record(&ch[..ch_len]).ok_or("low-order CH should parse")?;
             let mut keys_tmp = Tls13ResumableSessionKeys::zeroed();
+            let server_x25519_pub = x25519_basepoint(&server_x25519);
             let hs_res = build_server_handshake_flight_resumable_into(
                 &ch[5..ch_len],
                 &parsed,
                 &server_random,
                 &server_x25519,
+                &server_x25519_pub,
                 &mlkem_m,
                 &chain_entries[..chain_len],
                 TLS_CERT_KEY_P384,
@@ -1097,11 +1099,13 @@ fn fuzz_tls13_server_and_tickets(rng: &mut Rng, iters: usize) -> Result<(usize, 
     );
     let parsed_valid = parse_client_hello_record(&valid_ch[..valid_ch_len]).unwrap();
     let mut base_sess_keys = Tls13ResumableSessionKeys::zeroed();
+    let server_x25519_pub = x25519_basepoint(&server_x25519);
     let base_res = build_server_handshake_flight_resumable_into(
         &valid_ch[5..valid_ch_len],
         &parsed_valid,
         &server_random,
         &server_x25519,
+        &server_x25519_pub,
         &mlkem_m,
         &chain_entries[..chain_len],
         TLS_CERT_KEY_P384,
@@ -1133,6 +1137,7 @@ fn fuzz_tls13_server_and_tickets(rng: &mut Rng, iters: usize) -> Result<(usize, 
                 &ch_parsed,
                 &server_random,
                 &server_x25519,
+                &server_x25519_pub,
                 &mlkem_m,
                 &chain_entries[..chain_len],
                 TLS_CERT_KEY_P384,

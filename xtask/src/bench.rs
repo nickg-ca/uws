@@ -248,6 +248,7 @@ pub(crate) fn bench() -> Result {
     );
 
     let mlkem_m = [0x44u8; 32];
+    let server_x25519_pub = x25519_basepoint(&server_x25519_priv);
     let full_hs_us = run_bench(
         "TLS 1.3 full server handshake (ECDSA + X25519)",
         3_000,
@@ -259,6 +260,7 @@ pub(crate) fn bench() -> Result {
                 black_box(&ch_parsed),
                 black_box(&server_random),
                 black_box(&server_x25519_priv),
+                black_box(&server_x25519_pub),
                 black_box(&mlkem_m),
                 black_box(&cert_der[..cert_len]),
                 TLS_CERT_KEY_P384,
@@ -325,6 +327,7 @@ pub(crate) fn bench() -> Result {
                     black_box(&ch_hyb_parsed),
                     black_box(&server_random),
                     black_box(&server_x25519_priv),
+                    black_box(&server_x25519_pub),
                     black_box(&mlkem_m),
                     black_box(&cert_der[..cert_len]),
                     TLS_CERT_KEY_P384,
@@ -357,6 +360,7 @@ pub(crate) fn bench() -> Result {
                 black_box(&ch_psk_parsed),
                 black_box(&server_random),
                 black_box(&server_x25519_priv),
+                black_box(&server_x25519_pub),
                 black_box(&mlkem_m),
                 black_box(&cert_der[..cert_len]),
                 TLS_CERT_KEY_P384,

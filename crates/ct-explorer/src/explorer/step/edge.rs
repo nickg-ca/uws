@@ -2100,6 +2100,11 @@ impl<'a> BundleBuilder<'a> {
                     src_dag.truncate(pre_inf_nodes_len);
                     continue;
                 }
+                let id_subst_opt: Option<Vec<u16>> = if slots[c_idx].num_vars <= src_dag.num_vars {
+                    Some((0..slots[c_idx].num_vars).map(|v| src_dag.var(v)).collect())
+                } else {
+                    None
+                };
                 let needed_stack_offs: Option<HashSet<u32>> = if self.m2.is_some()
                     && self.widen_depth == 0
                     && !in_active_loop
@@ -2143,12 +2148,6 @@ impl<'a> BundleBuilder<'a> {
                     let mut any_blocked = false;
                     let mut poisoned_sig: Option<FailedWidenSig> = None;
 
-                    let id_subst_opt: Option<Vec<u16>> =
-                        if slots[c_idx].num_vars <= src_dag.num_vars {
-                            Some((0..slots[c_idx].num_vars).map(|v| src_dag.var(v)).collect())
-                        } else {
-                            None
-                        };
                     let cand_is_jmp_to_ret = matches!(
                         slots[c_idx].final_block.as_ref().map(|b| &b.base.term),
                         Some(OwnedTermCert::Jmp(edge))
@@ -2157,7 +2156,10 @@ impl<'a> BundleBuilder<'a> {
                                 .and_then(|tb| tb.final_block.as_ref().map(|b| &b.base))
                                 .is_some_and(|fb| matches!(fb.term, OwnedTermCert::Ret(_)))
                     );
-                    for cand_s in [id_subst_opt, inferred_subst.clone()].into_iter().flatten() {
+                    for cand_s in [id_subst_opt.clone(), inferred_subst.clone()]
+                        .into_iter()
+                        .flatten()
+                    {
                         let out = plan_widen_slot_for_join_with_prune(
                             &slots[c_idx],
                             &cand_s,
@@ -2243,7 +2245,7 @@ impl<'a> BundleBuilder<'a> {
                                         let pub_split_cap = if in_active_loop {
                                             6
                                         } else if has_secret_rw_out {
-                                            24
+                                            48
                                         } else {
                                             8
                                         };

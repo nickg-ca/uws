@@ -3401,3 +3401,397 @@ fn m3_widen_header_demotes_reg_val_to_reg_val8_preserving_public_low_byte() {
     ));
     assert_eq!(m2_slot.entry_core.regs[13 * 8], AbsByte::Secret);
 }
+
+#[test]
+fn test_pass2_id_subst_interns_vars_before_rollback_boundary() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            use std::collections::HashMap;
+            use uws_ct_dag::dag::{SymDag, abs_word_const, abs_word_from_node, write_reg_local};
+            use uws_ct_explorer::explorer::{
+                BundleBuilder, SafetyExplorerConfig, SecrecyExplorerConfig,
+            };
+            use uws_x86_ct::isa::model::Width;
+            use uws_x86_ct::symbolic::domain::{
+                AbsByte, AbsFlag, Constraint, MemRegionSpec, RegionDefault, RegionKind, SymFlags,
+                TrackedMemByte,
+            };
+            use uws_x86_ct::symbolic::step::SymCoreState;
+
+            // Synthetic function where `num_func_vars` has uninterned variables (var 4, var 5 not yet in
+            // `dag.nodes`) and a 2-arm diamond writes distinct values to `rax` before converging on a
+            // shared `ret` epilogue, triggering Pass-2 widening with `id_subst_opt`.
+            // Previously `id_subst_opt` called `src_dag.var(v)` *after* capturing `saved_nodes_len`, so
+            // `edge_ctx.rollback_to(..., saved_nodes_len)` truncated away the newly interned `Var(v)`
+            // nodes and later caused `embed_nodes_into_dag` -> `SymDag::intern` to panic!
+            let code_base: u64 = 0x1_4000_1000;
+            let code: Vec<u8> = vec![
+                // 0x00: test dil, 1       (4 B -> next 0x04)
+                0x40, 0xf6, 0xc7, 0x01,
+                // 0x04: je +0x07          (2 B -> next 0x06, target 0x0d)
+                0x74, 0x07, // 0x06: mov eax, 1        (5 B -> next 0x0b)
+                0xb8, 0x01, 0x00, 0x00, 0x00,
+                // 0x0b: jmp +0x05         (2 B -> next 0x0d, target 0x12)
+                0xeb, 0x05, // 0x0d: mov eax, 2        (5 B -> next 0x12)
+                0xb8, 0x02, 0x00, 0x00, 0x00, // 0x12: ret               (1 B)
+                0xc3,
+            ];
+            let stack_top: u64 = 0x1_4090_0000;
+            let sentinel_rip: u64 = 0xdead_beef_0000_0000;
+            let mut dag = SymDag::new(6);
+            let n_ret = dag.var(0);
+            let n_rsp_base = dag.var(1);
+            let n_dil = dag.var(2);
+            // Intentionally leave var(3), var(4), var(5) uninterned in `dag.nodes`!
+            let n_stack_len = dag.const_u64(0x1000);
+            let n_ret_base = dag.addr_offset(n_rsp_base, 0x1000);
+            let n_ret_len = dag.const_u64(8);
+            let n_rsp_init = n_ret_base;
+            let n_min_sp = dag.const_u64(stack_top - 0x2000);
+            let n_max_sp = dag.const_u64(stack_top - 0x1008);
+            let pre = vec![
+                Constraint::NoOverflowAdd {
+                    a: n_rsp_base,
+                    b: n_stack_len,
+                },
+                Constraint::Ule {
+                    a: n_min_sp,
+                    b: n_rsp_base,
+                },
+                Constraint::Ule {
+                    a: n_rsp_base,
+                    b: n_max_sp,
+                },
+            ];
+            let n_home_base = dag.addr_offset(n_rsp_base, 0x1008);
+            let n_home_len = dag.const_u64(32);
+            let regions = vec![
+                MemRegionSpec {
+                    kind: RegionKind::StackFrame,
+                    base_node: n_rsp_base,
+                    len_node: n_stack_len,
+                    default_class: RegionDefault::Secret,
+                    is_sink: false,
+                    is_dma: false,
+                },
+                MemRegionSpec {
+                    kind: RegionKind::StackRetAddr { ret_node: n_ret },
+                    base_node: n_ret_base,
+                    len_node: n_ret_len,
+                    default_class: RegionDefault::PubUnknown,
+                    is_sink: false,
+                    is_dma: false,
+                },
+                MemRegionSpec {
+                    kind: RegionKind::StackArgRo,
+                    base_node: n_home_base,
+                    len_node: n_home_len,
+                    default_class: RegionDefault::PubUnknown,
+                    is_sink: false,
+                    is_dma: false,
+                },
+            ];
+            let mut regs = [AbsByte::Secret; 128];
+            write_reg_local(
+                &mut regs,
+                4,
+                Width::W64,
+                true,
+                abs_word_from_node(n_rsp_init),
+            );
+            write_reg_local(&mut regs, 7, Width::W64, true, abs_word_from_node(n_dil));
+            let flags = SymFlags {
+                cf: AbsFlag::Secret,
+                pf: AbsFlag::Secret,
+                af: AbsFlag::Secret,
+                zf: AbsFlag::Secret,
+                sf: AbsFlag::Secret,
+                of: AbsFlag::Secret,
+                df: AbsFlag::Const(false),
+                if_flag: AbsFlag::Const(false),
+            };
+            let core = SymCoreState {
+                regs,
+                flags,
+                rip: code_base,
+            };
+            let mut ovs = Vec::new();
+            let ret_aw = abs_word_const(sentinel_rip);
+            for k in 0..8usize {
+                ovs.push(TrackedMemByte {
+                    region_idx: 1,
+                    off: k as u32,
+                    val: ret_aw.bytes[k],
+                });
+            }
+            let syms: Vec<(u64, String)> = Vec::new();
+            let mut b = BundleBuilder::new(code_base, &code, 0, &[], &syms);
+            b.m2 = Some(SafetyExplorerConfig {
+                stack_top,
+                nic_base: uws_ct_dag::pe::NIC_STRUCT_BASE,
+                isr_entry_rip: 0,
+                isr_postorder_idx: 0,
+                isr_scratch_bytes: 0,
+                single_trace_pub_rng: false,
+                verbose: false,
+                func_static_refs: HashMap::new(),
+            });
+            b.m3 = Some(SecrecyExplorerConfig {
+                rps: Vec::new(),
+                rps_by_rip: HashMap::new(),
+            });
+            let (f, _mf) = b
+                .certify_secrecy_function_with_entry_prs(
+                    "pass2_id_subst_uninterned_vars".to_string(),
+                    code_base,
+                    dag,
+                    n_ret,
+                    pre,
+                    regions,
+                    Vec::new(),
+                    core,
+                    ovs,
+                    Vec::new(),
+                )
+                .expect(
+                    "Pass-2 join with uninterned vars in id_subst_opt must succeed without panic",
+                );
+            assert!(!f.blocks.is_empty());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn test_m3_secret_rw_sret_pub_split_cap_above_24() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+    use std::collections::HashMap;
+    use uws_ct_dag::dag::{SymDag, abs_word_const, abs_word_from_node, write_reg_local};
+    use uws_ct_explorer::explorer::{BundleBuilder, SafetyExplorerConfig, SecrecyExplorerConfig};
+    use uws_x86_ct::isa::model::Width;
+    use uws_x86_ct::symbolic::domain::{
+        AbsByte, AbsFlag, Constraint, MemRegionSpec, RegionDefault, RegionKind, SymFlags,
+        TrackedMemByte,
+    };
+    use uws_x86_ct::symbolic::step::SymCoreState;
+
+    // 5 sequential public bit-tests (`2^5 = 32 > 24` distinct `rbx` values) converging on a
+    // shared epilogue that stores `rbx` to a secret-default `sret` output buffer (`[rsi]`) and
+    // returns. Under the old `pub_split_cap = 24`, Pass-2 widening dropped `rbx` to `Secret` at
+    // split #24, tainting `sret[0..8]` (exact failure mode seen in `ServerBuildHsFlight`).
+    let code_base: u64 = 0x1_4000_2000;
+    let mut code: Vec<u8> = Vec::new();
+    // xor ebx, ebx (2 B)
+    code.extend_from_slice(&[0x31, 0xdb]);
+    for bit in 0..5u8 {
+        let mask = 1u8 << bit;
+        // test dil, mask (4 B)
+        code.extend_from_slice(&[0x40, 0xf6, 0xc7, mask]);
+        // je +4 (skip `add rbx, imm8` which is 4 B)
+        code.extend_from_slice(&[0x74, 0x04]);
+        // add rbx, mask (4 B: 48 83 c3 imm8)
+        code.extend_from_slice(&[0x48, 0x83, 0xc3, mask]);
+    }
+    // Shared epilogue: mov [rsi], rbx (3 B: 48 89 1e); ret (1 B: c3)
+    code.extend_from_slice(&[0x48, 0x89, 0x1e, 0xc3]);
+
+    let stack_top: u64 = 0x1_4090_0000;
+    let sentinel_rip: u64 = 0xdead_beef_0000_0000;
+    let mut dag = SymDag::new(4);
+    let n_ret = dag.var(0);
+    let n_rsp_base = dag.var(1);
+    let n_dil = dag.var(2);
+    let n_sret_base = dag.var(3);
+    let n_stack_len = dag.const_u64(0x1000);
+    let n_ret_base = dag.addr_offset(n_rsp_base, 0x1000);
+    let n_ret_len = dag.const_u64(8);
+    let n_sret_len = dag.const_u64(8);
+    let n_min_sp = dag.const_u64(stack_top - 0x2000);
+    let n_max_sp = dag.const_u64(stack_top - 0x1008);
+    // Region 3 (`>= 3`) is a secret-default `BufferRw` sret output (`has_secret_rw_out = true`).
+    let n_dummy_base = dag.const_u64(0x1_4010_0000);
+    let n_dummy_len = dag.const_u64(64);
+    let pre = vec![
+        Constraint::NoOverflowAdd {
+            a: n_rsp_base,
+            b: n_stack_len,
+        },
+        Constraint::Ule {
+            a: n_min_sp,
+            b: n_rsp_base,
+        },
+        Constraint::Ule {
+            a: n_rsp_base,
+            b: n_max_sp,
+        },
+        Constraint::RegionValid {
+            base: n_sret_base,
+            len: n_sret_len,
+        },
+        Constraint::NoOverflowAdd {
+            a: n_sret_base,
+            b: n_sret_len,
+        },
+        Constraint::Disjoint {
+            b1: n_rsp_base,
+            l1: n_stack_len,
+            b2: n_sret_base,
+            l2: n_sret_len,
+        },
+        Constraint::Disjoint {
+            b1: n_ret_base,
+            l1: n_ret_len,
+            b2: n_sret_base,
+            l2: n_sret_len,
+        },
+        Constraint::Disjoint {
+            b1: n_dummy_base,
+            l1: n_dummy_len,
+            b2: n_sret_base,
+            l2: n_sret_len,
+        },
+        Constraint::Disjoint {
+            b1: n_rsp_base,
+            l1: n_stack_len,
+            b2: n_dummy_base,
+            l2: n_dummy_len,
+        },
+        Constraint::Disjoint {
+            b1: n_ret_base,
+            l1: n_ret_len,
+            b2: n_dummy_base,
+            l2: n_dummy_len,
+        },
+    ];
+    let regions = vec![
+        MemRegionSpec {
+            kind: RegionKind::StackFrame,
+            base_node: n_rsp_base,
+            len_node: n_stack_len,
+            default_class: RegionDefault::Secret,
+            is_sink: false,
+            is_dma: false,
+        },
+        MemRegionSpec {
+            kind: RegionKind::StackRetAddr { ret_node: n_ret },
+            base_node: n_ret_base,
+            len_node: n_ret_len,
+            default_class: RegionDefault::PubUnknown,
+            is_sink: false,
+            is_dma: false,
+        },
+        MemRegionSpec {
+            kind: RegionKind::ImageRdata,
+            base_node: n_dummy_base,
+            len_node: n_dummy_len,
+            default_class: RegionDefault::PubUnknown,
+            is_sink: false,
+            is_dma: false,
+        },
+        MemRegionSpec {
+            kind: RegionKind::BufferRw,
+            base_node: n_sret_base,
+            len_node: n_sret_len,
+            default_class: RegionDefault::Secret,
+            is_sink: false,
+            is_dma: false,
+        },
+    ];
+    let mut regs = [AbsByte::Secret; 128];
+    write_reg_local(
+        &mut regs,
+        4,
+        Width::W64,
+        true,
+        abs_word_from_node(n_ret_base),
+    );
+    write_reg_local(
+        &mut regs,
+        6,
+        Width::W64,
+        true,
+        abs_word_from_node(n_sret_base),
+    );
+    write_reg_local(&mut regs, 7, Width::W64, true, abs_word_from_node(n_dil));
+    let flags = SymFlags {
+        cf: AbsFlag::Secret,
+        pf: AbsFlag::Secret,
+        af: AbsFlag::Secret,
+        zf: AbsFlag::Secret,
+        sf: AbsFlag::Secret,
+        of: AbsFlag::Secret,
+        df: AbsFlag::Const(false),
+        if_flag: AbsFlag::Const(false),
+    };
+    let core = SymCoreState {
+        regs,
+        flags,
+        rip: code_base,
+    };
+    let mut ovs = Vec::new();
+    let ret_aw = abs_word_const(sentinel_rip);
+    for k in 0..8usize {
+        ovs.push(TrackedMemByte {
+            region_idx: 1,
+            off: k as u32,
+            val: ret_aw.bytes[k],
+        });
+    }
+    let syms: Vec<(u64, String)> = Vec::new();
+    let rdata = [0u8; 64];
+    let mut b = BundleBuilder::new(code_base, &code, 0x1_4010_0000, &rdata, &syms);
+    b.m2 = Some(SafetyExplorerConfig {
+        stack_top,
+        nic_base: uws_ct_dag::pe::NIC_STRUCT_BASE,
+        isr_entry_rip: 0,
+        isr_postorder_idx: 0,
+        isr_scratch_bytes: 0,
+        single_trace_pub_rng: false,
+        verbose: false,
+        func_static_refs: HashMap::new(),
+    });
+    b.m3 = Some(SecrecyExplorerConfig {
+        rps: Vec::new(),
+        rps_by_rip: HashMap::new(),
+    });
+    let (f, _mf) = b
+        .certify_secrecy_function_with_entry_prs(
+            "m3_sret_32_splits".to_string(),
+            code_base,
+            dag,
+            n_ret,
+            pre,
+            regions,
+            Vec::new(),
+            core,
+            ovs,
+            Vec::new(),
+        )
+        .expect("M3 certification with 32 public sret splits must succeed");
+
+    // Verify every Ret block's entry preserves `rbx` (reg 3, bytes 24..32) as non-Secret so
+    // `mov [rsi], rbx` writes public bytes into `sret[0..8]` on all 32 paths!
+    let ret_blocks: Vec<_> = f
+        .blocks
+        .iter()
+        .filter(|blk| matches!(blk.term, uws_ct_explorer::explorer::OwnedTermCert::Ret(_)))
+        .collect();
+    assert!(!ret_blocks.is_empty());
+    for blk in ret_blocks {
+        for byte_i in 0..8usize {
+            assert!(
+                !matches!(blk.entry_core.regs[3 * 8 + byte_i], AbsByte::Secret),
+                "rbx byte {byte_i} must stay public at shared sret epilogue block (entry_rip=0x{:x})",
+                blk.entry_core.rip
+            );
+        }
+    }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

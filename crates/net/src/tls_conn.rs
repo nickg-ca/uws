@@ -17,7 +17,9 @@ use vstd::prelude::*;
 
 #[cfg(verus_only)]
 use crate::MIN_TX_BUF_LEN;
-use crate::buddy::{BuddyAeadKeyIv, BuddyReqPub, REQ_KIND_SEAL_APP_RECORD};
+use crate::buddy::{
+    BUDDY_CH_WIRE_CAP, BuddyAeadKeyIv, BuddyHsSecrets, BuddyReqPub, REQ_KIND_SEAL_APP_RECORD,
+};
 use crate::tcp::*;
 use crate::virtio::{TX_OFFLOAD_CSUM, TX_OFFLOAD_TSO4, TX_OFFLOAD_TSO6, TxMeta};
 use crate::wire::*;
@@ -48,7 +50,7 @@ pub const TLS_CFG_SEC_PAD_LEN: usize = 0x1000 - 288;
 
 /// 4 KiB-aligned server TLS configuration (`0x3000 B` = 3 pages):
 /// - Pages `0..2` (`[0x0000..0x2000)`): strictly PUBLIC fields (cert, `server_random`,
-///   `cached_x25519_pub` reserved for S2.4, `cert_key_alg`).
+///   `cached_x25519_pub`, `cert_key_alg`).
 /// - Page `2` (`[0x2000..0x3000)`): all secret-bearing fields (`LongTermKeyVault`).
 #[repr(C, align(4096))]
 #[derive(Clone, Copy)]
@@ -93,6 +95,37 @@ impl TlsServerConfig {
     {
         self.vault.set_mlkem_encaps_m(uws_tls::Secret::new(m));
         self
+    }
+
+    /// Compute `x25519_basepoint` once for `priv_key`, cache the 32-byte public key in
+    /// `self.cached_x25519_pub` (public pages `[0x0000..0x2000)`), and install `priv_key`
+    /// into `self.vault`.
+    #[inline(never)]
+    pub fn set_x25519_priv_and_cache_pub(&mut self, priv_key: uws_tls::Secret<[u8; 32]>)
+        ensures
+            final(self).wf() == old(self).wf(),
+            final(self).cert_der == old(self).cert_der,
+            final(self).cert_len == old(self).cert_len,
+            final(self).server_random == old(self).server_random,
+            final(self).cert_key_alg == old(self).cert_key_alg,
+    {
+        let mut priv_local = priv_key.into_inner();
+        let pub_key = uws_tls::x25519::x25519_basepoint(&priv_local);
+        let mut i: usize = 0;
+        while i < 32
+            invariant
+                0 <= i <= 32,
+                self.cert_der == old(self).cert_der,
+                self.cert_len == old(self).cert_len,
+                self.server_random == old(self).server_random,
+                self.cert_key_alg == old(self).cert_key_alg,
+            decreases 32 - i,
+        {
+            self.cached_x25519_pub[i] = pub_key[i];
+            i += 1;
+        }
+        self.vault.set_x25519_priv(uws_tls::Secret::new(priv_local));
+        zeroize_32(&mut priv_local);
     }
 
     #[inline(always)]
@@ -208,7 +241,7 @@ impl TlsServerConfig {
         self.cert_key_alg = TLS_CERT_KEY_P384;
         self.vault.zeroize();
         self.vault.replace_cert_priv(&uws_tls::Secret::new(cert_p384_priv));
-        self.vault.set_x25519_priv(uws_tls::Secret::new(x25519_priv));
+        self.set_x25519_priv_and_cache_pub(uws_tls::Secret::new(x25519_priv));
     }
 
     /// Construct a `TlsServerConfig` with a deterministic self-signed P-384 X.509v3
@@ -241,11 +274,12 @@ impl TlsServerConfig {
             cert_der[i] = cert_512[i];
             i += 1;
         }
+        let cached_x25519_pub = uws_tls::x25519::x25519_basepoint(&x25519_priv);
         TlsServerConfig {
             cert_der,
             cert_len: clen,
             server_random,
-            cached_x25519_pub: [0u8; 32],
+            cached_x25519_pub,
             cert_key_alg: TLS_CERT_KEY_P384,
             _pub_pad: [0u8; TLS_CFG_PUB_PAD_LEN],
             vault: uws_tls::LongTermKeyVault::new(
@@ -283,11 +317,12 @@ impl TlsServerConfig {
             cert_der[i] = chain_entries[i];
             i += 1;
         }
+        let cached_x25519_pub = uws_tls::x25519::x25519_basepoint(&x25519_priv);
         Some(TlsServerConfig {
             cert_der,
             cert_len: clen,
             server_random,
-            cached_x25519_pub: [0u8; 32],
+            cached_x25519_pub,
             cert_key_alg: TLS_CERT_KEY_P384,
             _pub_pad: [0u8; TLS_CFG_PUB_PAD_LEN],
             vault: uws_tls::LongTermKeyVault::new(
@@ -2357,7 +2392,7 @@ impl TlsTcpConn {
 
     #[inline(never)]
     /// @ct_contract(id = ServerParseChPadded, cap(buf = 4352), range(ch_rec_len = 0..=4096), entry_pub(buf), exit_pub(out), ret = bool_split)
-    fn parse_ch_from_padded_buf(
+    pub(crate) fn parse_ch_from_padded_buf(
         buf: &[u8; 4352],
         ch_rec_len: usize,
         out: &mut uws_tls::ClientHelloParsed,
@@ -2445,6 +2480,7 @@ impl TlsTcpConn {
                 &self.rx_buf[5..ch_rec_len],
                 &ch,
                 &tls_cfg.server_random,
+                &tls_cfg.cached_x25519_pub,
                 &tls_cfg.cert_der[..cert_len],
                 tls_cfg.cert_key_alg,
                 ticket_epoch_secs,
@@ -4227,6 +4263,221 @@ impl TlsTcpConn {
             };
         }
         Some((hdr_n, in_rec, send_len))
+    }
+
+    /// Copy `copy_prefix` bytes of the public TLS RX staging prefix `self.rx_buf[..copy_prefix]`
+    /// into `out_ch_wire[..copy_prefix]` for idle-buddy ClientHello offload.
+    ///
+    /// Kept `#[inline(never)]` so M3 binds `&self` as a single `TlsTcpConn` slot (`len == stride`),
+    /// proving `[0..2048)` strictly disjoint from the slot's secret fields (`>= 24328`).
+    #[inline(never)]
+    pub fn copy_rx_prefix(
+        &self,
+        copy_prefix: usize,
+        out_ch_wire: &mut [u8; crate::buddy::BUDDY_CH_WIRE_CAP],
+    )
+        requires
+            self.wf(),
+            copy_prefix <= crate::buddy::BUDDY_CH_WIRE_CAP,
+            copy_prefix <= self.rx_len,
+    {
+        let mut pi: usize = 0;
+        while pi < copy_prefix
+            invariant
+                0 <= pi <= copy_prefix,
+                copy_prefix <= crate::buddy::BUDDY_CH_WIRE_CAP,
+                copy_prefix <= self.rx_len,
+                self.wf(),
+            decreases copy_prefix - pi,
+        {
+            let k = uws_tls::primitives::ct_barrier_u64(pi as u64) as usize;
+            if k >= copy_prefix || k >= crate::buddy::BUDDY_CH_WIRE_CAP || k >= TLS_RX_CAP {
+                break;
+            }
+            out_ch_wire[k] = self.rx_buf[k];
+            pi += 1;
+        }
+    }
+
+    /// Buffer an in-order TCP segment carrying part or all of a `ClientHello` for buddy
+    /// offload without running `process_rx_records`. Updates `rcv_nxt`, writes an ACK frame,
+    /// and preserves `wf()`.
+    #[inline(always)]
+    pub fn ingest_deferred_ch_segment(
+        &mut self,
+        seq: u32,
+        payload: &[u8],
+        window: u16,
+        src_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        tx: &mut [u8],
+    ) -> (res: (Option<usize>, bool))
+        requires
+            old(self).wf(),
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            res.0 matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        if self.state != TCP_ESTABLISHED
+            || self.tls_stage != TLS_STAGE_WAIT_CLIENT_HELLO
+            || self.resp_ready
+            || seq != self.rcv_nxt
+            || payload.len() == 0
+            || self.rx_len > TLS_RX_CAP
+            || payload.len() > TLS_RX_CAP - self.rx_len
+        {
+            return (None, false);
+        }
+        self.peer_mac = *src_mac;
+        self.peer_wnd = window;
+        self.idle_ticks = 0;
+        let base_len = self.rx_len;
+        let plen = payload.len();
+        let mut i: usize = 0;
+        while i < plen
+            invariant
+                0 <= i <= plen,
+                plen == payload@.len(),
+                base_len == self.rx_len,
+                base_len + plen <= TLS_RX_CAP,
+                self.rx_buf@.len() == TLS_RX_CAP,
+                self.wf(),
+            decreases plen - i,
+        {
+            let idx = uws_tls::primitives::ct_barrier_u64(i as u64) as usize;
+            if idx >= plen || idx >= TLS_RX_CAP - base_len {
+                break;
+            }
+            self.rx_buf[base_len + idx] = ct_barrier_u8(payload[idx]);
+            i += 1;
+        }
+        self.rx_len = base_len + plen;
+        self.rcv_nxt = seq_add(self.rcv_nxt, plen as u32);
+        let n = Self::write_conn_tcp_ctrl_frame(
+            tx,
+            &self.peer_mac,
+            my_mac,
+            my_ip,
+            &self.peer_ip,
+            self.peer_is_ipv6,
+            &self.local_ip6,
+            &self.peer_ip6,
+            ip_id,
+            self.local_port,
+            self.peer_port,
+            seq_add(self.tx_base_seq, self.tx_sent as u32),
+            self.rcv_nxt,
+            TCP_ACK,
+            TCP_ADV_WND,
+            false,
+        );
+        (Some(n), true)
+    }
+
+    /// Install a completed idle-buddy TLS 1.3 handshake result (public flight bytes from
+    /// `BUDDY_RX_CT`, public metadata from `BUDDY_RX_PUB`, and pure secret session keys from
+    /// `BUDDY_RX_SEC`) into this connection slot, preserving `TlsTcpConn::wf()`.
+    #[inline(always)]
+    pub fn install_buddy_hs_result(
+        &mut self,
+        tls_cfg: &TlsServerConfig,
+        ch_rec_len: usize,
+        flight_len: usize,
+        flight_bytes: &[u8],
+        cipher_suite: u16,
+        transcript_buf_len: usize,
+        transcript_total_bytes: u64,
+        resumed: bool,
+        sec: &BuddyHsSecrets,
+    ) -> (ok: bool)
+        requires
+            old(self).wf(),
+            tls_cfg.wf(),
+        ensures
+            final(self).wf(),
+    {
+        if self.state != TCP_ESTABLISHED
+            || self.tls_stage != TLS_STAGE_WAIT_CLIENT_HELLO
+            || self.resp_ready
+        {
+            return false;
+        }
+        if ch_rec_len < 5
+            || ch_rec_len > self.rx_len
+            || ch_rec_len > BUDDY_CH_WIRE_CAP
+            || flight_len < 7
+            || flight_len > TLS_HS_CAP
+            || flight_len > flight_bytes.len()
+            || transcript_buf_len >= 64
+        {
+            return false;
+        }
+        let is_alert = flight_len == 7 && flight_bytes[0] == TLS_CONTENT_ALERT;
+        if !is_alert
+            && cipher_suite != uws_tls::aead::TLS_AES_128_GCM_SHA256
+            && cipher_suite != uws_tls::aead::TLS_CHACHA20_POLY1305_SHA256
+        {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < flight_len
+            invariant
+                0 <= i <= flight_len,
+                flight_len <= TLS_HS_CAP,
+                flight_len <= flight_bytes@.len(),
+                self.hs_buf@.len() == TLS_HS_CAP,
+                self.wf(),
+            decreases flight_len - i,
+        {
+            let idx = uws_tls::primitives::ct_barrier_u64(i as u64) as usize;
+            if idx >= flight_len || idx >= TLS_HS_CAP || idx >= flight_bytes.len() {
+                break;
+            }
+            self.hs_buf[idx] = ct_barrier_u8(flight_bytes[idx]);
+            i += 1;
+        }
+        self.hs_len = flight_len;
+        self.http_enc_len = 0;
+        self.num_http_recs = 0;
+        self.cached_resp = CachedResponse::zeroed();
+        self.resp_ready = false;
+        self.resp_keep_alive = false;
+        self.tx_len = flight_len;
+        self.tx_sent = 0;
+        self.tx_acked = 0;
+        self.tx_max_sent = 0;
+        if is_alert {
+            self.keys = uws_tls::SessionKeyVault::zeroed();
+            self.tls_stage = TLS_STAGE_FATAL_ALERT;
+            self.consume_rx(ch_rec_len);
+            return true;
+        }
+        let mut flight_keys = uws_tls::Tls13ResumableSessionKeys::zeroed();
+        sec.copy_into_session_keys(&mut flight_keys);
+        self.copy_server_keys_into(
+            &flight_keys,
+            cipher_suite,
+            transcript_buf_len,
+            transcript_total_bytes,
+            resumed,
+        );
+        flight_keys.zeroize();
+        if tls_cfg
+            .vault
+            .copy_origin_verify_token_into(&mut self.origin_verify_token_buf)
+        {
+            self.has_origin_verify_token = true;
+        } else {
+            zeroize_64(&mut self.origin_verify_token_buf);
+            self.has_origin_verify_token = false;
+        }
+        self.tls_stage = TLS_STAGE_WAIT_CLIENT_FINISHED;
+        self.consume_rx(ch_rec_len);
+        true
     }
 }
 

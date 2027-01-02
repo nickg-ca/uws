@@ -713,9 +713,7 @@ fn stateless_psk_resumption_over_tcp_netstate() {
         assert!(app1_pt[..app1_plen].ends_with(b"resumed hello!"));
 
         // --- Connection 2: Rotate server ephemeral X25519 + random, connect with PSK+DHE ticket! ---
-        tls_cfg
-            .vault
-            .set_x25519_priv(uws_tls::Secret::new([0x77u8; 32]));
+        tls_cfg.set_x25519_priv_and_cache_pub(uws_tls::Secret::new([0x77u8; 32]));
         tls_cfg.server_random = [0x88u8; 32];
 
         let c2_isn = 200_000u32;

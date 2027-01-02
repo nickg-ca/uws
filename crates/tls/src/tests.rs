@@ -49,11 +49,13 @@ fn test_build_server_handshake_flight_resumable(
 ) -> (usize, crate::Tls13ResumableSessionKeys) {
     let mut keys = crate::Tls13ResumableSessionKeys::zeroed();
     let mlkem_m = [0x5au8; 32];
+    let server_x25519_pub = x25519_basepoint(server_x25519_priv);
     let r = build_server_handshake_flight_resumable_into(
         client_hello_hs,
         ch,
         server_random,
         server_x25519_priv,
+        &server_x25519_pub,
         &mlkem_m,
         cert_der,
         crate::TLS_CERT_KEY_P384,
@@ -2645,11 +2647,13 @@ fn p384_tls13_server_handshake_cv_and_sigalg_alert() {
         let parsed_384 = parse_client_hello_record(&ch_p384_only[..ch_len]).unwrap();
         assert!(!parsed_384.offers_ecdsa_p256 && parsed_384.offers_ecdsa_p384);
         let mut a2_keys = crate::Tls13ResumableSessionKeys::zeroed();
+        let a2_x25519_pub = x25519_basepoint(&server_x25519_priv);
         let a2_res = build_server_handshake_flight_resumable_into(
             &ch_p384_only[5..ch_len],
             &parsed_384,
             &server_random,
             &server_x25519_priv,
+            &a2_x25519_pub,
             &[0x5au8; 32],
             &cert_der[..cert_len],
             0u8,
@@ -3534,11 +3538,13 @@ fn server_hybrid_x25519mlkem768_handshake_fallback_resumption_and_invalid_ek_ale
 
     let mut out_keys = Tls13ResumableSessionKeys::zeroed();
     let mut out_flight = [0u8; 8192];
+    let s_x_pub = x25519_basepoint(&s_x_priv);
     let res = build_server_handshake_flight_resumable_into(
         &ch_rec[5..ch_rec_len],
         &ch_parsed,
         &s_rand,
         &s_x_priv,
+        &s_x_pub,
         &s_mlkem_m,
         &cert_der[..cert_len],
         TLS_CERT_KEY_P384,
@@ -3589,6 +3595,7 @@ fn server_hybrid_x25519mlkem768_handshake_fallback_resumption_and_invalid_ek_ale
         &ch_x_parsed,
         &s_rand,
         &s_x_priv,
+        &s_x_pub,
         &s_mlkem_m,
         &cert_der[..cert_len],
         TLS_CERT_KEY_P384,
@@ -3622,6 +3629,7 @@ fn server_hybrid_x25519mlkem768_handshake_fallback_resumption_and_invalid_ek_ale
         &ch_bad_parsed,
         &s_rand,
         &s_x_priv,
+        &s_x_pub,
         &s_mlkem_m,
         &cert_der[..cert_len],
         TLS_CERT_KEY_P384,
@@ -4590,11 +4598,13 @@ fn rfc7301_alpn_client_hello_and_encrypted_extensions() {
         let cert_len = crate::p384::build_self_signed_p384_cert_der(&cert_priv, &mut cert_der);
         let mut out_keys = crate::Tls13ResumableSessionKeys::zeroed();
         let mut out_flight = [0u8; 7680];
+        let s_x_pub = x25519_basepoint(&[0x22u8; 32]);
         let res = build_server_handshake_flight_resumable_into(
             &ch_rec[5..],
             &ch_parsed,
             &[0x33u8; 32],
             &[0x22u8; 32],
+            &s_x_pub,
             &[0x44u8; 32],
             &cert_der[..cert_len],
             crate::TLS_CERT_KEY_P384,

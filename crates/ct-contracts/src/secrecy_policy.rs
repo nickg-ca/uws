@@ -686,7 +686,7 @@ pub const M3_RELEASE_POINTS: &[ReleasePointPolicy] = &[
         rp_id: ReleaseId::Rp4,
         rp_name: "RP-4",
         contract_ref: "§6 RP-4",
-        symbol: "build_server_handshake_flight_resumable_into",
+        symbol: "set_x25519_priv_and_cache_pub",
         trigger: RpTriggerKind::X25519PubKeyCallFallthrough,
         expected_count: 1,
         what_released: "Server ephemeral X25519 public key share (32 B)",

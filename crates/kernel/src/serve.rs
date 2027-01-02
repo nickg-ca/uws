@@ -6,13 +6,16 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
 
 use uws_content_format::Content;
 use uws_net::{
-    BUDDY_ACK_FREE_SEQ_OFF, BUDDY_CT_SLOT_BYTES, BUDDY_PUB_IN_ACKS_OFF, BUDDY_PUB_OUT_REQS_OFF,
+    BUDDY_ACK_FREE_SEQ_OFF, BUDDY_CH_WIRE_CAP, BUDDY_CT_SLOT_BYTES, BUDDY_HS_SLOTS,
+    BUDDY_PUB_HS_CH_WIRE_OFF, BUDDY_PUB_IN_ACKS_OFF, BUDDY_PUB_OUT_REQS_OFF,
     BUDDY_PUB_OUT_RESPS_OFF, BUDDY_PUB_TX_IDLE_HINT_OFF, BUDDY_PUB_TX_LOAD_BUSY_OFF,
-    BUDDY_REQ_SEQ_OFF, BUDDY_RESP_DONE_SEQ_OFF, BUDDY_SEC_AEAD_KEYS_OFF, BUDDY_SLOTS,
-    BUDDY_STATUS_ERR_BAD_REQ, BUDDY_STATUS_OK, BuddyAckPub, BuddyAeadKeyIv, BuddyReqPub,
-    BuddyRespPub, IPV6_PHASE_BOUND, MIN_TX_BUF_LEN, NetState, PHASE_BOUND,
-    REQ_KIND_SEAL_APP_RECORD, TLS_APP_RECORD_MAX_ENC, TLS_POOL_SIZE, TX_OFFLOAD_CSUM,
-    TX_OFFLOAD_TSO4, TX_OFFLOAD_TSO6, TlsServerConfig, TxMeta, buddy_seal_app_record_raw,
+    BUDDY_REQ_SEQ_OFF, BUDDY_RESP_DONE_SEQ_OFF, BUDDY_SEC_AEAD_KEYS_OFF, BUDDY_SEC_HS_SECRETS_OFF,
+    BUDDY_SLOTS, BUDDY_STATUS_ERR_BAD_REQ, BUDDY_STATUS_ERR_HS, BUDDY_STATUS_OK, BuddyAckPub,
+    BuddyAeadKeyIv, BuddyHsResult, BuddyHsSecrets, BuddyReqPub, BuddyRespPub, IPV6_PHASE_BOUND,
+    MIN_TX_BUF_LEN, NetState, PHASE_BOUND, REQ_KIND_SEAL_APP_RECORD, REQ_KIND_TLS13_HS,
+    TLS_APP_RECORD_MAX_ENC, TLS_HS_CAP, TLS_POOL_SIZE, TX_OFFLOAD_CSUM, TX_OFFLOAD_TSO4,
+    TX_OFFLOAD_TSO6, TlsServerConfig, TxMeta, buddy_process_tls13_client_hello,
+    buddy_seal_app_record_raw,
 };
 
 const fn parse_ipv6_prefix_len() -> u8 {
@@ -87,6 +90,21 @@ struct BuddyRuntimeState {
     conn_next_hint: [u8; TLS_POOL_SIZE],
     /// Strictly public scratch buffer for framing L2/L3/L4 headers (0 secret bytes).
     pub_hdr_scratch: [u8; 128],
+    tx_slot_t_total_bytes: [u64; BUDDY_SLOTS],
+    tx_slot_t_buf_len: [u32; BUDDY_SLOTS],
+    tx_slot_ch_len: [u16; BUDDY_SLOTS],
+    tx_slot_cipher_suite: [u16; BUDDY_SLOTS],
+    tx_slot_kind: [u8; BUDDY_SLOTS],
+    tx_slot_hs_slot: [u8; BUDDY_SLOTS],
+    tx_slot_resumed: [u8; BUDDY_SLOTS],
+    tx_hs_slot_owner: [u8; BUDDY_HS_SLOTS],
+    conn_hs_pending: [u8; TLS_POOL_SIZE],
+    /// Strictly public scratch buffer for snapshotting inbound `ClientHello` wire bytes (0 secrets).
+    rx_ch_scratch: [u8; 4352],
+    /// Strictly public scratch buffer for post-`RP-1..RP-5` TLS 1.3 server handshake flights (0 secrets).
+    hs_flight_scratch: [u8; TLS_HS_CAP],
+    /// Strictly public scratch metadata for `buddy_process_tls13_client_hello` (0 secrets).
+    hs_res_scratch: BuddyHsResult,
 }
 
 impl BuddyRuntimeState {
@@ -107,12 +125,24 @@ impl BuddyRuntimeState {
             conn_last_state: [0u8; TLS_POOL_SIZE],
             conn_next_hint: [BUDDY_NO_HINT; TLS_POOL_SIZE],
             pub_hdr_scratch: [0u8; 128],
+            tx_slot_t_total_bytes: [0u64; BUDDY_SLOTS],
+            tx_slot_t_buf_len: [0u32; BUDDY_SLOTS],
+            tx_slot_ch_len: [0u16; BUDDY_SLOTS],
+            tx_slot_cipher_suite: [0u16; BUDDY_SLOTS],
+            tx_slot_kind: [REQ_KIND_SEAL_APP_RECORD as u8; BUDDY_SLOTS],
+            tx_slot_hs_slot: [0u8; BUDDY_SLOTS],
+            tx_slot_resumed: [0u8; BUDDY_SLOTS],
+            tx_hs_slot_owner: [BUDDY_NO_HINT; BUDDY_HS_SLOTS],
+            conn_hs_pending: [BUDDY_NO_HINT; TLS_POOL_SIZE],
+            rx_ch_scratch: [0u8; 4352],
+            hs_flight_scratch: [0u8; TLS_HS_CAP],
+            hs_res_scratch: BuddyHsResult::zeroed(),
         }
     }
 }
 
 static mut LIVE_BUDDY_STATE: BuddyRuntimeState = BuddyRuntimeState::zeroed();
-const _: () = assert!(core::mem::size_of::<BuddyRuntimeState>() == 2_712);
+const _: () = assert!(core::mem::size_of::<BuddyRuntimeState>() == 15_208);
 
 pub(crate) fn set_core0_ctrl_active(active: bool) {
     CORE0_CTRL_ACTIVE.store(active, Ordering::Relaxed);
@@ -199,6 +229,199 @@ fn buddy_sync_conn_gen(bs: &mut BuddyRuntimeState, net: &NetState, conn_idx: usi
     bs.conn_gen[idx]
 }
 
+#[inline(always)]
+fn buddy_read_peer_idle_hint() -> u32 {
+    if !buddy_slabs_active() {
+        return 0;
+    }
+    // SAFETY: `BUDDY_RX_PUB_VMA` is mapped `R-- | NX` on this core.
+    unsafe {
+        core::ptr::read_volatile(
+            (uws_mmu::BUDDY_RX_PUB_VMA + BUDDY_PUB_TX_IDLE_HINT_OFF) as *const u32,
+        )
+    }
+}
+
+#[inline(always)]
+fn pack_mac_u64(mac: &[u8; 6]) -> u64 {
+    (mac[0] as u64)
+        | ((mac[1] as u64) << 8)
+        | ((mac[2] as u64) << 16)
+        | ((mac[3] as u64) << 24)
+        | ((mac[4] as u64) << 32)
+        | ((mac[5] as u64) << 40)
+}
+
+#[inline(always)]
+fn unpack_mac_u64(v: u64) -> [u8; 6] {
+    [
+        (v & 0xff) as u8,
+        ((v >> 8) & 0xff) as u8,
+        ((v >> 16) & 0xff) as u8,
+        ((v >> 24) & 0xff) as u8,
+        ((v >> 32) & 0xff) as u8,
+        ((v >> 40) & 0xff) as u8,
+    ]
+}
+
+#[inline(never)]
+fn buddy_rotate_ephemerals(mac: &[u8; 6], tls_cfg: &mut TlsServerConfig) {
+    let mut x25519_priv = drbg_secret_32(b"uws-x255", mac);
+    tls_cfg.set_x25519_priv_and_cache_pub(uws_tls::Secret::new(x25519_priv));
+    uws_tls::aead::zeroize_32(&mut x25519_priv);
+    let mut server_random = drbg_public_32(b"uws-srnd", mac);
+    tls_cfg.server_random = server_random;
+    uws_tls::aead::zeroize_32(&mut server_random);
+    let mut mlkem_encaps_m = drbg_secret_32(b"uws-mlkm", mac);
+    tls_cfg.set_mlkem_encaps_m(mlkem_encaps_m);
+    uws_tls::aead::zeroize_32(&mut mlkem_encaps_m);
+}
+
+/// Buddy worker handler for `REQ_KIND_TLS13_HS`: reads raw `ClientHello` from
+/// `BUDDY_RX_PUB.hs_client_hello_wire[hs_slot]`, executes Verus-verified
+/// `buddy_process_tls13_client_hello` into a stack-local flight buffer (firing existing
+/// `RP-1..RP-5` unchanged!) and `BUDDY_TX_SEC.out_hs_secrets[hs_slot]`, copies public flight
+/// bytes into `BUDDY_TX_CT.ct_slots[s]`, writes public metadata into `BUDDY_TX_PUB.out_resps[s]`,
+/// publishes `done_seq` via `Release` store, and rotates this core's ephemeral keys.
+/// @ct_contract(name = "BuddyHandleHsSlot", m3, layer = L0, range(s = 0..=15, hs_slot = 0..=1, ch_len = 0..=2048), globals(LIVE_TLS_CFG, LIVE_DRBG, BUDDY_SLABS_ACTIVE, LIVE_BUDDY_STATE))
+#[inline(never)]
+fn buddy_handle_hs_slot(
+    s: usize,
+    hs_slot: usize,
+    ch_len: usize,
+    now_unix: u64,
+    req_seq: u64,
+    mac_packed: u64,
+) {
+    let s = core::hint::black_box(s);
+    let hs_slot = core::hint::black_box(hs_slot);
+    let ch_len = core::hint::black_box(ch_len);
+    if s >= BUDDY_SLOTS {
+        return;
+    }
+    let mut status = BUDDY_STATUS_ERR_BAD_REQ;
+    let mut resumed: u8 = 0;
+    let mut cipher_suite: u16 = 0;
+    let mut out_len: u32 = 0;
+    let mut transcript_buf_len: u32 = 0;
+    let mut transcript_total_bytes: u64 = 0;
+    let mut did_hs = false;
+    if hs_slot < BUDDY_HS_SLOTS && ch_len >= 5 && ch_len <= BUDDY_CH_WIRE_CAP {
+        // SAFETY: per-core private `.bss` `LIVE_BUDDY_STATE` (`PubUnknown`, 0 secret bytes).
+        let bs = unsafe { &mut *addr_of_mut!(LIVE_BUDDY_STATE) };
+        let src_off = core::hint::black_box(BUDDY_PUB_HS_CH_WIRE_OFF + hs_slot * BUDDY_CH_WIRE_CAP);
+        if src_off > BUDDY_PUB_HS_CH_WIRE_OFF + (BUDDY_HS_SLOTS - 1) * BUDDY_CH_WIRE_CAP {
+            return;
+        }
+        let src_base = (uws_mmu::BUDDY_RX_PUB_VMA as *const u8).wrapping_add(src_off) as usize;
+        // SAFETY: `hs_slot < BUDDY_HS_SLOTS` and `ch_len <= BUDDY_CH_WIRE_CAP` inside `R-- | NX` `BUDDY_RX_PUB`.
+        unsafe {
+            let src = src_base as *const u8;
+            let mut i = 0usize;
+            while i < ch_len {
+                let idx = core::hint::black_box(i);
+                if idx >= ch_len || idx >= BUDDY_CH_WIRE_CAP {
+                    break;
+                }
+                bs.rx_ch_scratch[idx] = core::ptr::read_volatile(src.add(idx));
+                i += 1;
+            }
+        }
+        let ticket_epoch_secs = (((now_unix >> 6) & 0x03ff_ffff) << 6) as u32;
+        // SAFETY: `LIVE_TLS_CFG` is initialized before `serve_loop`; `hs_slot in 0..2` selects
+        // one of two constant 320-byte `BuddyHsSecrets` slots inside `RW- | NX` `BUDDY_TX_SEC`.
+        let hs_ok = unsafe {
+            let tls_cfg = (*addr_of_mut!(LIVE_TLS_CFG)).assume_init_ref();
+            if hs_slot == 0 {
+                let out_sec = &mut *((uws_mmu::BUDDY_TX_SEC_VMA + BUDDY_SEC_HS_SECRETS_OFF)
+                    as *mut BuddyHsSecrets);
+                buddy_process_tls13_client_hello(
+                    tls_cfg,
+                    &bs.rx_ch_scratch,
+                    ch_len,
+                    ticket_epoch_secs,
+                    &mut bs.hs_flight_scratch,
+                    out_sec,
+                    &mut bs.hs_res_scratch,
+                )
+            } else {
+                let out_sec = &mut *((uws_mmu::BUDDY_TX_SEC_VMA
+                    + BUDDY_SEC_HS_SECRETS_OFF
+                    + size_of::<BuddyHsSecrets>())
+                    as *mut BuddyHsSecrets);
+                buddy_process_tls13_client_hello(
+                    tls_cfg,
+                    &bs.rx_ch_scratch,
+                    ch_len,
+                    ticket_epoch_secs,
+                    &mut bs.hs_flight_scratch,
+                    out_sec,
+                    &mut bs.hs_res_scratch,
+                )
+            }
+        };
+        did_hs = true;
+        let hr = bs.hs_res_scratch;
+        if hs_ok && hr.out_len >= 7 && hr.out_len <= TLS_HS_CAP {
+            let dst_off = core::hint::black_box(s * BUDDY_CT_SLOT_BYTES);
+            if dst_off > (BUDDY_SLOTS - 1) * BUDDY_CT_SLOT_BYTES {
+                return;
+            }
+            let dst_base = (uws_mmu::BUDDY_TX_CT_VMA as *mut u8).wrapping_add(dst_off) as usize;
+            // SAFETY: `s < BUDDY_SLOTS` and `hr.out_len <= TLS_HS_CAP < BUDDY_CT_SLOT_BYTES`.
+            unsafe {
+                let dst = dst_base as *mut u8;
+                let mut i = 0usize;
+                while i < hr.out_len {
+                    let idx = core::hint::black_box(i);
+                    if idx >= hr.out_len || idx >= TLS_HS_CAP || idx >= BUDDY_CT_SLOT_BYTES {
+                        break;
+                    }
+                    core::ptr::write_volatile(dst.add(idx), bs.hs_flight_scratch[idx]);
+                    i += 1;
+                }
+            }
+            status = BUDDY_STATUS_OK;
+            resumed = hr.resumed;
+            cipher_suite = hr.cipher_suite;
+            out_len = hr.out_len as u32;
+            transcript_buf_len = hr.transcript_buf_len;
+            transcript_total_bytes = hr.transcript_total_bytes;
+        } else {
+            status = BUDDY_STATUS_ERR_HS;
+        }
+    }
+    let resp_off = core::hint::black_box(BUDDY_PUB_OUT_RESPS_OFF + s * size_of::<BuddyRespPub>());
+    if resp_off > BUDDY_PUB_OUT_RESPS_OFF + (BUDDY_SLOTS - 1) * size_of::<BuddyRespPub>() {
+        return;
+    }
+    let resp_base = (uws_mmu::BUDDY_TX_PUB_VMA as *mut u8).wrapping_add(resp_off) as usize;
+    // SAFETY: `s < BUDDY_SLOTS` inside `RW- | NX` `BUDDY_TX_PUB`.
+    unsafe {
+        let rp = resp_base as *mut BuddyRespPub;
+        core::ptr::write_volatile(&raw mut (*rp).status, status);
+        core::ptr::write_volatile(&raw mut (*rp).resumed, resumed);
+        core::ptr::write_volatile(&raw mut (*rp).cipher_suite, cipher_suite);
+        core::ptr::write_volatile(&raw mut (*rp).out_len, out_len);
+        core::ptr::write_volatile(&raw mut (*rp).transcript_buf_len, transcript_buf_len);
+        core::ptr::write_volatile(
+            &raw mut (*rp).transcript_total_bytes,
+            transcript_total_bytes,
+        );
+        core::ptr::write_volatile(&raw mut (*rp).hs_slot, hs_slot as u8);
+        buddy_atomic_store_release(resp_base + BUDDY_RESP_DONE_SEQ_OFF, req_seq);
+        (*addr_of_mut!(LIVE_BUDDY_STATE)).rx_last_req_seq[s] = req_seq;
+    }
+    if did_hs {
+        let mac = unpack_mac_u64(mac_packed);
+        // SAFETY: per-core private `.bss` `LIVE_TLS_CFG`.
+        unsafe {
+            let tls_cfg = (*addr_of_mut!(LIVE_TLS_CFG)).assume_init_mut();
+            buddy_rotate_ephemerals(&mac, tls_cfg);
+        }
+    }
+}
+
 /// Handle one pending inbound buddy request slot in straight-line code (keeping `content`
 /// out of loop-carried register spills so M2/M3 preserve `&LIVE_CONTENT` into `copy_range`).
 /// @ct_contract(name = "BuddyHandleSlot", m3, layer = L0, content, range(s = 0..=15), globals(BUDDY_SLABS_ACTIVE, LIVE_BUDDY_STATE))
@@ -266,7 +489,11 @@ fn buddy_handle_inbound_slot(content: &Content<'static>, s: usize, req_seq: u64)
             && rec_n <= TLS_APP_RECORD_MAX_ENC
         {
             // Copy released public ciphertext into `BUDDY_TX_CT.ct_slots[s]`.
-            let dst_base = uws_mmu::BUDDY_TX_CT_VMA + s * BUDDY_CT_SLOT_BYTES;
+            let dst_off = core::hint::black_box(s * BUDDY_CT_SLOT_BYTES);
+            if dst_off > (BUDDY_SLOTS - 1) * BUDDY_CT_SLOT_BYTES {
+                return;
+            }
+            let dst_base = (uws_mmu::BUDDY_TX_CT_VMA as *mut u8).wrapping_add(dst_off) as usize;
             // SAFETY: `s < BUDDY_SLOTS` and `rec_n <= TLS_APP_RECORD_MAX_ENC < BUDDY_CT_SLOT_BYTES`.
             unsafe {
                 let dst = dst_base as *mut u8;
@@ -284,8 +511,11 @@ fn buddy_handle_inbound_slot(content: &Content<'static>, s: usize, req_seq: u64)
             status = BUDDY_STATUS_OK;
         }
     }
-    let resp_base =
-        uws_mmu::BUDDY_TX_PUB_VMA + BUDDY_PUB_OUT_RESPS_OFF + s * size_of::<BuddyRespPub>();
+    let resp_off = core::hint::black_box(BUDDY_PUB_OUT_RESPS_OFF + s * size_of::<BuddyRespPub>());
+    if resp_off > BUDDY_PUB_OUT_RESPS_OFF + (BUDDY_SLOTS - 1) * size_of::<BuddyRespPub>() {
+        return;
+    }
+    let resp_base = (uws_mmu::BUDDY_TX_PUB_VMA as *mut u8).wrapping_add(resp_off) as usize;
     // SAFETY: `s < BUDDY_SLOTS` inside `RW- | NX` `BUDDY_TX_PUB`.
     unsafe {
         let rp = resp_base as *mut BuddyRespPub;
@@ -302,9 +532,9 @@ fn buddy_handle_inbound_slot(content: &Content<'static>, s: usize, req_seq: u64)
 /// seal `REQ_KIND_SEAL_APP_RECORD` into a stack-local buffer via Verus-verified
 /// `buddy_seal_app_record` (firing `RP-1` unchanged before copying public ciphertext into
 /// `BUDDY_TX_CT`), zeroize stack-local key/IV, and publish `done_seq` via `Release` store.
-/// @ct_contract(name = "BuddyPollInbound", m3, layer = L1, content, globals(BUDDY_SLABS_ACTIVE, LIVE_BUDDY_STATE), ret = u64_m3)
+/// @ct_contract(name = "BuddyPollInbound", m3, layer = L1, content, globals(LIVE_TLS_CFG, LIVE_DRBG, BUDDY_SLABS_ACTIVE, LIVE_BUDDY_STATE), ret = u64_m3)
 #[inline(never)]
-fn poll_buddy_inbound_reqs(content: &Content<'static>) -> usize {
+fn poll_buddy_inbound_reqs(content: &Content<'static>, mac_packed: u64) -> usize {
     if !buddy_slabs_active() {
         return 0;
     }
@@ -317,7 +547,26 @@ fn poll_buddy_inbound_reqs(content: &Content<'static>) -> usize {
         let req_seq = unsafe { buddy_atomic_load_acquire(req_base + BUDDY_REQ_SEQ_OFF) };
         let last_seq = unsafe { (*addr_of_mut!(LIVE_BUDDY_STATE)).rx_last_req_seq[s] };
         if req_seq != 0 && req_seq != last_seq {
-            buddy_handle_inbound_slot(content, s, req_seq);
+            let (req_kind, hs_slot, ch_len, now_unix) = unsafe {
+                let p = req_base as *const BuddyReqPub;
+                (
+                    core::ptr::read_volatile(&raw const (*p).req_kind),
+                    core::ptr::read_volatile(&raw const (*p).hs_slot),
+                    core::ptr::read_volatile(&raw const (*p).ch_len),
+                    core::ptr::read_volatile(&raw const (*p).now_unix),
+                )
+            };
+            if req_kind == REQ_KIND_TLS13_HS {
+                let hs_arg = hs_slot as usize;
+                let ch_arg = ch_len as usize;
+                if hs_arg < BUDDY_HS_SLOTS && ch_arg <= BUDDY_CH_WIRE_CAP {
+                    buddy_handle_hs_slot(s, hs_arg, ch_arg, now_unix, req_seq, mac_packed);
+                } else {
+                    buddy_handle_hs_slot(s, 0, 0, now_unix, req_seq, mac_packed);
+                }
+            } else {
+                buddy_handle_inbound_slot(content, s, req_seq);
+            }
             handled += 1;
         }
         s += 1;
@@ -339,15 +588,47 @@ fn buddy_harvest_inflight_slot(bs: &mut BuddyRuntimeState, net: &NetState, s: us
         return;
     }
     // SAFETY: `resp_base` is mapped `R-- | NX` inside `BUDDY_RX_PUB`.
-    let (resp_status, resp_out_len) = unsafe {
+    let (resp_status, resp_resumed, resp_suite, resp_out_len, resp_t_buf_len, resp_t_total) = unsafe {
         let rp = resp_base as *const BuddyRespPub;
         (
             core::ptr::read_volatile(&raw const (*rp).status),
+            core::ptr::read_volatile(&raw const (*rp).resumed),
+            core::ptr::read_volatile(&raw const (*rp).cipher_suite),
             core::ptr::read_volatile(&raw const (*rp).out_len),
+            core::ptr::read_volatile(&raw const (*rp).transcript_buf_len),
+            core::ptr::read_volatile(&raw const (*rp).transcript_total_bytes),
         )
     };
     let cidx = (bs.tx_slot_conn[s] as usize) & (TLS_POOL_SIZE - 1);
     let cur_gen = buddy_sync_conn_gen(bs, net, cidx);
+    if bs.tx_slot_kind[s] == REQ_KIND_TLS13_HS as u8 {
+        if resp_status == BUDDY_STATUS_OK
+            && resp_out_len >= 7
+            && (resp_out_len as usize) <= TLS_HS_CAP
+            && resp_t_buf_len < 64
+            && bs.tx_slot_gen[s] == cur_gen
+            && bs.conn_hs_pending[cidx] == s as u8
+        {
+            bs.tx_slot_out_len[s] = resp_out_len;
+            bs.tx_slot_status[s] = resp_status;
+            bs.tx_slot_resumed[s] = resp_resumed;
+            bs.tx_slot_cipher_suite[s] = resp_suite;
+            bs.tx_slot_t_buf_len[s] = resp_t_buf_len;
+            bs.tx_slot_t_total_bytes[s] = resp_t_total;
+            bs.tx_slot_state[s] = BUDDY_SLOT_READY;
+        } else {
+            let hs_slot = bs.tx_slot_hs_slot[s] as usize;
+            if hs_slot < BUDDY_HS_SLOTS && bs.tx_hs_slot_owner[hs_slot] == s as u8 {
+                bs.tx_hs_slot_owner[hs_slot] = BUDDY_NO_HINT;
+            }
+            if bs.conn_hs_pending[cidx] == s as u8 {
+                bs.conn_hs_pending[cidx] = BUDDY_NO_HINT;
+            }
+            bs.tx_slot_state[s] = BUDDY_SLOT_FREE;
+            buddy_release_free_seq(s, want_seq);
+        }
+        return;
+    }
     if resp_status == BUDDY_STATUS_OK
         && resp_out_len >= 23
         && (resp_out_len as usize) <= TLS_APP_RECORD_MAX_ENC
@@ -504,8 +785,224 @@ fn try_dispatch_next_app_rec(net: &NetState, conn_idx: usize, target_rec_idx: us
     bs.tx_slot_seq[free_slot] = seq;
     bs.tx_slot_out_len[free_slot] = 0;
     bs.tx_slot_status[free_slot] = 0;
+    bs.tx_slot_kind[free_slot] = REQ_KIND_SEAL_APP_RECORD as u8;
     bs.conn_next_hint[conn_idx] = free_slot as u8;
     true
+}
+
+/// Find a free buddy slot `s in 0..BUDDY_SLOTS` whose peer `free_seq` acknowledges any prior use.
+#[inline(never)]
+fn buddy_find_free_slot(bs: &BuddyRuntimeState) -> usize {
+    let mut s = 0usize;
+    while s < BUDDY_SLOTS {
+        if bs.tx_slot_state[s] == BUDDY_SLOT_FREE {
+            let prev_seq = bs.tx_slot_seq[s];
+            if prev_seq == 0 {
+                return s;
+            }
+            let ack_addr = uws_mmu::BUDDY_RX_PUB_VMA
+                + BUDDY_PUB_IN_ACKS_OFF
+                + s * size_of::<BuddyAckPub>()
+                + BUDDY_ACK_FREE_SEQ_OFF;
+            // SAFETY: `s < BUDDY_SLOTS` inside `R-- | NX` `BUDDY_RX_PUB`.
+            let peer_ack = unsafe { buddy_atomic_load_acquire(ack_addr) };
+            if peer_ack >= prev_seq {
+                return s;
+            }
+        }
+        s += 1;
+    }
+    BUDDY_SLOTS
+}
+
+/// Requester-side idle-buddy TLS 1.3 handshake offload:
+/// - Skips duplicate packets for a connection with a pending buddy handshake (`ret = 2`).
+/// - When `has_buddy` AND (`peer_idle_hint == 1` OR local bulk flows active) AND free
+///   `(hs_slot, buddy_slot)` exist AND the inbound `ClientHello` record fits `<= 2048 B`,
+///   copies the wire record into `BUDDY_TX_PUB.hs_client_hello_wire[hs_slot]`, publishes
+///   `REQ_KIND_TLS13_HS` via `Release req_seq`, and emits the TCP ACK (`ret = 1`).
+/// - Otherwise returns `0` so the caller falls back seamlessly to local `handle_frame_https`.
+/// @ct_contract(name = "BuddyTryOffloadHs", m3, layer = L1, nic, len(rx = 0..=2048), dae(net), globals(LIVE_NET, BUDDY_SLABS_ACTIVE, LIVE_BUDDY_STATE), ret = u64_m3)
+#[inline(never)]
+fn buddy_try_offload_rx_ch(nic: &mut VirtioNet, rx: &[u8], net: &mut NetState) -> u64 {
+    if !buddy_slabs_active() || rx.len() < 54 || rx.len() > uws_net::VIRTIO_BUF_CAPACITY {
+        return 0;
+    }
+    // SAFETY: per-core private `.bss` `LIVE_BUDDY_STATE`.
+    let bs = unsafe { &mut *addr_of_mut!(LIVE_BUDDY_STATE) };
+    if let Some((cidx, tcp_flags)) = net.peek_tls_frame_conn_slot(rx) {
+        let cidx = cidx & (TLS_POOL_SIZE - 1);
+        if bs.conn_hs_pending[cidx] != BUDDY_NO_HINT {
+            if (tcp_flags & (uws_net::TCP_RST | uws_net::TCP_FIN)) != 0 {
+                // Allow reset/fin through; stale buddy reply will be discarded via `conn_gen`.
+                bs.conn_hs_pending[cidx] = BUDDY_NO_HINT;
+                return 0;
+            }
+            return 2;
+        }
+    }
+    if buddy_read_peer_idle_hint() == 0 && net.count_tx_pending_conns() == 0 {
+        return 0;
+    }
+    let mut hs_slot = BUDDY_HS_SLOTS;
+    let mut hi = 0usize;
+    while hi < BUDDY_HS_SLOTS {
+        if bs.tx_hs_slot_owner[hi] == BUDDY_NO_HINT {
+            hs_slot = hi;
+            break;
+        }
+        hi += 1;
+    }
+    if hs_slot >= BUDDY_HS_SLOTS {
+        return 0;
+    }
+    let free_slot = buddy_find_free_slot(bs);
+    if free_slot >= BUDDY_SLOTS {
+        return 0;
+    }
+    if !nic.ensure_free_tx_slots(MIN_TX_SLOTS_FOR_OP) {
+        return 0;
+    }
+    let Some(tx_slot) = nic.acquire_tx_slot() else {
+        return 0;
+    };
+    let ch_off = BUDDY_PUB_HS_CH_WIRE_OFF + hs_slot * BUDDY_CH_WIRE_CAP;
+    let ch_dst_base = (uws_mmu::BUDDY_TX_PUB_VMA as *mut u8).wrapping_add(ch_off) as usize;
+    // SAFETY: `hs_slot < BUDDY_HS_SLOTS` inside `RW- | NX` `BUDDY_TX_PUB`; `tx_slot` is free.
+    let staged = unsafe {
+        let ch_dst = &mut *(ch_dst_base as *mut [u8; BUDDY_CH_WIRE_CAP]);
+        let tx_slice = &mut nic.tx_slot_payload_mut(tx_slot)[..uws_net::MIN_TX_BUF_LEN];
+        net.try_stage_buddy_ch_from_rx(rx, ch_dst, tx_slice)
+    };
+    let Some((conn_idx, ch_rec_len, ack_opt)) = staged else {
+        return 0;
+    };
+    if let Some(an) = ack_opt
+        && an <= uws_net::VIRTIO_TX_BUF_CAPACITY
+    {
+        let meta = net.last_tx_meta;
+        nic.commit_tx_slot(tx_slot, an, meta);
+    }
+    let conn_idx = conn_idx & (TLS_POOL_SIZE - 1);
+    let cur_gen = buddy_sync_conn_gen(bs, net, conn_idx);
+    let seq = bs.next_req_seq;
+    let req_off =
+        core::hint::black_box(BUDDY_PUB_OUT_REQS_OFF + free_slot * size_of::<BuddyReqPub>());
+    if req_off > BUDDY_PUB_OUT_REQS_OFF + (BUDDY_SLOTS - 1) * size_of::<BuddyReqPub>() {
+        return 0;
+    }
+    let req_base = (uws_mmu::BUDDY_TX_PUB_VMA as *mut u8).wrapping_add(req_off) as usize;
+    let now_unix = (net.syn_cookie_epoch as u64) << 6;
+    // SAFETY: `free_slot < BUDDY_SLOTS` inside `RW- | NX` `BUDDY_TX_PUB`.
+    unsafe {
+        let rp = req_base as *mut BuddyReqPub;
+        core::ptr::write_volatile(&raw mut (*rp).req_kind, REQ_KIND_TLS13_HS);
+        core::ptr::write_volatile(&raw mut (*rp).cipher_suite, 0);
+        core::ptr::write_volatile(&raw mut (*rp).hs_slot, hs_slot as u8);
+        core::ptr::write_volatile(&raw mut (*rp).max_pt, 0);
+        core::ptr::write_volatile(&raw mut (*rp).pt_off, 0);
+        core::ptr::write_volatile(&raw mut (*rp).record_seq, 0);
+        core::ptr::write_volatile(&raw mut (*rp).now_unix, now_unix);
+        core::ptr::write_volatile(&raw mut (*rp).conn_slot, conn_idx as u16);
+        core::ptr::write_volatile(&raw mut (*rp).conn_gen, cur_gen);
+        core::ptr::write_volatile(&raw mut (*rp).ch_len, ch_rec_len as u16);
+        buddy_atomic_store_release(req_base + BUDDY_REQ_SEQ_OFF, seq);
+    }
+    bs.next_req_seq = seq.wrapping_add(1).max(1);
+    bs.tx_slot_state[free_slot] = BUDDY_SLOT_IN_FLIGHT;
+    bs.tx_slot_kind[free_slot] = REQ_KIND_TLS13_HS as u8;
+    bs.tx_slot_conn[free_slot] = conn_idx as u16;
+    bs.tx_slot_gen[free_slot] = cur_gen;
+    bs.tx_slot_hs_slot[free_slot] = hs_slot as u8;
+    bs.tx_slot_ch_len[free_slot] = ch_rec_len as u16;
+    bs.tx_slot_seq[free_slot] = seq;
+    bs.tx_slot_out_len[free_slot] = 0;
+    bs.tx_slot_status[free_slot] = 0;
+    bs.tx_hs_slot_owner[hs_slot] = free_slot as u8;
+    bs.conn_hs_pending[conn_idx] = free_slot as u8;
+    1
+}
+
+/// @ct_contract(name = "BuddyInstallHsSlot", m3, layer = L0, range(s = 0..=15), dae(net), globals(LIVE_NET, LIVE_TLS_CFG, BUDDY_SLABS_ACTIVE, LIVE_BUDDY_STATE))
+#[inline(never)]
+fn buddy_install_hs_slot(s: usize, net: &mut NetState) {
+    let s = core::hint::black_box(s);
+    if s >= BUDDY_SLOTS {
+        return;
+    }
+    // SAFETY: per-core private `.bss` `LIVE_BUDDY_STATE`.
+    let bs = unsafe { &mut *addr_of_mut!(LIVE_BUDDY_STATE) };
+    if bs.tx_slot_state[s] != BUDDY_SLOT_READY || bs.tx_slot_kind[s] != REQ_KIND_TLS13_HS as u8 {
+        return;
+    }
+    let cidx = (bs.tx_slot_conn[s] as usize) & (TLS_POOL_SIZE - 1);
+    let hs_slot = core::hint::black_box(bs.tx_slot_hs_slot[s] as usize);
+    let ch_len = bs.tx_slot_ch_len[s] as usize;
+    let out_len = core::hint::black_box(bs.tx_slot_out_len[s] as usize);
+    let seq = bs.tx_slot_seq[s];
+    let cur_gen = buddy_sync_conn_gen(bs, net, cidx);
+    if hs_slot < BUDDY_HS_SLOTS
+        && out_len >= 7
+        && out_len <= TLS_HS_CAP
+        && bs.tx_slot_gen[s] == cur_gen
+        && bs.conn_hs_pending[cidx] == s as u8
+    {
+        let ct_base = uws_mmu::BUDDY_RX_CT_VMA + s * BUDDY_CT_SLOT_BYTES;
+        let sec_base = uws_mmu::BUDDY_RX_SEC_VMA
+            + BUDDY_SEC_HS_SECRETS_OFF
+            + hs_slot * size_of::<BuddyHsSecrets>();
+        // SAFETY: `s < BUDDY_SLOTS`, `out_len <= TLS_HS_CAP < BUDDY_CT_SLOT_BYTES`,
+        // `hs_slot < BUDDY_HS_SLOTS` inside `R-- | NX` `BUDDY_RX_{CT,SEC}`, and
+        // `LIVE_TLS_CFG` is initialized before `serve_loop`.
+        let installed = unsafe {
+            let tls_cfg = (*addr_of_mut!(LIVE_TLS_CFG)).assume_init_ref();
+            let flight_slice = core::slice::from_raw_parts(ct_base as *const u8, out_len);
+            let sec_ref = &*(sec_base as *const BuddyHsSecrets);
+            net.install_buddy_hs_result(
+                cidx,
+                tls_cfg,
+                ch_len,
+                out_len,
+                flight_slice,
+                bs.tx_slot_cipher_suite[s],
+                bs.tx_slot_t_buf_len[s] as usize,
+                bs.tx_slot_t_total_bytes[s],
+                bs.tx_slot_resumed[s] != 0,
+                sec_ref,
+            )
+        };
+        if installed {
+            let (_, new_tx_sent, new_seq_base) = net.slot_conn_snapshot(cidx);
+            bs.conn_last_tx_sent[cidx] = new_tx_sent;
+            bs.conn_last_seq_base[cidx] = new_seq_base;
+        }
+    }
+    if hs_slot < BUDDY_HS_SLOTS && bs.tx_hs_slot_owner[hs_slot] == s as u8 {
+        bs.tx_hs_slot_owner[hs_slot] = BUDDY_NO_HINT;
+    }
+    if bs.conn_hs_pending[cidx] == s as u8 {
+        bs.conn_hs_pending[cidx] = BUDDY_NO_HINT;
+    }
+    bs.tx_slot_kind[s] = REQ_KIND_SEAL_APP_RECORD as u8;
+    bs.tx_slot_state[s] = BUDDY_SLOT_FREE;
+    buddy_release_free_seq(s, seq);
+}
+
+/// Install any completed idle-buddy TLS 1.3 handshake slots into `LIVE_NET.tls`, validating
+/// `conn_gen`, copying public flight bytes from `BUDDY_RX_CT` and pure secret session keys from
+/// `BUDDY_RX_SEC`, and releasing both `hs_slot` and `free_seq`.
+/// @ct_contract(name = "BuddyInstallHs", m3, layer = L1, nic, dae(net), globals(LIVE_NET, LIVE_TLS_CFG, BUDDY_SLABS_ACTIVE, LIVE_BUDDY_STATE))
+#[inline(never)]
+fn buddy_install_ready_hs(nic: &mut VirtioNet, net: &mut NetState) {
+    if !buddy_slabs_active() {
+        return;
+    }
+    harvest_buddy_tx_completions(nic, net);
+    let mut s = 0usize;
+    while s < BUDDY_SLOTS {
+        buddy_install_hs_slot(s, net);
+        s += 1;
+    }
 }
 
 #[inline(never)]
@@ -723,6 +1220,7 @@ fn try_emit_striped_app_record(nic: &mut VirtioNet, net: &mut NetState) -> bool 
     if (hint as usize) < BUDDY_SLOTS {
         let hs = hint as usize;
         if bs.tx_slot_state[hs] == BUDDY_SLOT_READY
+            && bs.tx_slot_kind[hs] == REQ_KIND_SEAL_APP_RECORD as u8
             && bs.tx_slot_conn[hs] == conn_idx as u16
             && bs.tx_slot_gen[hs] == cur_gen
             && bs.tx_slot_rec_idx[hs] == meta_info.rec_idx as u32
@@ -771,14 +1269,14 @@ fn try_emit_striped_app_record(nic: &mut VirtioNet, net: &mut NetState) -> bool 
 
 /// Low-latency buddy helper loop for `P == 1` idle APs (no hardware MQ pair).
 #[inline(never)]
-fn poll_idle_ap_buddy(content: &Content<'static>) -> u64 {
+fn poll_idle_ap_buddy(content: &Content<'static>, mac_packed: u64) -> u64 {
     if !buddy_slabs_active() {
         return 0;
     }
     let mut worked = 0usize;
     let mut spin = 0usize;
     while spin < 2048 {
-        let n = poll_buddy_inbound_reqs(content);
+        let n = poll_buddy_inbound_reqs(content, mac_packed);
         if n > 0 {
             worked += n;
             break;
@@ -936,9 +1434,7 @@ pub(crate) fn rotate_tls_ephemeral_if_needed(
     if cur != LAST_TLS_HANDSHAKES_STARTED.load(Ordering::Relaxed) {
         LAST_TLS_HANDSHAKES_STARTED.store(cur, Ordering::Relaxed);
         let mut x25519_priv = drbg_secret_32(b"uws-x255", mac);
-        tls_cfg
-            .vault
-            .set_x25519_priv(uws_tls::Secret::new(x25519_priv));
+        tls_cfg.set_x25519_priv_and_cache_pub(uws_tls::Secret::new(x25519_priv));
         uws_tls::aead::zeroize_32(&mut x25519_priv);
         let mut server_random = drbg_public_32(b"uws-srnd", mac);
         tls_cfg.server_random = server_random;
@@ -1300,6 +1796,7 @@ fn drain_rx_and_tx(
     content: &Content<'static>,
     tls_cfg: &mut TlsServerConfig,
 ) -> u64 {
+    buddy_install_ready_hs(nic, net);
     let mut got_any: u64 = 0;
     let mut staged_since_flush: usize = 0;
     let mut rx_buf = [0u8; uws_net::VIRTIO_BUF_CAPACITY];
@@ -1315,7 +1812,10 @@ fn drain_rx_and_tx(
         // Keep the runtime `frame_len <= VIRTIO_BUF_CAPACITY` branch intact for post-link M2.
         let frame_len = core::hint::black_box(frame_len);
         if frame_len > 0 && frame_len <= uws_net::VIRTIO_BUF_CAPACITY {
-            if let Some(slot) = nic.acquire_tx_slot() {
+            let offload_res = buddy_try_offload_rx_ch(nic, &rx_buf[..frame_len], net);
+            if offload_res == 0
+                && let Some(slot) = nic.acquire_tx_slot()
+            {
                 // SAFETY: `slot` is free from `acquire_tx_slot()`; `handle_frame_https` writes
                 // only public headers or post-`RP-1` TLS ciphertext into the `BUFFERS.tx` sink.
                 let tx_slice = unsafe { nic.tx_slot_payload_mut(slot) };
@@ -1363,6 +1863,7 @@ fn drain_rx_and_tx(
         }
     }
     drain_tx_after_rx(nic, net, content, staged_since_flush);
+    buddy_install_ready_hs(nic, net);
     nic.flush_tx();
     nic.flush_rx_notify();
     got_any
@@ -1831,9 +2332,7 @@ pub(crate) fn reseed_ap_drbg_and_ephemerals(core_id: u64, mac: &[u8; 6]) {
     unsafe {
         let tls_cfg = (*addr_of_mut!(LIVE_TLS_CFG)).assume_init_mut();
         let mut x25519_priv = drbg_secret_32(b"uws-x255", mac);
-        tls_cfg
-            .vault
-            .set_x25519_priv(uws_tls::Secret::new(x25519_priv));
+        tls_cfg.set_x25519_priv_and_cache_pub(uws_tls::Secret::new(x25519_priv));
         uws_tls::aead::zeroize_32(&mut x25519_priv);
         let mut server_random = drbg_public_32(b"uws-srnd", mac);
         tls_cfg.server_random = server_random;
@@ -1936,10 +2435,11 @@ pub(crate) extern "C" fn serve_loop(
 
     loop {
         outer_iters = outer_iters.wrapping_add(1);
+        let mac_packed = pack_mac_u64(&net.mac);
         let got_any: u64 = if nic.is_idle_ap() {
-            poll_idle_ap_buddy(content)
+            poll_idle_ap_buddy(content, mac_packed)
         } else {
-            let _ = poll_buddy_inbound_reqs(content);
+            let _ = poll_buddy_inbound_reqs(content, mac_packed);
             let worked = drain_rx_and_tx(nic, net, content, tls_cfg);
             buddy_publish_net_tx_load(net, (worked == 0) as u32);
             worked

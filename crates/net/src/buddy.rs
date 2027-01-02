@@ -8,14 +8,17 @@
 
 use uws_content_format::Content;
 use uws_http::CachedResponse;
-use uws_tls::aead::{TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256};
+use uws_tls::aead::{TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256, zeroize_32};
 use uws_tls::record::encrypt_tls13_record;
-use uws_tls::{TLS_CONTENT_APPLICATION_DATA, TrafficKeys};
+use uws_tls::{
+    TLS_CONTENT_ALERT, TLS_CONTENT_APPLICATION_DATA, TLS_CONTENT_HANDSHAKE,
+    Tls13ResumableSessionKeys, TrafficKeys, check_record_complete,
+};
 use vstd::prelude::*;
 
 #[cfg(verus_only)]
 use crate::tls_conn::TLS_APP_RECORD_MAX_ENC;
-use crate::tls_conn::TLS_APP_RECORD_MAX_PT;
+use crate::tls_conn::{TLS_APP_RECORD_MAX_PT, TLS_HS_CAP, TlsServerConfig, TlsTcpConn};
 
 verus! {
 
@@ -359,6 +362,288 @@ pub fn buddy_seal_app_record<'a>(
         &key_iv.iv,
         out_ct,
     )
+}
+
+/// Strictly public metadata returned by [`buddy_process_tls13_client_hello`].
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BuddyHsResult {
+    pub out_len: usize,
+    pub transcript_total_bytes: u64,
+    pub transcript_buf_len: u32,
+    pub cipher_suite: u16,
+    pub resumed: u8,
+    pub _pad0: u8,
+}
+
+impl BuddyHsSecrets {
+    /// Zeroize all pure-secret fields in place.
+    #[inline(always)]
+    pub fn zeroize_fields(&mut self) {
+        zeroize_32(&mut self.expected_client_verify_data);
+        zeroize_32(&mut self.master_secret);
+        let mut s: usize = 0;
+        while s < 8
+            invariant
+                0 <= s <= 8,
+            decreases 8 - s,
+        {
+            let idx = uws_tls::primitives::ct_barrier_u64(s as u64) as usize;
+            if idx >= 8 {
+                break;
+            }
+            self.transcript_state[idx] = 0u32;
+            s += 1;
+        }
+        let mut b: usize = 0;
+        while b < 64
+            invariant
+                0 <= b <= 64,
+            decreases 64 - b,
+        {
+            let idx = uws_tls::primitives::ct_barrier_u64(b as u64) as usize;
+            if idx >= 64 {
+                break;
+            }
+            self.transcript_buf[idx] = 0u8;
+            b += 1;
+        }
+        zeroize_32(&mut self.c_hs_key);
+        let mut i0: usize = 0;
+        while i0 < 12
+            invariant
+                0 <= i0 <= 12,
+            decreases 12 - i0,
+        {
+            let idx = uws_tls::primitives::ct_barrier_u64(i0 as u64) as usize;
+            if idx >= 12 {
+                break;
+            }
+            self.c_hs_iv[idx] = 0u8;
+            self.c_ap_iv[idx] = 0u8;
+            self.s_ap_iv[idx] = 0u8;
+            i0 += 1;
+        }
+        zeroize_32(&mut self.c_ap_key);
+        zeroize_32(&mut self.s_ap_key);
+    }
+
+    /// Copy pure-secret session key fields from `keys` into `self` (no public metadata).
+    #[inline(always)]
+    pub fn copy_from_session_keys(&mut self, keys: &Tls13ResumableSessionKeys) {
+        let mut i: usize = 0;
+        while i < 32
+            invariant
+                0 <= i <= 32,
+            decreases 32 - i,
+        {
+            let idx = uws_tls::primitives::ct_barrier_u64(i as u64) as usize;
+            if idx >= 32 {
+                break;
+            }
+            self.expected_client_verify_data[idx] =
+                uws_tls::aead::ct_barrier_u8(keys.expected_client_verify_data[idx]);
+            self.master_secret[idx] = uws_tls::aead::ct_barrier_u8(keys.master_secret[idx]);
+            self.c_hs_key[idx] = uws_tls::aead::ct_barrier_u8(keys.c_hs_keys.key[idx]);
+            self.c_ap_key[idx] = uws_tls::aead::ct_barrier_u8(keys.c_ap_keys.key[idx]);
+            self.s_ap_key[idx] = uws_tls::aead::ct_barrier_u8(keys.s_ap_keys.key[idx]);
+            i += 1;
+        }
+        let mut s: usize = 0;
+        while s < 8
+            invariant
+                0 <= s <= 8,
+            decreases 8 - s,
+        {
+            let idx = uws_tls::primitives::ct_barrier_u64(s as u64) as usize;
+            if idx >= 8 {
+                break;
+            }
+            self.transcript_state[idx] = keys.transcript_after_sfin.state[idx];
+            s += 1;
+        }
+        let mut b: usize = 0;
+        while b < 64
+            invariant
+                0 <= b <= 64,
+            decreases 64 - b,
+        {
+            let idx = uws_tls::primitives::ct_barrier_u64(b as u64) as usize;
+            if idx >= 64 {
+                break;
+            }
+            self.transcript_buf[idx] =
+                uws_tls::aead::ct_barrier_u8(keys.transcript_after_sfin.buf[idx]);
+            b += 1;
+        }
+        let mut j: usize = 0;
+        while j < 12
+            invariant
+                0 <= j <= 12,
+            decreases 12 - j,
+        {
+            let idx = uws_tls::primitives::ct_barrier_u64(j as u64) as usize;
+            if idx >= 12 {
+                break;
+            }
+            self.c_hs_iv[idx] = uws_tls::aead::ct_barrier_u8(keys.c_hs_keys.iv[idx]);
+            self.c_ap_iv[idx] = uws_tls::aead::ct_barrier_u8(keys.c_ap_keys.iv[idx]);
+            self.s_ap_iv[idx] = uws_tls::aead::ct_barrier_u8(keys.s_ap_keys.iv[idx]);
+            j += 1;
+        }
+    }
+
+    /// Copy pure-secret session key fields from `self` into `out_keys` (leaving public fields intact).
+    #[inline(always)]
+    pub fn copy_into_session_keys(&self, out_keys: &mut Tls13ResumableSessionKeys) {
+        let mut i: usize = 0;
+        while i < 32
+            invariant
+                0 <= i <= 32,
+            decreases 32 - i,
+        {
+            out_keys.expected_client_verify_data[i] = self.expected_client_verify_data[i];
+            out_keys.master_secret[i] = self.master_secret[i];
+            out_keys.c_hs_keys.key[i] = self.c_hs_key[i];
+            out_keys.c_ap_keys.key[i] = self.c_ap_key[i];
+            out_keys.s_ap_keys.key[i] = self.s_ap_key[i];
+            i += 1;
+        }
+        let mut s: usize = 0;
+        while s < 8
+            invariant
+                0 <= s <= 8,
+            decreases 8 - s,
+        {
+            out_keys.transcript_after_sfin.state[s] = self.transcript_state[s];
+            s += 1;
+        }
+        let mut b: usize = 0;
+        while b < 64
+            invariant
+                0 <= b <= 64,
+            decreases 64 - b,
+        {
+            out_keys.transcript_after_sfin.buf[b] = self.transcript_buf[b];
+            b += 1;
+        }
+        let mut j: usize = 0;
+        while j < 12
+            invariant
+                0 <= j <= 12,
+            decreases 12 - j,
+        {
+            out_keys.c_hs_keys.iv[j] = self.c_hs_iv[j];
+            out_keys.c_ap_keys.iv[j] = self.c_ap_iv[j];
+            out_keys.s_ap_keys.iv[j] = self.s_ap_iv[j];
+            j += 1;
+        }
+    }
+}
+
+impl BuddyHsResult {
+    pub const fn zeroed() -> Self {
+        Self {
+            out_len: 0,
+            transcript_total_bytes: 0,
+            transcript_buf_len: 0,
+            cipher_suite: 0,
+            resumed: 0,
+            _pad0: 0,
+        }
+    }
+}
+
+/// Process an offloaded TLS 1.3 `ClientHello` record (`<= BUDDY_CH_WIRE_CAP`) on the idle buddy
+/// core using this core's `TlsServerConfig` (same certificate, P-384 key, epoch STEK, cached
+/// `x25519_pub`, and private ephemeral secrets).
+///
+/// Writes the public server flight (or 7-byte fatal alert) into `out_flight` (firing existing
+/// `RP-1..RP-5` release points unchanged!), writes strictly pure-secret session keys into `out_sec`,
+/// zeroizes stack secret temporaries, and populates public metadata in `out_res`, returning `true`
+/// on success (`out_res.out_len in 7..=TLS_HS_CAP`) or `false` on error.
+#[inline(never)]
+pub fn buddy_process_tls13_client_hello(
+    tls_cfg: &TlsServerConfig,
+    ch_rx: &[u8; 4352],
+    ch_len: usize,
+    ticket_epoch_secs: u32,
+    out_flight: &mut [u8],
+    out_sec: &mut BuddyHsSecrets,
+    out_res: &mut BuddyHsResult,
+) -> (ok: bool)
+    requires
+        tls_cfg.wf(),
+        old(out_flight)@.len() >= TLS_HS_CAP,
+    ensures
+        final(out_flight)@.len() == old(out_flight)@.len(),
+        ok ==> (
+            final(out_res).out_len >= 7
+                && final(out_res).out_len <= TLS_HS_CAP
+                && final(out_res).transcript_buf_len < 64
+                && (final(out_res).resumed == 0 || final(out_res).resumed == 1)
+        ),
+{
+    *out_res = BuddyHsResult::zeroed();
+    if ch_len < 5 || ch_len > BUDDY_CH_WIRE_CAP || ch_rx[0] != TLS_CONTENT_HANDSHAKE {
+        return false;
+    }
+    let Some(complete_len) = check_record_complete(&ch_rx[..ch_len]) else {
+        return false;
+    };
+    if complete_len != ch_len {
+        return false;
+    }
+    if tls_cfg.cert_len == 0 || tls_cfg.cert_len > 6144 {
+        return false;
+    }
+    let mut ch = uws_tls::ClientHelloParsed::empty();
+    if !TlsTcpConn::parse_ch_from_padded_buf(ch_rx, ch_len, &mut ch) {
+        return false;
+    }
+    let cert_len = tls_cfg.cert_len;
+    let mut flight_keys = Tls13ResumableSessionKeys::zeroed();
+    let flight_res = tls_cfg.vault.build_server_handshake_flight(
+        &ch_rx[5..ch_len],
+        &ch,
+        &tls_cfg.server_random,
+        &tls_cfg.cached_x25519_pub,
+        &tls_cfg.cert_der[..cert_len],
+        tls_cfg.cert_key_alg,
+        ticket_epoch_secs,
+        &mut flight_keys,
+        out_flight,
+    );
+    let flen = flight_res.flight_len;
+    if flen < 7 || flen > TLS_HS_CAP {
+        flight_keys.zeroize();
+        out_sec.zeroize_fields();
+        return false;
+    }
+    if flen == 7 && out_flight[0] == TLS_CONTENT_ALERT {
+        flight_keys.zeroize();
+        out_sec.zeroize_fields();
+        *out_res = BuddyHsResult {
+            out_len: 7,
+            transcript_total_bytes: 0,
+            transcript_buf_len: 0,
+            cipher_suite: ch.cipher_suite,
+            resumed: 0,
+            _pad0: 0,
+        };
+        return true;
+    }
+    out_sec.copy_from_session_keys(&flight_keys);
+    flight_keys.zeroize();
+    *out_res = BuddyHsResult {
+        out_len: flen,
+        transcript_total_bytes: flight_res.transcript_total_bytes,
+        transcript_buf_len: flight_res.transcript_buf_len as u32,
+        cipher_suite: ch.cipher_suite,
+        resumed: if flight_res.resumed { 1u8 } else { 0u8 },
+        _pad0: 0,
+    };
+    true
 }
 
 } // verus!
