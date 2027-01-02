@@ -336,7 +336,7 @@ fn write_sipi_trampoline(
         0xfc, // cld
         0x8c, 0xc8, // mov ax, cs
         0x8e, 0xd8, // mov ds, ax
-        0x0f, 0x01, 0x16, 0x00, 0x01, // lgdt [0x0100]
+        0x66, 0x0f, 0x01, 0x16, 0x00, 0x01, // lgdtl [0x0100] (full 32-bit GDTR base)
         0x0f, 0x20, 0xc0, // mov eax, cr0
         0x0c, 0x01, // or al, 1 (CR0.PE)
         0x0f, 0x22, 0xc0, // mov cr0, eax
@@ -377,7 +377,7 @@ fn write_sipi_trampoline(
         0x0d, 0x00, 0x09, 0x00, 0x00, // or eax, 0x00000900 (LME | NXE)
         0x0f, 0x30, // wrmsr
         0x0f, 0x20, 0xc0, // mov eax, cr0
-        0x25, 0xf3, 0xff, 0xff, 0xff, // and eax, ~0x0C (clear EM, TS)
+        0x25, 0xf3, 0xff, 0xff, 0x9f, // and eax, ~0x6000000C (clear CD, NW, EM, TS)
         0x0d, 0x23, 0x00, 0x01, 0x80, // or eax, 0x80010023 (PG | WP | NE | MP | PE)
         0x0f, 0x22, 0xc0, // mov cr0, eax
         0xea, // far jmp 0x0018:(p + 0x00A0)
@@ -417,11 +417,16 @@ fn write_sipi_trampoline(
     // --- 0x100: Read-only GDTR + GDT (4 descriptors) ---
     page[0x100..0x102].copy_from_slice(&31u16.to_le_bytes());
     page[0x102..0x106].copy_from_slice(&(p + 0x0110).to_le_bytes());
+    // Pre-set Accessed=1 (`0x9b` / `0x93`) on every non-null descriptor! `trampoline_pa` is
+    // mapped strictly `R-X` (`PTE_WRITABLE == 0`) for `W^X` with `CR0.WP == 1` enabled right
+    // before `far jmp 0x0018:(p + 0x00A0)`; on real Intel/AMD silicon, loading a descriptor
+    // with `Accessed == 0` performs a supervisor write to set `Accessed = 1`, which raises `#PF`
+    // against `PTE.W == 0` + `CR0.WP == 1` before `IDT` is loaded.
     let gdt: [u64; 4] = [
         0x0000_0000_0000_0000, // 0x00: null
-        0x00cf_9a00_0000_ffff, // 0x08: 32-bit flat ring-0 code
-        0x00cf_9200_0000_ffff, // 0x10: flat ring-0 data/stack
-        0x00af_9a00_0000_ffff, // 0x18: 64-bit ring-0 code
+        0x00cf_9b00_0000_ffff, // 0x08: 32-bit flat ring-0 code (Accessed=1)
+        0x00cf_9300_0000_ffff, // 0x10: flat ring-0 data/stack (Accessed=1)
+        0x00af_9b00_0000_ffff, // 0x18: 64-bit ring-0 code (Accessed=1)
     ];
     for (idx, desc) in gdt.iter().enumerate() {
         let off = 0x110 + idx * 8;
@@ -480,7 +485,9 @@ extern "sysv64" fn ap_rust_init(core_id: u64) -> ! {
     // 1. Install AP's private GDT, 64-bit TSS (`IST1 = DF_STACK`), and IDT (`0..31` + `0x30..=0x32`).
     arch::init_ap_gdt_tss_idt();
 
-    // 2. Match BSP CPU hardware mitigations, RNG caps, XSAVE/XCR0/AVX2, and MXCSR = 0x1F80.
+    // 2. Match BSP CPU hardware mitigations (`CR0.WP`, `CR4.SMEP`/`SMAP` in 64-bit mode),
+    //    RNG caps, XSAVE/XCR0/AVX2, and MXCSR = 0x1F80.
+    let _ = mmu::enable_cr0_wp_and_cr4_smep_smap();
     let _ = arch::init_cpu_rng_caps();
     let simd_caps = arch::init_cpu_simd_caps();
     crate::self_test::verify_aead_simd_silent(simd_caps);
@@ -1083,10 +1090,13 @@ pub fn bring_up_aps(
     }
 
     // Write the 16 -> 32 -> 64-bit SIPI trampoline into `trampoline_pa`.
-    let bsp_cr4 = ((arch::read_cr4() & !((1u64 << 7) | (1u64 << 12))) | (1u64 << 5)) as u32;
+    // Enable strictly `CR4.PAE` (`1 << 5`) in 32-bit protected mode before `EFER.LMA == 1`
+    // (avoiding `#GP(0)` from any 64-bit-only `CR4` bits such as `PCIDE` left set by UEFI);
+    // `SMEP`/`SMAP` and `OSFXSR`/`OSXSAVE` are enabled in 64-bit `ap_rust_init` post-`lidt`.
+    let tramp_cr4: u32 = 1u32 << 5;
     if !write_sipi_trampoline(
         trampoline_pa,
-        bsp_cr4,
+        tramp_cr4,
         mmu::kernel_stack_top() as u64,
         ap_rust_init as *const () as u64,
     ) {

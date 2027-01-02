@@ -1035,7 +1035,8 @@ pub fn lapic_send_nmi_all_excl_self_and_wait() {
     }
 }
 
-/// Read the current `CR4` register value (boot-only helper for matching BSP `CR4` on APs).
+/// Read the current `CR4` register value (boot-only helper).
+#[allow(dead_code)]
 pub fn read_cr4() -> u64 {
     let val: u64;
     // SAFETY: ring 0 read of architectural `CR4`.

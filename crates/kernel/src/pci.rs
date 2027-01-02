@@ -180,9 +180,7 @@ impl PciAddr {
             let cap_id = self.read_u8(ptr);
             let next = self.read_u8(ptr + 1) & !0x3;
             if cap_id == 0x11 {
-                let Some(pba_off_reg) = ptr.checked_add(8) else {
-                    return None;
-                };
+                let pba_off_reg = ptr.checked_add(8)?;
                 let msg_ctrl = self.read_u16(ptr + 2);
                 let table_size = (msg_ctrl & 0x07ff).saturating_add(1);
                 let table_dword = self.read_u32(ptr + 4);

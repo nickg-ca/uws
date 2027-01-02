@@ -626,7 +626,7 @@ pub fn gcp_send_heartbeat_frontend(
             build_metadata_u64_put_request(b"uws/tls_not_after", not_after_unix, &mut hb_req)
         && exp_req_len <= 512
     {
-        let _ = super::http_plain_exchange_frontend(
+        super::http_plain_exchange_frontend(
             nic,
             net,
             content,
@@ -639,7 +639,7 @@ pub fn gcp_send_heartbeat_frontend(
     if let Some(hb_len) = build_metadata_u64_put_request(b"uws/heartbeat", now_unix, &mut hb_req)
         && hb_len <= 512
     {
-        let _ = super::http_plain_exchange_frontend(
+        super::http_plain_exchange_frontend(
             nic,
             net,
             content,

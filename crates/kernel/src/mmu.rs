@@ -237,7 +237,7 @@ fn enable_efer_nxe() {
     }
 }
 
-fn enable_cr0_wp_and_cr4_smep_smap() -> (bool, bool) {
+pub(crate) fn enable_cr0_wp_and_cr4_smep_smap() -> (bool, bool) {
     // Enable CR0.WP (bit 16) so ring-0 writes honor read-only PTEs (`W^X` + `.rdata`).
     let mut cr0: u64;
     // SAFETY: ring 0 post-ExitBootServices; setting `CR0.WP` enforces supervisor read-only pages.

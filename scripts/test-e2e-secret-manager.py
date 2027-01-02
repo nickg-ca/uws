@@ -4737,17 +4737,23 @@ def run_all_scenarios(
             assert pv_sess_file.is_file() and pv_sess_file.stat().st_size > 0, (
                 f"pod-vault full handshake did not issue NewSessionTicket:\n{out_pv_full}"
             )
-            out_pv_resumed = run_pv_s_client(
-                ["-groups", "X25519MLKEM768:X25519", "-sess_in", str(pv_sess_file)]
-            )
-            assert "HTTP/1.1 200 OK" in out_pv_resumed, (
-                f"pod-vault resumed handshake failed:\n{out_pv_resumed}"
-            )
-            assert "Reused, TLSv1.3" in out_pv_resumed, (
-                f"pod-vault session ticket not reused (expected Reused, TLSv1.3):\n{out_pv_resumed}"
-            )
+            for resume_idx in range(10):
+                out_pv_resumed = run_pv_s_client(
+                    ["-groups", "X25519MLKEM768:X25519", "-sess_in", str(pv_sess_file)]
+                )
+                assert "HTTP/1.1 200 OK" in out_pv_resumed, (
+                    f"pod-vault resumed handshake #{resume_idx + 1} failed:\n{out_pv_resumed}"
+                )
+                assert "Reused, TLSv1.3" in out_pv_resumed, (
+                    f"pod-vault session ticket #{resume_idx + 1} not reused (expected Reused, TLSv1.3):\n{out_pv_resumed}"
+                )
+            for full_idx in range(2):
+                out_pv_after = run_pv_s_client(["-groups", "X25519MLKEM768:X25519"])
+                assert "HTTP/1.1 200 OK" in out_pv_after, (
+                    f"pod-vault post-wrap full handshake #{full_idx + 1} failed:\n{out_pv_after}"
+                )
             print(
-                "  [PASS] pod-vault (4) X25519MLKEM768 + REQ_KIND_SEAL_NST + TLS 1.3 resumption OK"
+                "  [PASS] pod-vault (4) X25519MLKEM768 + REQ_KIND_SEAL_NST + 10x TLS 1.3 resumption + 2x post-wrap full HS (>2x BUDDY_SLOTS) OK"
             )
 
             serial_text = "\n".join(qemu.serial_lines)

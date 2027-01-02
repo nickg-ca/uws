@@ -283,6 +283,7 @@ static mut PRE_EBS_ACPI: acpi::PreEbsAcpiInfo = acpi::PreEbsAcpiInfo {
 static mut PRE_EBS_MMAP_SIZE: usize = 0;
 static mut PRE_EBS_DESC_SIZE: usize = 0;
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "efiapi" fn efi_main(image: uefi::Handle, st: *const uefi::SystemTable) -> uefi::Status {
     Serial::init();

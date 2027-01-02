@@ -1,4 +1,9 @@
 //! Steady-state network serving, DHCP/ARP boot phase, and live secret lifecycle.
+#![allow(
+    clippy::doc_lazy_continuation,
+    clippy::manual_map,
+    clippy::manual_range_contains
+)]
 
 use core::mem::MaybeUninit;
 use core::ptr::addr_of_mut;
@@ -631,7 +636,13 @@ fn poll_buddy_inbound_reqs(content: &Content<'static>, mac_packed: u64) -> usize
         // SAFETY: `s < BUDDY_SLOTS` inside `R-- | NX` `BUDDY_RX_PUB`.
         let req_seq = unsafe { buddy_atomic_load_acquire(req_base + BUDDY_REQ_SEQ_OFF) };
         let last_seq = unsafe { (*addr_of_mut!(LIVE_BUDDY_STATE)).rx_last_req_seq[s] };
-        if req_seq != 0 && req_seq != last_seq {
+        let ack_addr = uws_mmu::BUDDY_RX_PUB_VMA
+            + BUDDY_PUB_IN_ACKS_OFF
+            + s * size_of::<BuddyAckPub>()
+            + BUDDY_ACK_FREE_SEQ_OFF;
+        // SAFETY: `s < BUDDY_SLOTS` inside `R-- | NX` `BUDDY_RX_PUB`.
+        let peer_free_seq = unsafe { buddy_atomic_load_acquire(ack_addr) };
+        if req_seq != 0 && req_seq != last_seq && (last_seq == 0 || peer_free_seq >= last_seq) {
             let (req_kind, hs_slot, ch_len, now_unix) = unsafe {
                 let p = req_base as *const BuddyReqPub;
                 (
@@ -661,7 +672,25 @@ fn poll_buddy_inbound_reqs(content: &Content<'static>, mac_packed: u64) -> usize
 
 #[inline(never)]
 fn buddy_harvest_inflight_slot(bs: &mut BuddyRuntimeState, net: &NetState, s: usize) {
-    if s >= BUDDY_SLOTS || bs.tx_slot_state[s] != BUDDY_SLOT_IN_FLIGHT {
+    if s >= BUDDY_SLOTS {
+        return;
+    }
+    if bs.tx_slot_state[s] == BUDDY_SLOT_READY
+        && bs.tx_slot_kind[s] == REQ_KIND_SEAL_APP_RECORD as u8
+    {
+        let cidx = (bs.tx_slot_conn[s] as usize) & (TLS_POOL_SIZE - 1);
+        let cur_gen = buddy_sync_conn_gen(bs, net, cidx);
+        if bs.tx_slot_gen[s] != cur_gen || bs.conn_next_hint[cidx] != s as u8 {
+            let seq = bs.tx_slot_seq[s];
+            if bs.conn_next_hint[cidx] == s as u8 {
+                bs.conn_next_hint[cidx] = BUDDY_NO_HINT;
+            }
+            bs.tx_slot_state[s] = BUDDY_SLOT_FREE;
+            buddy_release_free_seq(s, seq);
+        }
+        return;
+    }
+    if bs.tx_slot_state[s] != BUDDY_SLOT_IN_FLIGHT {
         return;
     }
     let resp_base =
@@ -749,6 +778,7 @@ fn buddy_harvest_inflight_slot(bs: &mut BuddyRuntimeState, net: &NetState, s: us
         && resp_out_len >= 23
         && (resp_out_len as usize) <= TLS_APP_RECORD_MAX_ENC
         && bs.tx_slot_gen[s] == cur_gen
+        && bs.conn_next_hint[cidx] == s as u8
     {
         bs.tx_slot_out_len[s] = resp_out_len;
         bs.tx_slot_status[s] = resp_status;
@@ -864,28 +894,7 @@ fn try_dispatch_next_app_rec(net: &NetState, conn_idx: usize, target_rec_idx: us
             return false;
         }
     }
-    let mut free_slot = BUDDY_SLOTS;
-    let mut s = 0usize;
-    while s < BUDDY_SLOTS {
-        if bs.tx_slot_state[s] == BUDDY_SLOT_FREE {
-            // Confirm peer consumer acknowledged previous generation if any.
-            let prev_seq = bs.tx_slot_seq[s];
-            if prev_seq == 0 {
-                free_slot = s;
-                break;
-            }
-            let ack_addr = uws_mmu::BUDDY_RX_PUB_VMA
-                + BUDDY_PUB_IN_ACKS_OFF
-                + s * size_of::<BuddyAckPub>()
-                + BUDDY_ACK_FREE_SEQ_OFF;
-            let peer_ack = unsafe { buddy_atomic_load_acquire(ack_addr) };
-            if peer_ack >= prev_seq {
-                free_slot = s;
-                break;
-            }
-        }
-        s += 1;
-    }
+    let free_slot = buddy_find_free_slot(bs);
     if free_slot >= BUDDY_SLOTS {
         return false;
     }
@@ -906,25 +915,17 @@ fn try_dispatch_next_app_rec(net: &NetState, conn_idx: usize, target_rec_idx: us
     true
 }
 
-/// Find a free buddy slot `s in 0..BUDDY_SLOTS` whose peer `free_seq` acknowledges any prior use.
+/// Find a free requester-side buddy slot `s in 0..BUDDY_SLOTS`.
+/// Every transition back to `BUDDY_SLOT_FREE` occurs only after `done_seq == seq`
+/// was harvested, any CPU copy or `SG-2` Virtio DMA read of `BUDDY_RX_CT.ct_slots[s]`
+/// completed, and `buddy_release_free_seq(s, seq)` published `in_acks[s].free_seq`
+/// to the worker core.
 #[inline(never)]
 fn buddy_find_free_slot(bs: &BuddyRuntimeState) -> usize {
     let mut s = 0usize;
     while s < BUDDY_SLOTS {
         if bs.tx_slot_state[s] == BUDDY_SLOT_FREE {
-            let prev_seq = bs.tx_slot_seq[s];
-            if prev_seq == 0 {
-                return s;
-            }
-            let ack_addr = uws_mmu::BUDDY_RX_PUB_VMA
-                + BUDDY_PUB_IN_ACKS_OFF
-                + s * size_of::<BuddyAckPub>()
-                + BUDDY_ACK_FREE_SEQ_OFF;
-            // SAFETY: `s < BUDDY_SLOTS` inside `R-- | NX` `BUDDY_RX_PUB`.
-            let peer_ack = unsafe { buddy_atomic_load_acquire(ack_addr) };
-            if peer_ack >= prev_seq {
-                return s;
-            }
+            return s;
         }
         s += 1;
     }
@@ -1340,11 +1341,21 @@ fn try_emit_striped_app_record(nic: &mut VirtioNet, net: &mut NetState) -> bool 
         let hs = hint as usize;
         if bs.tx_slot_state[hs] == BUDDY_SLOT_READY
             && bs.tx_slot_kind[hs] == REQ_KIND_SEAL_APP_RECORD as u8
-            && bs.tx_slot_conn[hs] == conn_idx as u16
-            && bs.tx_slot_gen[hs] == cur_gen
-            && bs.tx_slot_rec_idx[hs] == meta_info.rec_idx as u32
         {
-            ready_slot = hs;
+            if bs.tx_slot_conn[hs] == conn_idx as u16
+                && bs.tx_slot_gen[hs] == cur_gen
+                && bs.tx_slot_rec_idx[hs] == meta_info.rec_idx as u32
+            {
+                ready_slot = hs;
+            } else if bs.tx_slot_conn[hs] != conn_idx as u16
+                || bs.tx_slot_gen[hs] != cur_gen
+                || bs.tx_slot_rec_idx[hs] < meta_info.rec_idx as u32
+            {
+                let seq = bs.tx_slot_seq[hs];
+                bs.tx_slot_state[hs] = BUDDY_SLOT_FREE;
+                bs.conn_next_hint[conn_idx] = BUDDY_NO_HINT;
+                buddy_release_free_seq(hs, seq);
+            }
         }
     }
     let is_ready = ready_slot < BUDDY_SLOTS;
@@ -2916,7 +2927,13 @@ fn poll_pod_vault_inbound_reqs(content: &Content<'static>, mac_packed: u64) -> u
         // SAFETY: `s < BUDDY_SLOTS` inside `R-- | NX` `BUDDY_RX_PUB`.
         let req_seq = unsafe { buddy_atomic_load_acquire(req_base + BUDDY_REQ_SEQ_OFF) };
         let last_seq = unsafe { (*addr_of_mut!(LIVE_BUDDY_STATE)).rx_last_req_seq[s] };
-        if req_seq != 0 && req_seq != last_seq {
+        let ack_addr = uws_mmu::BUDDY_RX_PUB_VMA
+            + BUDDY_PUB_IN_ACKS_OFF
+            + s * size_of::<BuddyAckPub>()
+            + BUDDY_ACK_FREE_SEQ_OFF;
+        // SAFETY: `s < BUDDY_SLOTS` inside `R-- | NX` `BUDDY_RX_PUB`.
+        let peer_free_seq = unsafe { buddy_atomic_load_acquire(ack_addr) };
+        if req_seq != 0 && req_seq != last_seq && (last_seq == 0 || peer_free_seq >= last_seq) {
             let (req_kind, hs_slot, ch_len, now_unix) = unsafe {
                 let p = req_base as *const BuddyReqPub;
                 (
@@ -3166,13 +3183,25 @@ fn buddy_dispatch_pending_vault_reqs(net: &NetState) {
     if !buddy_slabs_active() {
         return;
     }
+    // SAFETY: per-core private `.bss` `LIVE_BUDDY_STATE`.
+    let bs = unsafe { &mut *addr_of_mut!(LIVE_BUDDY_STATE) };
+    let mut hi_chk = 0usize;
+    while hi_chk < BUDDY_HS_SLOTS {
+        let s = bs.tx_hs_slot_owner[hi_chk] as usize;
+        if s < BUDDY_SLOTS {
+            let cidx = (bs.tx_slot_conn[s] as usize) & (TLS_POOL_SIZE - 1);
+            let cur_gen = buddy_sync_conn_gen(bs, net, cidx);
+            if cur_gen != bs.tx_slot_gen[s] && bs.conn_hs_pending[cidx] == s as u8 {
+                bs.conn_hs_pending[cidx] = BUDDY_NO_HINT;
+            }
+        }
+        hi_chk += 1;
+    }
     let lo = net.active_lo;
     let hi = net.active_hi;
     if lo == 0 && hi == 0 {
         return;
     }
-    // SAFETY: per-core private `.bss` `LIVE_BUDDY_STATE`.
-    let bs = unsafe { &mut *addr_of_mut!(LIVE_BUDDY_STATE) };
     let mut half = 0usize;
     while half < 2 {
         let mask = if half == 0 { lo } else { hi };
@@ -3414,6 +3443,8 @@ fn drain_rx_and_tx_frontend(
             }
             crate::arch::zeroize_bytes(&mut rx_buf[..frame_len]);
         }
+        buddy_install_ready_vault_resps(nic, net, content);
+        buddy_dispatch_pending_vault_reqs(net);
         for _ in 0..4usize {
             if !nic.ensure_free_tx_slots(MIN_TX_SLOTS_FOR_OP) {
                 break;

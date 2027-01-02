@@ -2110,6 +2110,7 @@ impl VirtioNet {
     ///
     /// # Safety
     /// Caller must own `slot` from `acquire_tx_slot()`, and `ready_slot < 16` must be `Ready`.
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub unsafe fn stage_buddy_ct_bytes_to_tx_slot(
         &mut self,
