@@ -66,7 +66,7 @@ pub(crate) fn verify_bootx64_machine_code_ct(
 
     impl<'a> CtHarness<'a> {
         fn new(pe: &'a PeSections, symbols: &'a [(u64, String)], verbose: bool) -> Self {
-            const TLS_SIMD_CAPS_VAL: &[u8] = &[0x07, 0, 0, 0, 0, 0, 0, 0];
+            const TLS_SIMD_CAPS_VAL: &[u8] = &[0x0f, 0, 0, 0, 0, 0, 0, 0];
             let (extra_pub_base, extra_pub): (u64, &'static [u8]) =
                 match uws_ct_contracts::steady_state::find_static_symbol_span(
                     symbols,
@@ -657,7 +657,7 @@ pub(crate) fn verify_bootx64_machine_code_ct(
         h.reset(encrypt_vma);
         let keys_ptr = h.alloc_ro(tk_size);
         h.write_arena_public_bytes(keys_ptr, tk_suite_off, &suite_id.to_le_bytes());
-        let pt_len = 64usize;
+        let pt_len = 135usize;
         let out_len = 2200usize;
         let pt_ptr = h.alloc_ro(pt_len);
         let out_ptr = h.alloc_rw(out_len);

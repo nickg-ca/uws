@@ -143,8 +143,8 @@ const RNG_CAP_RDSEED: u64 = 1 << 2;
 /// Cached CPUID SIMD/BMI2/ADX capability bits probed once at boot:
 /// - bit 0 (`SIMD_CAP_PROBED`): `init_cpu_simd_caps()` completed
 /// - bit 1 (`SIMD_CAP_BMI2_ADX`): `BMI2` (`CPUID.(7,0):EBX[8]`) && `ADX` (`CPUID.(7,0):EBX[19]`)
-/// - bit 2 (`SIMD_CAP_AESNI_PCLMUL`): `SSE2` + `OSFXSR` + `MXCSR=0x1F80` + `SSSE3` + `SSE4.1` + `AES` + `PCLMULQDQ`
-/// - bit 3 (`SIMD_CAP_AVX2`): `OSXSAVE` + `XCR0[2:1]=0b11` + `AVX` + `AVX2` + `SSSE3` + `SSE4.1`
+/// - bit 2 (`SIMD_CAP_AESNI_PCLMUL`): `SSE2` + `OSFXSR` + `MXCSR=0x1F80` + `OSXSAVE` + `XCR0==0x7` + `SSSE3` + `SSE4.1` + `AES` + `PCLMULQDQ`
+/// - bit 3 (`SIMD_CAP_AVX2`): `OSXSAVE` + `XCR0==0x7` + `AVX` + `AVX2` + `SSSE3` + `SSE4.1`
 /// - bit 4 (internal): `SSE2` + `OSFXSR` + `MXCSR=0x1F80` active (safe to execute `pxor xmm`)
 pub const SIMD_CAP_PROBED: u64 = 1 << 0;
 pub const SIMD_CAP_BMI2_ADX: u64 = 1 << 1;
@@ -154,9 +154,10 @@ const SIMD_CAP_SSE2_MXCSR: u64 = 1 << 4;
 
 static CPU_SIMD_CAPS: AtomicU64 = AtomicU64::new(0);
 
-/// Probe `CPUID` leaves 1 & 7(0) once at boot, enable `CR0.MP` (clearing `CR0.EM`),
+/// Probe `CPUID` leaves 1, 7(0), and 0x0D(0) once at boot, enable `CR0.MP` (clearing `CR0.EM`),
 /// `CR4.OSFXSR | CR4.OSXMMEXCPT`, `MXCSR = 0x1F80` (Intel MCDT constant-time safety),
-/// and `CR4.OSXSAVE` + `XCR0[2:1] = 0b11` when `XSAVE + AVX` are enumerated.
+/// and `CR4.OSXSAVE` + pinned `XCR0 = 0x7` (x87 + SSE + AVX YMM, clearing `XCR0[63:3]`) when
+/// `XSAVE + AVX + max_leaf >= 0x0D` and `CPUID.(0x0D,0):EAX[2:0] == 0b111`.
 #[inline(never)]
 pub fn init_cpu_simd_caps() -> u64 {
     let mut caps = SIMD_CAP_PROBED;
@@ -250,48 +251,63 @@ pub fn init_cpu_simd_caps() -> u64 {
         }
         caps |= SIMD_CAP_SSE2_MXCSR;
 
-        if has_ssse3 && has_sse41 && has_aes && has_pclmul {
-            caps |= SIMD_CAP_AESNI_PCLMUL;
-        }
-
-        if has_xsave && has_avx {
+        if has_xsave && has_avx && max_leaf >= 0x0d {
             let xcr0_ok: bool;
-            // SAFETY: ring 0 with `SSE2`, `XSAVE`, and `AVX` enumerated by `CPUID.01H`.
+            // SAFETY: ring 0 with `SSE2`, `XSAVE`, `AVX`, and `max_leaf >= 0x0D` enumerated by `CPUID`.
             unsafe {
                 let mut cr4: u64;
                 asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
                 cr4 |= 1u64 << 18; // CR4.OSXSAVE
                 asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
 
-                let mut lo: u32;
-                let mut hi: u32;
+                let eax_0d: u32;
                 asm!(
-                    "xgetbv",
-                    in("ecx") 0u32,
-                    out("eax") lo,
-                    out("edx") hi,
-                    options(nomem, nostack, preserves_flags)
-                );
-                lo |= 0b110u32; // XCR0[1] = SSE (XMM), XCR0[2] = AVX (YMM)
-                asm!(
-                    "xsetbv",
-                    in("ecx") 0u32,
-                    in("eax") lo,
-                    in("edx") hi,
-                    options(nomem, nostack, preserves_flags)
-                );
-                let check_lo: u32;
-                asm!(
-                    "xgetbv",
-                    in("ecx") 0u32,
-                    out("eax") check_lo,
+                    "mov {tmp}, rbx",
+                    "mov eax, 0x0d",
+                    "mov ecx, 0",
+                    "cpuid",
+                    "mov rbx, {tmp}",
+                    tmp = out(reg) _,
+                    out("eax") eax_0d,
+                    out("ecx") _,
                     out("edx") _,
                     options(nomem, nostack, preserves_flags)
                 );
-                xcr0_ok = (check_lo & 0b110u32) == 0b110u32;
+
+                if (eax_0d & 0b111u32) == 0b111u32 {
+                    // Explicitly pin XCR0 = 0x7 (x87 + SSE + AVX YMM), clearing XCR0[63:3]
+                    // (including AVX-512 opmask/ZMM bits XCR0[7:5]) so any accidental EVEX
+                    // instruction raises #UD in hardware too.
+                    asm!(
+                        "xsetbv",
+                        in("ecx") 0u32,
+                        in("eax") 0b111u32,
+                        in("edx") 0u32,
+                        options(nomem, nostack, preserves_flags)
+                    );
+                    let check_lo: u32;
+                    let check_hi: u32;
+                    asm!(
+                        "xgetbv",
+                        in("ecx") 0u32,
+                        out("eax") check_lo,
+                        out("edx") check_hi,
+                        options(nomem, nostack, preserves_flags)
+                    );
+                    xcr0_ok = check_lo == 0b111u32 && check_hi == 0u32;
+                } else {
+                    xcr0_ok = false;
+                }
             }
-            if xcr0_ok && has_avx2 && has_ssse3 && has_sse41 {
-                caps |= SIMD_CAP_AVX2;
+            if xcr0_ok {
+                // All `uws` AES-NI/PCLMUL kernels use VEX.128 encoding, which requires
+                // `CR4.OSXSAVE == 1` and `XCR0[2:1] == 0b11`.
+                if has_ssse3 && has_sse41 && has_aes && has_pclmul {
+                    caps |= SIMD_CAP_AESNI_PCLMUL;
+                }
+                if has_avx2 && has_ssse3 && has_sse41 {
+                    caps |= SIMD_CAP_AVX2;
+                }
             }
         }
     }

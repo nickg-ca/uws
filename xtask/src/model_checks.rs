@@ -6246,6 +6246,228 @@ fn build_simd_qemu_test_cases() -> Vec<SimdSemCase> {
         ));
     }
 
+    // 11b. Targeted corner cases closing 5 SIMD differential-test blind spots.
+    // (1) `vpmuludq` (L=1, 256-bit): unsigned 0xFFFF_FFFF^2, dirty odd dwords [63:32],
+    //     and high-register YMM8..15 with unaligned [r13 + 3] memory operand.
+    {
+        let pack_u32x8 = |v: [u32; 8]| -> [u8; 32] {
+            let mut out = [0u8; 32];
+            for (i, &w) in v.iter().enumerate() {
+                out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+        let a_bytes = pack_u32x8([
+            0xffff_ffff,
+            0xdead_beef,
+            0xffff_ffff,
+            0xffff_ffff,
+            0x8000_0000,
+            0xdead_beef,
+            0x7fff_ffff,
+            0xffff_ffff,
+        ]);
+        let b_bytes = pack_u32x8([
+            0xffff_ffff,
+            0xffff_ffff,
+            0x8000_0001,
+            0xdead_beef,
+            0xffff_ffff,
+            0xffff_ffff,
+            0x8000_0000,
+            0xdead_beef,
+        ]);
+        let mut cr = make_case(
+            "vpmuludq_l1_unsigned_dirty_odd_hi_rr".into(),
+            enc_vex3_rxb(1, 0, 1, 1, 0, 12, 1, 1, 0xf4, &[0xdd]),
+            None,
+            f_zero,
+        );
+        cr.ymm[12] = a_bytes;
+        cr.ymm[13] = b_bytes;
+        cases.push(cr);
+
+        let mut cm_off = make_case(
+            "vpmuludq_l1_unsigned_dirty_odd_ymm10_r13_off3".into(),
+            enc_vex3_rxb(1, 0, 1, 1, 0, 14, 1, 1, 0xf4, &[0x55, 0x00]),
+            Some((13, 3)),
+            f_cf,
+        );
+        cm_off.ymm[14] = a_bytes;
+        cm_off.scratch[3..35].copy_from_slice(&b_bytes);
+        cases.push(cm_off);
+
+        let mut cm_disp = make_case(
+            "vpmuludq_l1_unsigned_dirty_odd_ymm15_r13_disp3".into(),
+            enc_vex3_rxb(1, 0, 1, 1, 0, 9, 1, 1, 0xf4, &[0x7d, 0x03]),
+            Some((13, 0)),
+            f_of,
+        );
+        cm_disp.ymm[9] = b_bytes;
+        cm_disp.scratch[3..35].copy_from_slice(&a_bytes);
+        cases.push(cm_disp);
+    }
+
+    // (2) `vpaddq` (L=1, 256-bit): u64::MAX + 1 -> 0 and u64::MAX + u64::MAX verifying
+    //     zero carry bleed across qword (63->64) and 128-bit (127->128) lane boundaries.
+    {
+        let pack_u64x4 = |v: [u64; 4]| -> [u8; 32] {
+            let mut out = [0u8; 32];
+            for (i, &w) in v.iter().enumerate() {
+                out[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+        let vpaddq_vectors: &[(&str, [u64; 4], [u64; 4])] = &[
+            (
+                "carry_bleed_zero_adj",
+                [u64::MAX, 0, u64::MAX, 0],
+                [1, 0, 1, 0],
+            ),
+            (
+                "max_plus_max_and_one",
+                [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+                [1, u64::MAX, u64::MAX, 1],
+            ),
+            (
+                "all_max_plus_max",
+                [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+                [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+            ),
+        ];
+        for &(tag, a, b) in vpaddq_vectors {
+            let mut c = make_case(
+                format!("vpaddq_l1_{tag}_hi_rr"),
+                enc_vex3_rxb(1, 0, 1, 1, 0, 10, 1, 1, 0xd4, &[0xcb]),
+                None,
+                f_all,
+            );
+            c.ymm[10] = pack_u64x4(a);
+            c.ymm[11] = pack_u64x4(b);
+            cases.push(c);
+
+            let mut cm = make_case(
+                format!("vpaddq_l1_{tag}_r13_off3"),
+                enc_vex3_rxb(1, 0, 1, 1, 0, 13, 1, 1, 0xd4, &[0x65, 0x00]),
+                Some((13, 3)),
+                f_zero,
+            );
+            cm.ymm[13] = pack_u64x4(a);
+            cm.scratch[3..35].copy_from_slice(&pack_u64x4(b));
+            cases.push(cm);
+        }
+    }
+
+    // (3) `vpbroadcastd` / `vpbroadcastq` (L=1, 256-bit): high dst YMM8..15 (VEX.R=0)
+    //     from high base [r12/r13 + disp] (VEX.B=0, SIB and disp8) at unaligned offsets 1..=7.
+    for &(bn, bop) in &[("d", 0x58u8), ("q", 0x59u8)] {
+        for off in 1u8..=7 {
+            let dst = 8u8 + off; // YMM9..YMM15
+            cases.push(make_case(
+                format!("vpbroadcast{bn}_l1_ymm{dst}_r13_disp{off}"),
+                enc_vex3_rxb(1, 0, 1, 2, 0, 0, 1, 1, bop, &[0x45 | ((dst & 7) << 3), off]),
+                Some((13, 0)),
+                f_zero,
+            ));
+            let dst_sib = 8u8 + (7 - off); // YMM8..YMM14
+            cases.push(make_case(
+                format!("vpbroadcast{bn}_l1_ymm{dst_sib}_r12_sib_disp{off}"),
+                enc_vex3_rxb(
+                    1,
+                    0,
+                    1,
+                    2,
+                    0,
+                    0,
+                    1,
+                    1,
+                    bop,
+                    &[0x44 | ((dst_sib & 7) << 3), 0x24, off],
+                ),
+                Some((12, 0)),
+                f_cf,
+            ));
+        }
+    }
+
+    // (4) `vpsrlq` / `vpsllq` (L=1, 256-bit): high dst = vvvv in 8..=15 AND high src = rm in 8..=15
+    //     (VEX3, VEX.B=0) at exact Poly1305 shift counts {2, 12, 14, 26, 40, 52}.
+    {
+        let poly_shifts: &[u8] = &[2, 12, 14, 26, 40, 52];
+        let pat: [u8; 32] = [
+            0xff, 0xff, 0xff, 0x0f, 0xfc, 0xff, 0xff, 0x8f, 0x55, 0xaa, 0x33, 0xcc, 0x0f, 0xf0,
+            0xaa, 0x55, 0xff, 0x00, 0xff, 0x00, 0x81, 0x42, 0x24, 0x18, 0x01, 0x02, 0x04, 0x08,
+            0x10, 0x20, 0x40, 0x80,
+        ];
+        for &(name, ext) in &[("vpsrlq", 2u8), ("vpsllq", 6u8)] {
+            for (idx, &imm) in poly_shifts.iter().enumerate() {
+                let dst = 8u8 + (idx as u8); // 8..=13
+                let src = 15u8 - (idx as u8); // 15..=10
+                let modrm = 0xc0 | (ext << 3) | (src & 7);
+                let mut c = make_case(
+                    format!("{name}_l1_ymm{dst}_ymm{src}_imm{imm}"),
+                    enc_vex3_rxb(0, 0, 1, 1, 0, dst, 1, 1, 0x73, &[modrm, imm]),
+                    None,
+                    f_zero,
+                );
+                c.ymm[src as usize] = pat;
+                cases.push(c);
+            }
+            // Also exercise vvvv = 14, 15 and rm = 8, 9
+            for &(dst, src, imm) in &[(14u8, 8u8, 26u8), (15u8, 9u8, 40u8)] {
+                let modrm = 0xc0 | (ext << 3) | (src & 7);
+                let mut c = make_case(
+                    format!("{name}_l1_ymm{dst}_ymm{src}_imm{imm}"),
+                    enc_vex3_rxb(0, 0, 1, 1, 0, dst, 1, 1, 0x73, &[modrm, imm]),
+                    None,
+                    f_of,
+                );
+                c.ymm[src as usize] = [0xffu8; 32];
+                cases.push(c);
+            }
+        }
+    }
+
+    // (5) `vpclmulqdq` (L=0, 128-bit): all 4 selectors {0x00, 0x01, 0x10, 0x11} + non-canonical
+    //     ignored immediate bits {0x02, 0x21, 0xee} on XMM8..15 with MSB bit 63 = 1 operands.
+    {
+        let pack_u64x2 = |lo: u64, hi: u64| -> [u8; 16] {
+            let mut out = [0u8; 16];
+            out[0..8].copy_from_slice(&lo.to_le_bytes());
+            out[8..16].copy_from_slice(&hi.to_le_bytes());
+            out
+        };
+        let a128 = pack_u64x2(0x8000_0000_0000_0001, 0xffff_ffff_ffff_ffff);
+        let b128 = pack_u64x2(0x8000_0000_0000_0000, 0xc000_0000_0000_0003);
+        let imms: &[u8] = &[0x00, 0x01, 0x10, 0x11, 0x02, 0x21, 0xee];
+        for (idx, &imm) in imms.iter().enumerate() {
+            let dst = 8u8 + ((idx as u8) & 7);
+            let src1 = 8u8 + (((idx as u8) + 3) & 7);
+            let src2 = 8u8 + (((idx as u8) + 5) & 7);
+            let modrm_rr = 0xc0 | ((dst & 7) << 3) | (src2 & 7);
+            let mut cr = make_case(
+                format!("vpclmulqdq_hi_msb_rr_imm{imm:#x}"),
+                enc_vex3_rxb(1, 0, 1, 3, 0, src1, 0, 1, 0x44, &[modrm_rr, imm]),
+                None,
+                f_zero,
+            );
+            cr.ymm[src1 as usize][..16].copy_from_slice(&a128);
+            cr.ymm[src2 as usize][..16].copy_from_slice(&b128);
+            cases.push(cr);
+
+            let modrm_m = 0x45 | ((dst & 7) << 3);
+            let mut cm = make_case(
+                format!("vpclmulqdq_hi_msb_r13_off3_imm{imm:#x}"),
+                enc_vex3_rxb(1, 0, 1, 3, 0, src1, 0, 1, 0x44, &[modrm_m, 0x00, imm]),
+                Some((13, 3)),
+                f_cf,
+            );
+            cm.ymm[src1 as usize][..16].copy_from_slice(&a128);
+            cm.scratch[3..19].copy_from_slice(&b128);
+            cases.push(cm);
+        }
+    }
+
     // 12. Deterministic fuzz sweep across ALL registers (`0..16`)
     let mut fuzz_rng = SplitMix64(0x5349_4d44_4655_5a5a);
     let extra_ops: &[u8] = &[
