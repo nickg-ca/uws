@@ -15,7 +15,12 @@ fn buddy_zone_layouts_and_offsets() {
     assert_eq!(core::mem::size_of::<BuddyAckPub>(), 64);
     assert!(core::mem::size_of::<BuddyPubZone>() <= BUDDY_PUB_ZONE_MAX_BYTES);
     assert_eq!(core::mem::size_of::<BuddyAeadKeyIv>(), 64);
-    assert_eq!(core::mem::size_of::<BuddyHsSecrets>(), 320);
+    assert_eq!(core::mem::size_of::<BuddyHsSecrets>(), 384);
+    assert_eq!(
+        core::mem::size_of::<BuddyNstReqSecrets>(),
+        BUDDY_NST_SECRET_BYTES
+    );
+    assert_eq!(core::mem::size_of::<BuddySecZone>(), 2_304);
     assert!(core::mem::size_of::<BuddySecZone>() <= BUDDY_SEC_ZONE_MAX_BYTES);
     assert_eq!(core::mem::size_of::<BuddyCtZone>(), 64 * 4096);
     assert_eq!(BUDDY_PUB_OFFSET, 0x00000);
@@ -525,5 +530,274 @@ fn buddy_aead_nonce_equivalence_rewind_and_slot_reuse_diff_test() {
             .unwrap();
             assert_eq!(tcp_b.payload, &buddy_ct_b[..buddy_n_b]);
         }
+    });
+}
+
+#[test]
+fn pod_vault_end_to_end_hs_nst_origin_verify_and_resumption_no_vault() {
+    run_big_stack(|| {
+        let blob = encode(&[EncodeEntry {
+            path: b"/",
+            headers: b"Content-Type: text/plain\r\n",
+            identity: b"pod-vault-ok",
+            gzip: None,
+            br: None,
+        }])
+        .unwrap();
+        let content = Content::parse(&blob).unwrap();
+
+        let my_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let peer_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let my_ip = [10, 0, 2, 15];
+        let peer_ip = [10, 0, 2, 2];
+
+        let origin_tok = [0x41u8; 64]; // 64 'A's (valid visible ASCII token)
+        let stek = [0x7bu8; 32];
+        let mut vault_cfg =
+            TlsServerConfig::new_self_signed_p384([0x11u8; 48], [0x22u8; 32], [0x33u8; 32])
+                .with_origin_verify_token(Some(origin_tok))
+                .with_ticket_key(Some(stek))
+                .with_mlkem_encaps_m([0x55u8; 32]);
+        vault_cfg.set_x25519_priv_and_cache_pub(uws_tls::Secret::new([0x22u8; 32]));
+
+        // Frontend NetState NEVER receives `vault_cfg`!
+        let mut net = std::boxed::Box::new(NetState::zeroed());
+        net.reset_in_place(my_mac, 0x1234_5678);
+        net.phase = PHASE_BOUND;
+        net.ip = my_ip;
+        net.router = peer_ip;
+        net.router_mac = peer_mac;
+        net.router_mac_known = true;
+        net.set_allow_plaintext_http(false);
+
+        let mut tx = [0u8; 16352];
+        let mut rx = [0u8; 2048];
+        let client_port = 41000u16;
+        let client_isn = 1000u32;
+
+        // 1. TCP SYN -> stateless SYN-ACK via `handle_frame_https_no_vault`
+        let syn_n = write_tcp_ipv4_frame(
+            &mut rx,
+            &my_mac,
+            &peer_mac,
+            &peer_ip,
+            &my_ip,
+            1,
+            client_port,
+            HTTPS_PORT,
+            client_isn,
+            0,
+            TCP_SYN,
+            65535,
+            true,
+            &[],
+        );
+        let sa_n = net
+            .handle_frame_https_no_vault(&content, &rx[..syn_n], &mut tx)
+            .expect("SYN-ACK");
+        let sa_tcp = TcpSegment::parse(
+            Ipv4Packet::parse(EthFrame::parse(&tx[..sa_n]).unwrap().payload)
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        let server_iss = sa_tcp.seq;
+
+        // 2. ClientHello record (built via minimal TLS 1.3 X25519 ClientHello)
+        let client_priv = [0x66u8; 32];
+        let client_pub = uws_tls::x25519::x25519_basepoint(&client_priv);
+        let mut ch_rec = [0u8; 512];
+        let ch_len = {
+            let mut hs = [0u8; 256];
+            let mut p = 4usize;
+            hs[p] = 0x03;
+            hs[p + 1] = 0x03;
+            p += 2;
+            p += 32; // random
+            hs[p] = 0;
+            p += 1; // legacy_session_id
+            hs[p] = 0;
+            hs[p + 1] = 2;
+            hs[p + 2] = 0x13;
+            hs[p + 3] = 0x01; // TLS_AES_128_GCM_SHA256
+            p += 4;
+            hs[p] = 1;
+            hs[p + 1] = 0;
+            p += 2;
+            let exts_len_off = p;
+            p += 2;
+            // supported_versions (0x002b): 0x0304
+            hs[p..p + 7].copy_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
+            p += 7;
+            // signature_algorithms (0x000d): ecdsa_secp384r1_sha384 (0x0503)
+            hs[p..p + 8].copy_from_slice(&[0x00, 0x0d, 0x00, 0x04, 0x00, 0x02, 0x05, 0x03]);
+            p += 8;
+            // supported_groups (0x000a): x25519 (0x001d)
+            hs[p..p + 8].copy_from_slice(&[0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d]);
+            p += 8;
+            // key_share (0x0033): x25519 (32 B)
+            hs[p..p + 10]
+                .copy_from_slice(&[0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
+            p += 10;
+            hs[p..p + 32].copy_from_slice(&client_pub);
+            p += 32;
+            let exts_len = p - exts_len_off - 2;
+            hs[exts_len_off] = (exts_len >> 8) as u8;
+            hs[exts_len_off + 1] = exts_len as u8;
+            let body_len = p - 4;
+            hs[0] = 0x01;
+            hs[1] = 0;
+            hs[2] = (body_len >> 8) as u8;
+            hs[3] = body_len as u8;
+            ch_rec[0] = 0x16;
+            ch_rec[1] = 0x03;
+            ch_rec[2] = 0x01;
+            ch_rec[3] = (p >> 8) as u8;
+            ch_rec[4] = p as u8;
+            ch_rec[5..5 + p].copy_from_slice(&hs[..p]);
+            5 + p
+        };
+
+        // Send completing ACK carrying ClientHello -> buffered by Frontend (NO local handshake!)
+        let ch_pkt_n = write_tcp_ipv4_frame(
+            &mut rx,
+            &my_mac,
+            &peer_mac,
+            &peer_ip,
+            &my_ip,
+            2,
+            client_port,
+            HTTPS_PORT,
+            client_isn + 1,
+            server_iss + 1,
+            TCP_ACK | TCP_PSH,
+            65535,
+            false,
+            &ch_rec[..ch_len],
+        );
+        let _ = net.handle_frame_https_no_vault(&content, &rx[..ch_pkt_n], &mut tx);
+        let slot = net
+            .find_matching_tls_slot(&peer_ip, client_port, HTTPS_PORT)
+            .expect("slot allocated");
+        assert_eq!(net.tls[slot].tls_stage, TLS_STAGE_WAIT_CLIENT_HELLO);
+        assert_eq!(
+            net.peek_slot_pending_vault_req(slot),
+            (REQ_KIND_TLS13_HS, ch_len)
+        );
+
+        // 3. Dispatch `REQ_KIND_TLS13_HS` to Vault Core -> install result on Frontend (NO `vault_cfg`)
+        let mut ch_wire = [0u8; BUDDY_CH_WIRE_CAP];
+        assert!(net.stage_slot_vault_ch_req(slot, ch_len, &mut ch_wire));
+        let mut ch_padded = [0u8; 4352];
+        ch_padded[..ch_len].copy_from_slice(&ch_wire[..ch_len]);
+        let mut flight_buf = [0u8; TLS_HS_CAP];
+        let mut hs_sec = BuddyHsSecrets::zeroed();
+        let mut hs_res = BuddyHsResult::zeroed();
+        assert!(buddy_process_tls13_client_hello(
+            &vault_cfg,
+            &ch_padded,
+            ch_len,
+            0,
+            &mut flight_buf,
+            &mut hs_sec,
+            &mut hs_res,
+        ));
+        assert_eq!(hs_res.has_origin_verify, 1);
+        assert_eq!(hs_sec.origin_verify_token, origin_tok);
+        assert!(net.install_buddy_hs_result_no_vault(
+            slot,
+            ch_len,
+            hs_res.out_len,
+            &flight_buf[..hs_res.out_len],
+            hs_res.cipher_suite,
+            hs_res.transcript_buf_len as usize,
+            hs_res.transcript_total_bytes,
+            hs_res.resumed != 0,
+            hs_res.has_origin_verify != 0,
+            &hs_sec,
+        ));
+        assert_eq!(net.tls[slot].tls_stage, TLS_STAGE_WAIT_CLIENT_FINISHED);
+        assert!(net.tls[slot].has_origin_verify_token);
+        assert_eq!(net.tls[slot].origin_verify_token_buf, origin_tok);
+
+        // Drain server flight
+        while net.poll_tcp_tx(&content, &mut tx).is_some() {}
+        let srv_flight_len = hs_res.out_len as u32;
+
+        // 4. Send ClientFinished + pipelined encrypted HTTP GET with valid `X-Origin-Verify`!
+        let mut c_fin_rec = [0u8; 64];
+        let c_fin_n = net.tls[slot]
+            .keys
+            .seal_client_finished_for_selftest(&mut c_fin_rec);
+        let mut http_req = std::vec::Vec::new();
+        http_req.extend_from_slice(b"GET / HTTP/1.1\r\nHost: uws.test\r\nX-Origin-Verify: ");
+        http_req.extend_from_slice(&origin_tok);
+        http_req.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+        let mut app_rec = [0u8; 512];
+        let app_n = net.tls[slot]
+            .keys
+            .seal_client_app_for_selftest(0, &http_req, &mut app_rec);
+        let mut combined = std::vec::Vec::new();
+        combined.extend_from_slice(&c_fin_rec[..c_fin_n]);
+        combined.extend_from_slice(&app_rec[..app_n]);
+
+        let fin_pkt_n = write_tcp_ipv4_frame(
+            &mut rx,
+            &my_mac,
+            &peer_mac,
+            &peer_ip,
+            &my_ip,
+            3,
+            client_port,
+            HTTPS_PORT,
+            client_isn + 1 + ch_len as u32,
+            server_iss + 1 + srv_flight_len,
+            TCP_ACK | TCP_PSH,
+            65535,
+            false,
+            &combined,
+        );
+        let _ = net.handle_frame_https_no_vault(&content, &rx[..fin_pkt_n], &mut tx);
+        assert_eq!(net.tls[slot].tls_stage, TLS_STAGE_WAIT_CLIENT_FINISHED);
+        assert_eq!(
+            net.peek_slot_pending_vault_req(slot),
+            (REQ_KIND_SEAL_NST, c_fin_n)
+        );
+
+        // 5. Dispatch `REQ_KIND_SEAL_NST` to Vault Core -> returns 117 B NewSessionTicket!
+        let mut nst_req = BuddyReqPub::zeroed();
+        let mut nst_wire = [0u8; BUDDY_CH_WIRE_CAP];
+        let mut nst_sec = BuddyNstReqSecrets::zeroed();
+        assert!(net.stage_slot_vault_nst_req(
+            slot,
+            c_fin_n,
+            1,
+            0,
+            &mut nst_req,
+            &mut nst_wire,
+            &mut nst_sec,
+        ));
+        let mut nst_out = [0u8; 128];
+        let nst_len = buddy_verify_client_finished_and_seal_nst(
+            &vault_cfg,
+            &nst_wire[..nst_req.ch_len as usize],
+            nst_req.cipher_suite,
+            nst_req.max_pt as usize,
+            nst_req.record_seq,
+            nst_req.pt_off != 0,
+            nst_req.now_unix as u32,
+            &nst_sec,
+            &mut nst_out,
+        )
+        .expect("Vault Core verifies ClientFinished and seals NST");
+        assert_eq!(nst_len, 117);
+
+        // 6. Install NST result on Frontend -> transitions to APP_DATA and immediately plans pipelined HTTP 200!
+        let nst_arr: [u8; 117] = nst_out[..117].try_into().unwrap();
+        assert!(net.install_buddy_nst_result(slot, &content, c_fin_n, true, true, &nst_arr));
+        assert_eq!(net.tls[slot].tls_stage, TLS_STAGE_APP_DATA);
+        assert!(net.tls[slot].resp_ready);
+        assert_eq!(net.tls[slot].resp_status, 200);
+        assert_eq!(net.https_requests_served, 1);
     });
 }

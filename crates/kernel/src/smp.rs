@@ -17,8 +17,15 @@ use uws_mmu::{
     BUDDY_SLAB_PAGES, BuddyPodConfig, CORE0_CTRL_READ_BASE, CORE0_CTRL_WRITE_BASE, MAX_PE_SECTIONS,
     MAX_SMP_CORES, MMIO_NOTIFY_BASE, PAGE_SIZE, PTE_ACCESSED, PTE_DIRTY, PTE_NX, PTE_PCD,
     PTE_PRESENT, PTE_PWT, PTE_WRITABLE, PageTableArena, PhysRange, SingleWriterRange,
-    build_ap_page_tables, verify_buddy_pods_isolated_exec, verify_smp_arenas_isolated_exec,
+    build_ap_page_tables,
 };
+#[cfg(feature = "pod-vault")]
+use uws_mmu::{
+    MAX_POD_VAULT_UNMAPPED_RANGES, MMIO_ISR_BASE, PodVaultConfig, VmaRange, unmap_vma_range,
+    verify_pod_vault_isolated_exec,
+};
+#[cfg(not(feature = "pod-vault"))]
+use uws_mmu::{verify_buddy_pods_isolated_exec, verify_smp_arenas_isolated_exec};
 use uws_net::{VIRTIO_QUEUE_MEM_BYTES, VIRTIO_RX_POOL_BYTES, VIRTIO_TX_POOL_BYTES};
 
 use crate::acpi::{BootSeedPage, Core0CtrlPage, PreEbsAcpiInfo};
@@ -481,22 +488,42 @@ extern "sysv64" fn ap_rust_init(core_id: u64) -> ! {
 
     // 3. Initialize AP's own Local APIC + 1000 Hz periodic timer using BSP's calibrated count.
     // SAFETY: `BOOT_SEED_BASE` is mapped `R-- | NX` in every AP's `CR3`.
-    let ticks_per_ms = unsafe {
+    let (ticks_per_ms, nic_mac) = unsafe {
         let seed = &*(BOOT_SEED_BASE as *const BootSeedPage);
-        read_volatile(&raw const seed.lapic_ticks_per_ms)
+        (
+            read_volatile(&raw const seed.lapic_ticks_per_ms),
+            read_volatile(&raw const seed.nic_mac),
+        )
     };
     arch::init_ap_lapic_timer(ticks_per_ms);
 
-    // 4. Reseed AP's private `LIVE_DRBG` from hardware `RDRAND`/`RDSEED` + rotate AP's private
-    //    ephemeral TLS 1.3 X25519/ML-KEM/server_random secrets.
-    // SAFETY: AP owns private `.bss` frames for `LIVE_NIC`, `LIVE_DRBG`, `LIVE_TLS_CFG`, `LIVE_NET`.
+    // 4. Reseed AP's private `LIVE_DRBG` from hardware `RDRAND`/`RDSEED` + role-specific setup.
+    #[cfg(not(feature = "pod-vault"))]
     unsafe {
+        let _ = nic_mac;
         crate::serve::set_buddy_slabs_active(true);
         let nic = (*addr_of_mut!(crate::LIVE_NIC)).0.assume_init_mut();
         let mac = nic.mac;
         crate::serve::reseed_ap_drbg_and_ephemerals(core_id, &mac);
         // 5. Populate AP's hardware RX ring if this AP owns a live Virtio-MQ queue pair.
         nic.populate_ap_rx_ring();
+    }
+    #[cfg(feature = "pod-vault")]
+    {
+        crate::serve::set_buddy_slabs_active(true);
+        if core_id.is_multiple_of(2) {
+            // Frontend AP `2p`: `LIVE_TLS_CFG + 0x2000` is UNMAPPED! Reseed DRBG only + RX ring.
+            crate::serve::reseed_ap_drbg_only(core_id, &nic_mac);
+            // SAFETY: Frontend AP `2p` has private `LIVE_NIC` & DMA rings mapped `RW- | NX`.
+            unsafe {
+                let nic = (*addr_of_mut!(crate::LIVE_NIC)).0.assume_init_mut();
+                nic.populate_ap_rx_ring();
+            }
+        } else {
+            // Vault AP `2p + 1`: NIC/MMIO/`LIVE_NET` are UNMAPPED! Reseed DRBG + ephemerals using
+            // public `nic_mac` from `BOOT_SEED_BASE` (`R-- | NX`).
+            crate::serve::reseed_ap_drbg_and_ephemerals(core_id, &nic_mac);
+        }
     }
 
     // 6. Ack Core 0 via AP's own isolated `CORE0_CTRL_WRITE_BASE` (`ap_dummy_ctrl_write_pa[c]`).
@@ -518,21 +545,31 @@ extern "sysv64" fn ap_rust_init(core_id: u64) -> ! {
     }
 
     // 8. Reload AP's own `CR3` (`mov rax, cr3; mov cr3, rax`) to flush `< 1 MiB` trampoline TLB
-    //    entries so `[0, 1 MiB)` is 100% unmapped before entering M2-certified `serve_loop`!
+    //    entries so `[0, 1 MiB)` is 100% unmapped before entering M2-certified steady state!
     arch::reload_cr3();
 
-    // 9. Enter M2-certified `uws_ap_enter_serve_loop -> serve_loop`.
-    // SAFETY: AP's `CR3[c]` passed `verify_smp_arenas_isolated_exec`, `LIVE_NIC` / `LIVE_CONTENT` /
-    // `LIVE_NET` / `LIVE_TLS_CFG` / `LIVE_DRBG` are initialized in AP's private `.bss`.
-    unsafe { crate::uws_ap_enter_serve_loop() }
+    // 9. Enter M2-certified steady-state entry trampoline.
+    #[cfg(not(feature = "pod-vault"))]
+    unsafe {
+        crate::uws_ap_enter_serve_loop()
+    }
+    #[cfg(feature = "pod-vault")]
+    unsafe {
+        if core_id.is_multiple_of(2) {
+            crate::uws_ap_enter_frontend_serve_loop()
+        } else {
+            crate::uws_ap_enter_pod_vault_loop()
+        }
+    }
 }
 
-/// Publish public buddy pod topology (`num_cores`, `num_pods`, `slab_phys`) into `BootSeedPage`
-/// and lock `BOOT_SEED_BASE` strictly `R-- | NX` before SIPI or `ARENA` lock-down.
+/// Publish public buddy pod topology (`num_cores`, `num_pods`, `slab_phys`, `nic_mac`) into
+/// `BootSeedPage` and lock `BOOT_SEED_BASE` strictly `R-- | NX` before SIPI or `ARENA` lock-down.
 fn finalize_and_lock_boot_seed(
     seed_rw_mapped: bool,
     online_cores: usize,
     slab_phys: &[u64; MAX_SMP_CORES],
+    nic_mac: [u8; 6],
 ) {
     if !seed_rw_mapped {
         return;
@@ -548,6 +585,8 @@ fn finalize_and_lock_boot_seed(
             *dst = src;
         }
         seed.slab_phys = copy;
+        seed.nic_mac = nic_mac;
+        seed._pad_mac = [0u8; 2];
     }
     assert!(
         mmu::lock_fixed_vma_page_ro(BOOT_SEED_BASE),
@@ -559,6 +598,7 @@ fn finalize_and_lock_boot_seed(
 /// and `mmio_ranges` and invoke Verus-verified `verify_buddy_pods_isolated_exec` (or
 /// `verify_smp_arenas_isolated_exec` if buddy slabs were unavailable) across all `arenas[0..num_online_cores]`.
 /// Fails closed (scrubs secrets + halts/reboots) if verification fails!
+#[allow(clippy::too_many_arguments)]
 fn verify_and_assert_smp_isolation(
     num_online_cores: usize,
     ap_arena_audit_base: u64,
@@ -567,6 +607,7 @@ fn verify_and_assert_smp_isolation(
     lapic_mapped: bool,
     extra_mmio_pages: &[u64],
     buddy_cfg: Option<&BuddyPodConfig>,
+    #[cfg(feature = "pod-vault")] pod_vault_cfg: Option<&PodVaultConfig>,
 ) -> (usize, usize) {
     let mut shared_ro = [PhysRange {
         start_phys: 0,
@@ -689,6 +730,20 @@ fn verify_and_assert_smp_isolation(
         *slot = ap_ref;
     }
 
+    #[cfg(feature = "pod-vault")]
+    let ok = if let (Some(cfg), Some(pv)) = (buddy_cfg, pod_vault_cfg) {
+        verify_pod_vault_isolated_exec(
+            &arena_refs[..num_online_cores],
+            cfg,
+            pv,
+            &shared_ro[..ro_len],
+            &sw[..sw_len],
+            &mmio[..mmio_len],
+        )
+    } else {
+        false
+    };
+    #[cfg(not(feature = "pod-vault"))]
     let ok = if let Some(cfg) = buddy_cfg {
         verify_buddy_pods_isolated_exec(
             &arena_refs[..num_online_cores],
@@ -707,7 +762,7 @@ fn verify_and_assert_smp_isolation(
     };
     if !ok {
         println!(
-            "uws: FATAL: verify_buddy_pods_isolated_exec REJECTED SMP page tables (cores=",
+            "uws: FATAL: SMP/pod-vault hardware-MMU isolation verifier REJECTED page tables (cores=",
             num_online_cores, "); scrubbing secrets and halting"
         );
         crate::scrub_live_secrets();
@@ -716,8 +771,19 @@ fn verify_and_assert_smp_isolation(
     (core0_pool_used, max_pool_used)
 }
 
+#[cfg(feature = "pod-vault")]
+fn fatal_pod_vault_requires_smp(reason: &str) -> ! {
+    println!(
+        "uws: FATAL: --features pod-vault requires >= 2 cores (num_pods >= 1): ",
+        reason
+    );
+    crate::scrub_live_secrets();
+    arch::fatal_reboot_or_halt()
+}
+
 /// Lock Core 0's `ARENA` read-only, map Core 0's standalone buddy TX + dummy RX slabs, lock
 /// `BOOT_SEED_BASE` `R--`, and run `verify_buddy_pods_isolated_exec` in single-core mode (`1` core).
+#[cfg(not(feature = "pod-vault"))]
 fn lock_down_single_core(
     nic: &VirtioNet,
     boot_mmu: &mmu::BootMmuInfo,
@@ -745,7 +811,7 @@ fn lock_down_single_core(
             standalone_rx_dummy_pa: rx_dummy_pa,
         });
     }
-    finalize_and_lock_boot_seed(seed_rw_mapped, 1, &slab_phys);
+    finalize_and_lock_boot_seed(seed_rw_mapped, 1, &slab_phys, nic.mac);
     assert!(
         mmu::unmap_boot_mmio_ranges(),
         "failed to unmap boot MMIO ranges"
@@ -821,30 +887,40 @@ pub fn bring_up_aps(
 
     // Single-core fast path (or fallback when LAPIC / ACPI control pages are unavailable).
     if madt_cores <= 1 || !lapic_mapped || !arch::lapic_is_active() || !acpi_info.pages_ok {
-        alloc.exclude_below_1mib();
-        lock_down_single_core(
-            nic,
-            &boot_mmu,
-            &acpi_info,
-            lapic_mapped,
-            seed_rw_mapped,
-            &mut alloc,
-        );
-        return;
+        #[cfg(feature = "pod-vault")]
+        fatal_pod_vault_requires_smp("madt_cores < 2 or LAPIC/ACPI unavailable");
+        #[cfg(not(feature = "pod-vault"))]
+        {
+            alloc.exclude_below_1mib();
+            lock_down_single_core(
+                nic,
+                &boot_mmu,
+                &acpi_info,
+                lapic_mapped,
+                seed_rw_mapped,
+                &mut alloc,
+            );
+            return;
+        }
     }
 
     let Some(trampoline_pa) = alloc.alloc_low_trampoline_frame() else {
-        println!("uws: SMP: no low < 1 MiB trampoline frame available; falling back to 1 core");
-        alloc.exclude_below_1mib();
-        lock_down_single_core(
-            nic,
-            &boot_mmu,
-            &acpi_info,
-            lapic_mapped,
-            seed_rw_mapped,
-            &mut alloc,
-        );
-        return;
+        #[cfg(feature = "pod-vault")]
+        fatal_pod_vault_requires_smp("no < 1 MiB SIPI trampoline frame");
+        #[cfg(not(feature = "pod-vault"))]
+        {
+            println!("uws: SMP: no low < 1 MiB trampoline frame available; falling back to 1 core");
+            alloc.exclude_below_1mib();
+            lock_down_single_core(
+                nic,
+                &boot_mmu,
+                &acpi_info,
+                lapic_mapped,
+                seed_rw_mapped,
+                &mut alloc,
+            );
+            return;
+        }
     };
     alloc.exclude_below_1mib();
 
@@ -906,19 +982,24 @@ pub fn bring_up_aps(
         + buf_tx_pages
         + sg_hdrs_pages;
     if total_remaps_per_ap > MAX_AP_REMAPS {
-        println!(
-            "uws: SMP: per-AP writable page count ",
-            total_remaps_per_ap, " exceeds MAX_AP_REMAPS; falling back to 1 core"
-        );
-        lock_down_single_core(
-            nic,
-            &boot_mmu,
-            &acpi_info,
-            lapic_mapped,
-            seed_rw_mapped,
-            &mut alloc,
-        );
-        return;
+        #[cfg(feature = "pod-vault")]
+        fatal_pod_vault_requires_smp("per-AP writable page count exceeds MAX_AP_REMAPS");
+        #[cfg(not(feature = "pod-vault"))]
+        {
+            println!(
+                "uws: SMP: per-AP writable page count ",
+                total_remaps_per_ap, " exceeds MAX_AP_REMAPS; falling back to 1 core"
+            );
+            lock_down_single_core(
+                nic,
+                &boot_mmu,
+                &acpi_info,
+                lapic_mapped,
+                seed_rw_mapped,
+                &mut alloc,
+            );
+            return;
+        }
     }
 
     // Reserve Core 0's TX slab + possible odd standalone RX dummy slab before sizing APs.
@@ -926,22 +1007,33 @@ pub fn bring_up_aps(
     let pages_per_ap = total_remaps_per_ap + ARENA_PAGES + BUDDY_SLAB_PAGES + 4; // + dummy_ctrl + dummy_notify slack
     let free_pages = alloc.free_pages_below_4g();
     let max_aps_by_ram = free_pages.saturating_sub(buddy_reserve_pages) / pages_per_ap;
+    #[cfg(not(feature = "pod-vault"))]
     let target_cores = madt_cores.min(1 + max_aps_by_ram);
+    #[cfg(feature = "pod-vault")]
+    let target_cores = madt_cores.min(1 + max_aps_by_ram) & !1usize;
+    #[cfg(not(feature = "pod-vault"))]
     let active_pairs = active_pairs_target.min(target_cores);
+    #[cfg(feature = "pod-vault")]
+    let active_pairs = active_pairs_target.min(target_cores / 2).max(1);
     if target_cores <= 1 {
-        println!(
-            "uws: SMP: insufficient <4G RAM (",
-            free_pages, " pages < ", pages_per_ap, " needed per AP); falling back to 1 core"
-        );
-        lock_down_single_core(
-            nic,
-            &boot_mmu,
-            &acpi_info,
-            lapic_mapped,
-            seed_rw_mapped,
-            &mut alloc,
-        );
-        return;
+        #[cfg(feature = "pod-vault")]
+        fatal_pod_vault_requires_smp("insufficient <4G RAM for >= 2 cores (1 pod)");
+        #[cfg(not(feature = "pod-vault"))]
+        {
+            println!(
+                "uws: SMP: insufficient <4G RAM (",
+                free_pages, " pages < ", pages_per_ap, " needed per AP); falling back to 1 core"
+            );
+            lock_down_single_core(
+                nic,
+                &boot_mmu,
+                &acpi_info,
+                lapic_mapped,
+                seed_rw_mapped,
+                &mut alloc,
+            );
+            return;
+        }
     }
 
     // Pre-carve contiguous `< 4 GiB` 70-page (`280 KiB`) zeroed `slab_phys[0..target_cores]`
@@ -972,16 +1064,21 @@ pub fn bring_up_aps(
         0
     };
     if !slabs_ok {
-        println!("uws: SMP: failed to allocate 280 KiB buddy slabs; falling back to 1 core");
-        lock_down_single_core(
-            nic,
-            &boot_mmu,
-            &acpi_info,
-            lapic_mapped,
-            seed_rw_mapped,
-            &mut alloc,
-        );
-        return;
+        #[cfg(feature = "pod-vault")]
+        fatal_pod_vault_requires_smp("failed to allocate 280 KiB buddy slabs");
+        #[cfg(not(feature = "pod-vault"))]
+        {
+            println!("uws: SMP: failed to allocate 280 KiB buddy slabs; falling back to 1 core");
+            lock_down_single_core(
+                nic,
+                &boot_mmu,
+                &acpi_info,
+                lapic_mapped,
+                seed_rw_mapped,
+                &mut alloc,
+            );
+            return;
+        }
     }
 
     // Write the 16 -> 32 -> 64-bit SIPI trampoline into `trampoline_pa`.
@@ -992,16 +1089,21 @@ pub fn bring_up_aps(
         mmu::kernel_stack_top() as u64,
         ap_rust_init as *const () as u64,
     ) {
-        println!("uws: SMP: failed to write SIPI trampoline; falling back to 1 core");
-        lock_down_single_core(
-            nic,
-            &boot_mmu,
-            &acpi_info,
-            lapic_mapped,
-            seed_rw_mapped,
-            &mut alloc,
-        );
-        return;
+        #[cfg(feature = "pod-vault")]
+        fatal_pod_vault_requires_smp("failed to write SIPI trampoline");
+        #[cfg(not(feature = "pod-vault"))]
+        {
+            println!("uws: SMP: failed to write SIPI trampoline; falling back to 1 core");
+            lock_down_single_core(
+                nic,
+                &boot_mmu,
+                &acpi_info,
+                lapic_mapped,
+                seed_rw_mapped,
+                &mut alloc,
+            );
+            return;
+        }
     }
 
     let mut ap_arena_pas = [0u64; MAX_SMP_CORES];
@@ -1019,31 +1121,56 @@ pub fn bring_up_aps(
     let rw_uc_flags =
         PTE_PRESENT | PTE_WRITABLE | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_DIRTY | PTE_NX;
 
-    let live_net_core_id_va = unsafe { addr_of!(crate::serve::LIVE_NET.core_id) as u64 };
+    let live_net_core_id_va = unsafe { addr_of!(crate::serve::LIVE_NET.inner.core_id) as u64 };
     let live_drbg_va = addr_of!(crate::serve::LIVE_DRBG) as u64;
     let live_nic_va = addr_of!(crate::LIVE_NIC) as u64;
+    #[cfg(feature = "pod-vault")]
+    let vault_page_va = crate::serve::live_tls_cfg_vault_page_vma();
+    #[cfg(feature = "pod-vault")]
+    let (live_net_va, live_net_pages) = crate::serve::live_net_vma_and_pages();
+    #[cfg(feature = "pod-vault")]
+    let live_net_end = live_net_va + (live_net_pages * PAGE_SIZE) as u64;
+    #[cfg(feature = "pod-vault")]
+    let pod_role_va = crate::serve::pod_vault_scrub_role_vma();
 
     let mut built_cores = 1usize;
     let mut active_pairs_configured = 1usize;
 
     for c in 1..target_cores {
         let apic_id = acpi_info.topology.apic_ids[c];
+        #[cfg(feature = "pod-vault")]
+        let is_vault_ap = (c % 2) == 1;
+        #[cfg(not(feature = "pod-vault"))]
+        let is_vault_ap = false;
 
-        // 1. Allocate contiguous `< 4 GiB` DMA spans + AP `PageTableArena` + dummy ctrl page.
-        let Some(ap_rxq_pa) = alloc.alloc_contiguous_below_4g(rxq_pages) else {
-            break;
-        };
-        let Some(ap_txq_pa) = alloc.alloc_contiguous_below_4g(txq_pages) else {
-            break;
-        };
-        let Some(ap_buf_rx_pa) = alloc.alloc_contiguous_below_4g(buf_rx_pages) else {
-            break;
-        };
-        let Some(ap_buf_tx_pa) = alloc.alloc_contiguous_below_4g(buf_tx_pages) else {
-            break;
-        };
-        let Some(ap_sg_hdrs_pa) = alloc.alloc_contiguous_below_4g(sg_hdrs_pages) else {
-            break;
+        // 1. Allocate contiguous `< 4 GiB` DMA spans (Frontend APs only) + AP `PageTableArena` + dummy ctrl page.
+        let (ap_rxq_pa, ap_txq_pa, ap_buf_rx_pa, ap_buf_tx_pa, ap_sg_hdrs_pa) = if !is_vault_ap {
+            let Some(rxq) = alloc.alloc_contiguous_below_4g(rxq_pages) else {
+                break;
+            };
+            let Some(txq) = alloc.alloc_contiguous_below_4g(txq_pages) else {
+                break;
+            };
+            let Some(brx) = alloc.alloc_contiguous_below_4g(buf_rx_pages) else {
+                break;
+            };
+            let Some(btx) = alloc.alloc_contiguous_below_4g(buf_tx_pages) else {
+                break;
+            };
+            let Some(sgh) = alloc.alloc_contiguous_below_4g(sg_hdrs_pages) else {
+                break;
+            };
+            if !zero_phys_pages_via_scratch(rxq, rxq_pages)
+                || !zero_phys_pages_via_scratch(txq, txq_pages)
+                || !zero_phys_pages_via_scratch(brx, buf_rx_pages)
+                || !zero_phys_pages_via_scratch(btx, buf_tx_pages)
+                || !zero_phys_pages_via_scratch(sgh, sg_hdrs_pages)
+            {
+                break;
+            }
+            (rxq, txq, brx, btx, sgh)
+        } else {
+            (0, 0, 0, 0, 0)
         };
         let Some(ap_arena_pa) = alloc.alloc_contiguous_below_4g(ARENA_PAGES) else {
             break;
@@ -1051,19 +1178,16 @@ pub fn bring_up_aps(
         let Some(ap_dummy_ctrl_pa) = alloc.alloc_contiguous_below_4g(1) else {
             break;
         };
-        if !zero_phys_pages_via_scratch(ap_rxq_pa, rxq_pages)
-            || !zero_phys_pages_via_scratch(ap_txq_pa, txq_pages)
-            || !zero_phys_pages_via_scratch(ap_buf_rx_pa, buf_rx_pages)
-            || !zero_phys_pages_via_scratch(ap_buf_tx_pa, buf_tx_pages)
-            || !zero_phys_pages_via_scratch(ap_sg_hdrs_pa, sg_hdrs_pages)
-            || !zero_phys_pages_via_scratch(ap_arena_pa, ARENA_PAGES)
+        if !zero_phys_pages_via_scratch(ap_arena_pa, ARENA_PAGES)
             || !zero_phys_pages_via_scratch(ap_dummy_ctrl_pa, 1)
         {
             break;
         }
 
         // 2. Build `remaps` for all writable `.data` + `.bss` + stacks (skipping `ARENA`,
-        //    `MMAP_BUF`, and the 3 stack guard pages).
+        //    `MMAP_BUF`, the 3 stack guard pages, and under `--features pod-vault`:
+        //    - Frontend AP `2p`: skip `LIVE_TLS_CFG + 0x2000` (`LongTermKeyVault`)!
+        //    - Vault AP `2p + 1`: skip `LIVE_NET`, `BUFFERS`, `{RX,TX}_QUEUE_MEM`, `SG_TX_HDRS`!).
         let mut rlen = 0usize;
         let mut alloc_ok = true;
         for s_idx in 0..boot_mmu.num_sections {
@@ -1075,12 +1199,29 @@ pub fn bring_up_aps(
             let sec_end = sec_start + (sec.len.div_ceil(PAGE_SIZE) * PAGE_SIZE) as u64;
             let mut va = sec_start;
             while va < sec_end {
-                if (va >= arena_va && va < arena_end)
+                #[allow(unused_mut)]
+                let mut skip_va = (va >= arena_va && va < arena_end)
                     || (va >= mmap_va && va < mmap_end)
                     || va == boot_mmu.layout.k_guard as u64
                     || va == boot_mmu.layout.k_top_guard as u64
-                    || va == boot_mmu.layout.df_guard as u64
+                    || va == boot_mmu.layout.df_guard as u64;
+                #[cfg(feature = "pod-vault")]
                 {
+                    if !is_vault_ap && va == vault_page_va {
+                        skip_va = true;
+                    }
+                    if is_vault_ap
+                        && ((va >= live_net_va && va < live_net_end)
+                            || (va >= rxq_va && va < rxq_end)
+                            || (va >= txq_va && va < txq_end)
+                            || (va >= buf_rx_va && va < buf_rx_end)
+                            || (va >= buf_tx_va && va < buf_tx_end)
+                            || (va >= sg_hdrs_va && va < sg_hdrs_end))
+                    {
+                        skip_va = true;
+                    }
+                }
+                if skip_va {
                     va += PAGE_SIZE as u64;
                     continue;
                 }
@@ -1132,20 +1273,31 @@ pub fn bring_up_aps(
             break;
         }
 
-        // 3. Patch AP `c`'s private `LIVE_NET.core_id`, zero AP `c`'s `LIVE_DRBG`, and configure
-        //    AP `c`'s private `LIVE_NIC` (hardware MQ pair for `c < active_pairs`, or isolated
-        //    idle AP handle for `c >= active_pairs`).
-        if !write_ap_vma_bytes(&remaps[..rlen], live_net_core_id_va, &[c as u8])
-            || !zero_ap_vma_bytes(
-                &remaps[..rlen],
-                live_drbg_va,
-                size_of::<uws_tls::drbg::FastKeyErasureDrbg>(),
-            )
+        // 3. Patch AP `c`'s private `LIVE_DRBG` (+ `POD_VAULT_SCRUB_ROLE` under `pod-vault`),
+        //    and on non-vault APs patch `LIVE_NET.inner.core_id` + `LIVE_NIC`.
+        if !zero_ap_vma_bytes(
+            &remaps[..rlen],
+            live_drbg_va,
+            size_of::<uws_tls::drbg::FastKeyErasureDrbg>(),
+        ) {
+            break;
+        }
+        #[cfg(feature = "pod-vault")]
         {
+            let role = if is_vault_ap {
+                crate::serve::POD_VAULT_ROLE_VAULT
+            } else {
+                crate::serve::POD_VAULT_ROLE_FRONTEND
+            };
+            if !write_ap_vma_bytes(&remaps[..rlen], pod_role_va, &role.to_le_bytes()) {
+                break;
+            }
+        }
+        if !is_vault_ap && !write_ap_vma_bytes(&remaps[..rlen], live_net_core_id_va, &[c as u8]) {
             break;
         }
 
-        // Clone Core 0's `VirtioNet` handle into a stack copy to patch for AP `c`.
+        // Clone Core 0's `VirtioNet` handle into a stack copy to patch for AP `c` (non-vault APs).
         // SAFETY: `nic` is a valid initialized `&mut VirtioNet`; `VirtioNet` is `#[repr(C)]` plain data.
         let mut ap_nic_bytes = [0u8; size_of::<VirtioNet>()];
         unsafe {
@@ -1158,49 +1310,48 @@ pub fn bring_up_aps(
         // SAFETY: `ap_nic_bytes` holds an exact bitwise copy of initialized `VirtioNet`.
         let ap_nic = unsafe { &mut *(ap_nic_bytes.as_mut_ptr().cast::<VirtioNet>()) };
 
-        let (ap_rx_notify_pa, ap_tx_notify_pa, ap_notify_uc, ap_isr_pa, ap_isr_uc) =
-            if c < active_pairs {
-                if let Some(cfg) = nic.configure_ap_queue_pair(
-                    c as u16,
-                    apic_id,
-                    ap_rxq_pa,
-                    ap_txq_pa,
-                    ap_buf_rx_pa,
-                    ap_buf_tx_pa,
-                ) {
-                    ap_nic.apply_ap_queue_config(&cfg);
-                    active_pairs_configured = c + 1;
-                    if nic.is_modern() {
-                        if extra_mmio_len < extra_mmio_pages.len() {
-                            extra_mmio_pages[extra_mmio_len] = cfg.rx_notify_page_pa;
-                            extra_mmio_len += 1;
-                        }
-                        if extra_mmio_len < extra_mmio_pages.len() {
-                            extra_mmio_pages[extra_mmio_len] = cfg.tx_notify_page_pa;
-                            extra_mmio_len += 1;
-                        }
-                        (
-                            cfg.rx_notify_page_pa,
-                            cfg.tx_notify_page_pa,
-                            true,
-                            boot_mmu.isr_pa,
-                            boot_mmu.isr_uncacheable,
-                        )
-                    } else {
-                        let Some(dummy_notify_pa) = alloc.alloc_contiguous_below_4g(1) else {
-                            break;
-                        };
-                        if !zero_phys_pages_via_scratch(dummy_notify_pa, 1) {
-                            break;
-                        }
-                        (
-                            dummy_notify_pa,
-                            dummy_notify_pa,
-                            false,
-                            VirtioNet::legacy_dummy_isr_pa(),
-                            false,
-                        )
+        #[cfg(not(feature = "pod-vault"))]
+        let ap_pair_idx_opt = if c < active_pairs { Some(c) } else { None };
+        #[cfg(feature = "pod-vault")]
+        let ap_pair_idx_opt = if !is_vault_ap && (c / 2) < active_pairs {
+            Some(c / 2)
+        } else {
+            None
+        };
+
+        let (ap_rx_notify_pa, ap_tx_notify_pa, ap_notify_uc, ap_isr_pa, ap_isr_uc) = if is_vault_ap
+        {
+            // Vault AP `2p + 1`: pass dummy non-MMIO page to `build_ap_page_tables` and
+            // immediately unmap `MMIO_NOTIFY_BASE` (2 pages) + `MMIO_ISR_BASE` (1 page) below!
+            let dummy_pa = VirtioNet::legacy_dummy_isr_pa();
+            (dummy_pa, dummy_pa, false, dummy_pa, false)
+        } else if let Some(pair_idx) = ap_pair_idx_opt {
+            if let Some(cfg) = nic.configure_ap_queue_pair(
+                pair_idx as u16,
+                apic_id,
+                ap_rxq_pa,
+                ap_txq_pa,
+                ap_buf_rx_pa,
+                ap_buf_tx_pa,
+            ) {
+                ap_nic.apply_ap_queue_config(&cfg);
+                active_pairs_configured = pair_idx + 1;
+                if nic.is_modern() {
+                    if extra_mmio_len < extra_mmio_pages.len() {
+                        extra_mmio_pages[extra_mmio_len] = cfg.rx_notify_page_pa;
+                        extra_mmio_len += 1;
                     }
+                    if extra_mmio_len < extra_mmio_pages.len() {
+                        extra_mmio_pages[extra_mmio_len] = cfg.tx_notify_page_pa;
+                        extra_mmio_len += 1;
+                    }
+                    (
+                        cfg.rx_notify_page_pa,
+                        cfg.tx_notify_page_pa,
+                        true,
+                        boot_mmu.isr_pa,
+                        boot_mmu.isr_uncacheable,
+                    )
                 } else {
                     let Some(dummy_notify_pa) = alloc.alloc_contiguous_below_4g(1) else {
                         break;
@@ -1208,7 +1359,6 @@ pub fn bring_up_aps(
                     if !zero_phys_pages_via_scratch(dummy_notify_pa, 1) {
                         break;
                     }
-                    ap_nic.configure_idle_ap(ap_buf_rx_pa, ap_buf_tx_pa);
                     (
                         dummy_notify_pa,
                         dummy_notify_pa,
@@ -1232,21 +1382,39 @@ pub fn bring_up_aps(
                     VirtioNet::legacy_dummy_isr_pa(),
                     false,
                 )
+            }
+        } else {
+            let Some(dummy_notify_pa) = alloc.alloc_contiguous_below_4g(1) else {
+                break;
             };
+            if !zero_phys_pages_via_scratch(dummy_notify_pa, 1) {
+                break;
+            }
+            ap_nic.configure_idle_ap(ap_buf_rx_pa, ap_buf_tx_pa);
+            (
+                dummy_notify_pa,
+                dummy_notify_pa,
+                false,
+                VirtioNet::legacy_dummy_isr_pa(),
+                false,
+            )
+        };
 
         let ap_buddy_rx_pa = if (c ^ 1) < target_cores {
             slab_phys[c ^ 1]
         } else {
             extra_dummy_slab_pa
         };
-        if ap_buddy_rx_pa != 0 {
-            ap_nic.enable_buddy_sg2(
-                ap_sg_hdrs_pa,
-                ap_buddy_rx_pa + uws_net::BUDDY_CT_OFFSET as u64,
-            );
-        }
-        if !write_ap_vma_bytes(&remaps[..rlen], live_nic_va, &ap_nic_bytes) {
-            break;
+        if !is_vault_ap {
+            if ap_buddy_rx_pa != 0 {
+                ap_nic.enable_buddy_sg2(
+                    ap_sg_hdrs_pa,
+                    ap_buddy_rx_pa + uws_net::BUDDY_CT_OFFSET as u64,
+                );
+            }
+            if !write_ap_vma_bytes(&remaps[..rlen], live_nic_va, &ap_nic_bytes) {
+                break;
+            }
         }
 
         // 4. Build `CR3[c]` via Verus-verified `uws_mmu::build_ap_page_tables`.
@@ -1286,7 +1454,14 @@ pub fn bring_up_aps(
             ) {
                 Ok(_) => {
                     let mut ok = true;
-                    if ap_tx_notify_pa != ap_rx_notify_pa {
+                    #[cfg(feature = "pod-vault")]
+                    if is_vault_ap
+                        && (unmap_vma_range(ap_arena, MMIO_NOTIFY_BASE as u64, 2).is_err()
+                            || unmap_vma_range(ap_arena, MMIO_ISR_BASE as u64, 1).is_err())
+                    {
+                        ok = false;
+                    }
+                    if ok && !is_vault_ap && ap_tx_notify_pa != ap_rx_notify_pa {
                         let nf = if ap_notify_uc {
                             rw_uc_flags
                         } else {
@@ -1324,6 +1499,12 @@ pub fn bring_up_aps(
         built_cores = c + 1;
     }
 
+    #[cfg(feature = "pod-vault")]
+    if built_cores < 2 || !built_cores.is_multiple_of(2) {
+        let _ = zero_phys_pages_via_scratch(trampoline_pa, 1);
+        fatal_pod_vault_requires_smp("built_cores < 2 or odd");
+    }
+    #[cfg(not(feature = "pod-vault"))]
     if built_cores <= 1 {
         let _ = zero_phys_pages_via_scratch(trampoline_pa, 1);
         lock_down_single_core(
@@ -1338,8 +1519,8 @@ pub fn bring_up_aps(
     }
 
     // 4b. Map Core 0's TX (`slab_phys[0]`, RW- | NX) and RX (`slab_phys[1]`, R-- | NX) buddy slabs,
-    //     record public buddy topology (`num_cores`, `num_pods`, `slab_phys`) in `BootSeedPage`,
-    //     and lock `BOOT_SEED_BASE` strictly `R-- | NX` BEFORE sending SIPI to APs!
+    //     record public buddy topology (`num_cores`, `num_pods`, `slab_phys`, `nic_mac`) in
+    //     `BootSeedPage`, and lock `BOOT_SEED_BASE` strictly `R-- | NX` BEFORE sending SIPI to APs!
     assert!(
         mmu::map_core0_buddy_slabs(slab_phys[0], slab_phys[1]),
         "failed to map Core 0 buddy slabs"
@@ -1350,7 +1531,7 @@ pub fn bring_up_aps(
             slab_phys[1] + uws_net::BUDDY_CT_OFFSET as u64,
         );
     }
-    finalize_and_lock_boot_seed(seed_rw_mapped, built_cores, &slab_phys);
+    finalize_and_lock_boot_seed(seed_rw_mapped, built_cores, &slab_phys, nic.mac);
 
     // 5. Boot each prepared AP `c in 1..built_cores` sequentially via INIT -> 10 ms -> SIPI -> 200 us -> SIPI.
     let sipi_vec = (trampoline_pa >> 12) as u8;
@@ -1444,6 +1625,19 @@ pub fn bring_up_aps(
         "failed to unmap boot MMIO ranges from Core 0 CR3"
     );
 
+    //    (7b2) Under `--features pod-vault`, Core 0 is Frontend Core 0:
+    //          switch `POD_VAULT_SCRUB_ROLE` to Frontend, volatile-zero Core 0's local
+    //          `[LIVE_TLS_CFG + 0x2000 .. +0x3000)` page, and UNMAP it from `CR3[0]`!
+    #[cfg(feature = "pod-vault")]
+    {
+        crate::serve::set_pod_vault_scrub_role(crate::serve::POD_VAULT_ROLE_FRONTEND);
+        crate::serve::scrub_core0_vault_page_before_unmap();
+        assert!(
+            mmu::unmap_vma_range_and_flush(vault_page_va, 1),
+            "failed to unmap LIVE_TLS_CFG.vault from Core 0 CR3"
+        );
+    }
+
     //    (7c) Map `ap_arena[1..online_cores]` strictly `R-- | NX` at `AP_ARENA_AUDIT_BASE`
     //         (`0x1_6060_0000`, `PD[259]` — completely disjoint from `PD[257]`/`PD[258]` buddy slabs!)
     //         so `verify_buddy_pods_isolated_exec` verifies the exact final immutable tables with
@@ -1487,6 +1681,50 @@ pub fn bring_up_aps(
         slab_phys: active_slab_phys,
         standalone_rx_dummy_pa,
     };
+    #[cfg(feature = "pod-vault")]
+    let pv_cfg = {
+        let mut nic_ranges = [VmaRange {
+            start_va: 0,
+            num_pages: 0,
+        }; MAX_POD_VAULT_UNMAPPED_RANGES];
+        nic_ranges[0] = VmaRange {
+            start_va: MMIO_NOTIFY_BASE as u64,
+            num_pages: 2,
+        };
+        nic_ranges[1] = VmaRange {
+            start_va: MMIO_ISR_BASE as u64,
+            num_pages: 1,
+        };
+        nic_ranges[2] = VmaRange {
+            start_va: live_net_va,
+            num_pages: live_net_pages,
+        };
+        nic_ranges[3] = VmaRange {
+            start_va: buf_rx_va,
+            num_pages: buf_rx_pages,
+        };
+        nic_ranges[4] = VmaRange {
+            start_va: buf_tx_va,
+            num_pages: buf_tx_pages,
+        };
+        nic_ranges[5] = VmaRange {
+            start_va: rxq_va,
+            num_pages: rxq_pages,
+        };
+        nic_ranges[6] = VmaRange {
+            start_va: txq_va,
+            num_pages: txq_pages,
+        };
+        nic_ranges[7] = VmaRange {
+            start_va: sg_hdrs_va,
+            num_pages: sg_hdrs_pages,
+        };
+        PodVaultConfig {
+            vault_page_va,
+            nic_unmapped_ranges: nic_ranges,
+            num_nic_ranges: 8,
+        }
+    };
     let (core0_pool_used, max_pool_used) = verify_and_assert_smp_isolation(
         online_cores,
         AP_ARENA_AUDIT_BASE as u64,
@@ -1495,11 +1733,13 @@ pub fn bring_up_aps(
         lapic_mapped,
         &extra_mmio_pages[..extra_mmio_len],
         Some(&buddy_cfg),
+        #[cfg(feature = "pod-vault")]
+        Some(&pv_cfg),
     );
 
     //    (7f) Publish `SMP_ENTER_SERVE_LOOP = 1` into `CORE0_CTRL_WRITE_BASE` so all APs
     //         reload their `CR3` (flushing `< 1 MiB` trampoline TLB entries) and enter
-    //         M2-certified `uws_ap_enter_serve_loop -> serve_loop`!
+    //         M2-certified steady state!
     // SAFETY: `CORE0_CTRL_WRITE_BASE` is mapped `RW- | NX` on Core 0 to `core0_ctrl_pa`.
     unsafe {
         let ctrl_rw = &*(CORE0_CTRL_WRITE_BASE as *const Core0CtrlPage);
@@ -1507,6 +1747,7 @@ pub fn bring_up_aps(
     }
     fence(Ordering::SeqCst);
 
+    #[cfg(not(feature = "pod-vault"))]
     println!(
         "uws: SMP: ",
         online_cores,
@@ -1523,5 +1764,23 @@ pub fn bring_up_aps(
         "/128, trampoline=",
         serial::Hex(trampoline_pa),
         " unmapped+zeroed), buddy slabs verified, CR3 isolation verified, ARENA locked R--"
+    );
+    #[cfg(feature = "pod-vault")]
+    println!(
+        "uws: SMP: ",
+        online_cores,
+        " cores online (pod-vault=1, active_pairs=",
+        final_active_pairs,
+        ", pods=",
+        online_cores / 2,
+        ", mq=",
+        nic.mq_negotiated() as u8,
+        ", pool=",
+        core0_pool_used,
+        "/",
+        max_pool_used,
+        "/128, trampoline=",
+        serial::Hex(trampoline_pa),
+        " unmapped+zeroed): Core 0 frontend vault-unmapped, Core 1 pod-vault NIC-unmapped, pod-vault isolation verified, buddy slabs verified, CR3 isolation verified, ARENA locked R--"
     );
 }

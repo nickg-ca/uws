@@ -84,7 +84,7 @@ pub(crate) fn self_test_http_tcp(content: &Content<'static>) {
 
     // SAFETY: single-threaded boot self-test prior to `run_network`; `LIVE_NET` is initialized
     // in place in `.bss` (zero stack copy) and scrubbed via `scrub_live_secrets()` before return.
-    let net = unsafe { &mut *addr_of_mut!(LIVE_NET) };
+    let net = unsafe { &mut (*addr_of_mut!(LIVE_NET)).inner };
     net.reset_in_place(my_mac, 0x0102_0304);
     net.phase = PHASE_BOUND;
     net.ip = my_ip;
@@ -883,7 +883,7 @@ pub(crate) fn self_test_ipv6(content: &Content<'static>) {
 
     // SAFETY: single-threaded boot self-test prior to `run_network`; `LIVE_NET` is initialized
     // in place in `.bss` (zero stack copy) and scrubbed before return.
-    let net = unsafe { &mut *addr_of_mut!(LIVE_NET) };
+    let net = unsafe { &mut (*addr_of_mut!(LIVE_NET)).inner };
     net.reset_in_place(my_mac, 0x0a0b_0c0d);
     net.set_ipv6_prefix_len(96);
     net.set_isn_secret([0x55u8; 32]);

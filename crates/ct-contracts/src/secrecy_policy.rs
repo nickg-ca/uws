@@ -463,6 +463,7 @@ pub const M3_RP8_DYNAMIC_SECRET_CALLER: &str = "generate_p384_scalar";
 pub const M3_SECRET_DECRYPT_CALLERS: &[&str] = &[
     "drain_tls13_app_records",
     "process_rx_records",
+    "process_rx_records_no_vault",
     "verify_client_finished_and_issue_ticket_opt",
 ];
 
@@ -1822,6 +1823,349 @@ pub fn build_secrecy_steady_state_layout_with_ret(
     Ok((layout, serve_loop_ret_node))
 }
 
+/// Construct the Milestone M3 Root A (`--features pod-vault`) `OwnedSteadyStateLayout` for
+/// `frontend_serve_loop(nic, content, not_after_unix)` with `LIVE_TLS_CFG` **strictly omitted**!
+pub fn build_frontend_secrecy_layout_with_ret(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    sentinel_rip: u64,
+    placement: SteadyStatePlacement,
+) -> Result<(OwnedSteadyStateLayout, u16), String> {
+    let globals = crate::steady_state::collect_frontend_globals(symbols)?;
+    let (mut layout, ret_addr_node) = crate::steady_state::build_frontend_serve_loop_safety_layout(
+        pe,
+        symbols,
+        sentinel_rip,
+        &globals,
+        placement,
+    )?;
+    if layout.regions.first().map(|r| r.kind) != Some(RegionKind::StackFrame) {
+        return Err("expected region 0 to be RegionKind::StackFrame".to_string());
+    }
+    layout.regions[0].default_class = RegionDefault::Secret;
+
+    let find_global = |name: &str| -> Result<&StaticGlobalRegion, String> {
+        globals
+            .iter()
+            .find(|g| g.name == name)
+            .ok_or_else(|| format!("missing pod-vault Frontend global `{name}`"))
+    };
+
+    // 1. Partition `.rdata` (region 2) around `RAW_ORIGIN_VERIFY_TOKEN` (`SecretRo`, 64 B).
+    let rdata_parts = secrecy_rdata_region_specs(pe, symbols)?;
+    if pe.rdata.is_empty() || layout.regions.len() <= 2 {
+        return Err("missing .rdata region in pod-vault Frontend layout".to_string());
+    }
+    assert_region_idx_unreferenced(&layout, 2)?;
+    let (first_kind, first_base, first_len) = rdata_parts[0];
+    let fb = intern_const_u64(&mut layout.func_nodes, first_base)?;
+    let fl = intern_const_u64(&mut layout.func_nodes, first_len)?;
+    layout.regions[2] = MemRegionSpec {
+        kind: first_kind,
+        base_node: fb,
+        len_node: fl,
+        default_class: RegionDefault::Secret,
+        is_sink: false,
+        is_dma: false,
+    };
+    for &(kind, base, len) in &rdata_parts[1..] {
+        let bn = intern_const_u64(&mut layout.func_nodes, base)?;
+        let ln = intern_const_u64(&mut layout.func_nodes, len)?;
+        layout.regions.push(MemRegionSpec {
+            kind,
+            base_node: bn,
+            len_node: ln,
+            default_class: RegionDefault::Secret,
+            is_sink: false,
+            is_dma: false,
+        });
+    }
+
+    // 2. Annotate `LIVE_DRBG` (NO `LIVE_TLS_CFG` on Frontend Core `2p`!).
+    let drbg_g = find_global("LIVE_DRBG")?;
+    let drbg_specs = secrecy_global_region_specs(drbg_g)?;
+    let drbg_idx = find_region_idx_by_base_len(&layout, drbg_g.base, drbg_g.len)?;
+    layout.regions[drbg_idx].default_class = drbg_specs[0].2;
+
+    // 3. Split `LIVE_NET.tls` into `LIVE_NET.head` (`isn_secret`) & `LIVE_NET.tls` pool.
+    let m2_net_tls_g = find_global("LIVE_NET.tls")?;
+    let net_tls_specs = secrecy_global_region_specs(m2_net_tls_g)?;
+    let net_head_idx = find_region_idx_by_base_len(&layout, m2_net_tls_g.base, m2_net_tls_g.len)?;
+    assert_region_idx_unreferenced(&layout, net_head_idx as u8)?;
+    let head_len_n = intern_const_u64(&mut layout.func_nodes, net_tls_specs[0].1)?;
+    layout.regions[net_head_idx].len_node = head_len_n;
+    layout.regions[net_head_idx].default_class = net_tls_specs[0].2;
+
+    let tls_pool_b = intern_const_u64(&mut layout.func_nodes, net_tls_specs[1].0)?;
+    let tls_pool_l = intern_const_u64(&mut layout.func_nodes, net_tls_specs[1].1)?;
+    layout.regions.push(MemRegionSpec {
+        kind: RegionKind::BufferRw,
+        base_node: tls_pool_b,
+        len_node: tls_pool_l,
+        default_class: net_tls_specs[1].2,
+        is_sink: false,
+        is_dma: false,
+    });
+
+    // 4. Mark Frontend sinks & buddy slabs.
+    let buf_tx_g = find_global("BUFFERS.tx")?;
+    let buf_tx_specs = secrecy_global_region_specs(buf_tx_g)?;
+    let tx_idx = find_region_idx_by_base_len(&layout, buf_tx_g.base, buf_tx_g.len)?;
+    layout.regions[tx_idx].is_sink = buf_tx_specs[0].3;
+    layout.regions[tx_idx].is_dma = buf_tx_specs[0].4;
+
+    let txq_g = find_global("TX_QUEUE_MEM")?;
+    let txq_specs = secrecy_global_region_specs(txq_g)?;
+    let txq_idx = find_region_idx_by_base_len(&layout, txq_g.base, txq_g.len)?;
+    layout.regions[txq_idx].is_sink = txq_specs[0].3;
+    layout.regions[txq_idx].is_dma = txq_specs[0].4;
+
+    let mmio_idx = find_region_idx_by_base_len(
+        &layout,
+        placement.mmio_notify_base,
+        crate::steady_state::MMIO_NOTIFY_LEN,
+    )?;
+    layout.regions[mmio_idx].is_sink = true;
+    layout.regions[mmio_idx].is_dma = false;
+
+    let lapic_idx = find_region_idx_by_base_len(
+        &layout,
+        uws_ct_dag::pe::MMIO_LAPIC_BASE,
+        crate::steady_state::MMIO_LAPIC_LEN,
+    )?;
+    layout.regions[lapic_idx].is_sink = true;
+    layout.regions[lapic_idx].is_dma = true;
+
+    let ctrl_r_idx = find_region_idx_by_base_len(
+        &layout,
+        uws_ct_dag::pe::CORE0_CTRL_READ_BASE,
+        crate::steady_state::CORE0_CTRL_READ_LEN,
+    )?;
+    layout.regions[ctrl_r_idx].is_sink = false;
+    layout.regions[ctrl_r_idx].is_dma = true;
+
+    let ctrl_w_idx = find_region_idx_by_base_len(
+        &layout,
+        uws_ct_dag::pe::CORE0_CTRL_WRITE_BASE,
+        crate::steady_state::CORE0_CTRL_WRITE_LEN,
+    )?;
+    layout.regions[ctrl_w_idx].is_sink = true;
+    layout.regions[ctrl_w_idx].is_dma = false;
+
+    if let Ok(sg_hdrs_g) = find_global("SG_TX_HDRS") {
+        let sg_idx = find_region_idx_by_base_len(&layout, sg_hdrs_g.base, sg_hdrs_g.len)?;
+        layout.regions[sg_idx].is_sink = true;
+        layout.regions[sg_idx].is_dma = false;
+    }
+
+    for (base, len, def, is_sink, is_dma) in [
+        (
+            uws_ct_dag::pe::BUDDY_TX_PUB_BASE,
+            crate::steady_state::BUDDY_TX_PUB_LEN,
+            RegionDefault::PubUnknown,
+            true,
+            false,
+        ),
+        (
+            uws_ct_dag::pe::BUDDY_TX_SEC_BASE,
+            crate::steady_state::BUDDY_TX_SEC_LEN,
+            RegionDefault::Secret,
+            false,
+            false,
+        ),
+        (
+            uws_ct_dag::pe::BUDDY_TX_CT_BASE,
+            crate::steady_state::BUDDY_TX_CT_LEN,
+            RegionDefault::PubUnknown,
+            true,
+            false,
+        ),
+        (
+            uws_ct_dag::pe::BUDDY_RX_PUB_BASE,
+            crate::steady_state::BUDDY_RX_PUB_LEN,
+            RegionDefault::PubUnknown,
+            false,
+            true,
+        ),
+        (
+            uws_ct_dag::pe::BUDDY_RX_SEC_BASE,
+            crate::steady_state::BUDDY_RX_SEC_LEN,
+            RegionDefault::Secret,
+            false,
+            false,
+        ),
+        (
+            uws_ct_dag::pe::BUDDY_RX_CT_BASE,
+            crate::steady_state::BUDDY_RX_CT_LEN,
+            RegionDefault::PubUnknown,
+            false,
+            true,
+        ),
+    ] {
+        let r_idx = find_region_idx_by_base_len(&layout, base, len)?;
+        layout.regions[r_idx].default_class = def;
+        layout.regions[r_idx].is_sink = is_sink;
+        layout.regions[r_idx].is_dma = is_dma;
+    }
+
+    for (i, r) in layout.regions.iter().enumerate() {
+        if !check_region_wf(*r, layout.func_nodes.len()) {
+            return Err(format!(
+                "constructed pod-vault Frontend M3 region {i} failed check_region_wf: {r:?}"
+            ));
+        }
+    }
+    verify_regions_disjoint_or_permitted(&layout)?;
+    Ok((layout, ret_addr_node))
+}
+
+/// Construct the Milestone M3 Root B (`--features pod-vault`) `OwnedSteadyStateLayout` for
+/// `pod_vault_worker_loop(content)` with NIC/MMIO/`LIVE_NET` **strictly omitted**!
+pub fn build_pod_vault_secrecy_layout_with_ret(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    sentinel_rip: u64,
+    placement: SteadyStatePlacement,
+) -> Result<(OwnedSteadyStateLayout, u16), String> {
+    let globals = crate::steady_state::collect_pod_vault_globals(symbols)?;
+    let (mut layout, ret_addr_node) = crate::steady_state::build_pod_vault_safety_layout(
+        pe,
+        symbols,
+        sentinel_rip,
+        &globals,
+        placement,
+    )?;
+    if layout.regions.first().map(|r| r.kind) != Some(RegionKind::StackFrame) {
+        return Err("expected region 0 to be RegionKind::StackFrame".to_string());
+    }
+    layout.regions[0].default_class = RegionDefault::Secret;
+
+    let find_global = |name: &str| -> Result<&StaticGlobalRegion, String> {
+        globals
+            .iter()
+            .find(|g| g.name == name)
+            .ok_or_else(|| format!("missing pod-vault Vault global `{name}`"))
+    };
+
+    // 1. Partition `.rdata` (region 2) around `RAW_ORIGIN_VERIFY_TOKEN` (`SecretRo`, 64 B).
+    let rdata_parts = secrecy_rdata_region_specs(pe, symbols)?;
+    if pe.rdata.is_empty() || layout.regions.len() <= 2 {
+        return Err("missing .rdata region in pod-vault Vault layout".to_string());
+    }
+    assert_region_idx_unreferenced(&layout, 2)?;
+    let (first_kind, first_base, first_len) = rdata_parts[0];
+    let fb = intern_const_u64(&mut layout.func_nodes, first_base)?;
+    let fl = intern_const_u64(&mut layout.func_nodes, first_len)?;
+    layout.regions[2] = MemRegionSpec {
+        kind: first_kind,
+        base_node: fb,
+        len_node: fl,
+        default_class: RegionDefault::Secret,
+        is_sink: false,
+        is_dma: false,
+    };
+    for &(kind, base, len) in &rdata_parts[1..] {
+        let bn = intern_const_u64(&mut layout.func_nodes, base)?;
+        let ln = intern_const_u64(&mut layout.func_nodes, len)?;
+        layout.regions.push(MemRegionSpec {
+            kind,
+            base_node: bn,
+            len_node: ln,
+            default_class: RegionDefault::Secret,
+            is_sink: false,
+            is_dma: false,
+        });
+    }
+
+    // 2. Annotate `LIVE_TLS_CFG` (`0x3000` B) and `LIVE_DRBG` (`48` B).
+    let tls_cfg_g = find_global("LIVE_TLS_CFG")?;
+    let tls_cfg_specs = secrecy_global_region_specs(tls_cfg_g)?;
+    let tls_cfg_idx = find_region_idx_by_base_len(&layout, tls_cfg_g.base, tls_cfg_g.len)?;
+    layout.regions[tls_cfg_idx].default_class = tls_cfg_specs[0].2;
+
+    let drbg_g = find_global("LIVE_DRBG")?;
+    let drbg_specs = secrecy_global_region_specs(drbg_g)?;
+    let drbg_idx = find_region_idx_by_base_len(&layout, drbg_g.base, drbg_g.len)?;
+    layout.regions[drbg_idx].default_class = drbg_specs[0].2;
+
+    // 3. Mark Vault sinks (`MMIO_LAPIC`, `BUDDY_TX_PUB`, `BUDDY_TX_CT`) & buddy slabs.
+    let lapic_idx = find_region_idx_by_base_len(
+        &layout,
+        uws_ct_dag::pe::MMIO_LAPIC_BASE,
+        crate::steady_state::MMIO_LAPIC_LEN,
+    )?;
+    layout.regions[lapic_idx].is_sink = true;
+    layout.regions[lapic_idx].is_dma = true;
+
+    let ctrl_r_idx = find_region_idx_by_base_len(
+        &layout,
+        uws_ct_dag::pe::CORE0_CTRL_READ_BASE,
+        crate::steady_state::CORE0_CTRL_READ_LEN,
+    )?;
+    layout.regions[ctrl_r_idx].is_sink = false;
+    layout.regions[ctrl_r_idx].is_dma = true;
+
+    for (base, len, def, is_sink, is_dma) in [
+        (
+            uws_ct_dag::pe::BUDDY_TX_PUB_BASE,
+            crate::steady_state::BUDDY_TX_PUB_LEN,
+            RegionDefault::PubUnknown,
+            true,
+            false,
+        ),
+        (
+            uws_ct_dag::pe::BUDDY_TX_SEC_BASE,
+            crate::steady_state::BUDDY_TX_SEC_LEN,
+            RegionDefault::Secret,
+            false,
+            false,
+        ),
+        (
+            uws_ct_dag::pe::BUDDY_TX_CT_BASE,
+            crate::steady_state::BUDDY_TX_CT_LEN,
+            RegionDefault::PubUnknown,
+            true,
+            false,
+        ),
+        (
+            uws_ct_dag::pe::BUDDY_RX_PUB_BASE,
+            crate::steady_state::BUDDY_RX_PUB_LEN,
+            RegionDefault::PubUnknown,
+            false,
+            true,
+        ),
+        (
+            uws_ct_dag::pe::BUDDY_RX_SEC_BASE,
+            crate::steady_state::BUDDY_RX_SEC_LEN,
+            RegionDefault::Secret,
+            false,
+            false,
+        ),
+        (
+            uws_ct_dag::pe::BUDDY_RX_CT_BASE,
+            crate::steady_state::BUDDY_RX_CT_LEN,
+            RegionDefault::PubUnknown,
+            false,
+            true,
+        ),
+    ] {
+        let r_idx = find_region_idx_by_base_len(&layout, base, len)?;
+        layout.regions[r_idx].default_class = def;
+        layout.regions[r_idx].is_sink = is_sink;
+        layout.regions[r_idx].is_dma = is_dma;
+    }
+
+    for (i, r) in layout.regions.iter().enumerate() {
+        if !check_region_wf(*r, layout.func_nodes.len()) {
+            return Err(format!(
+                "constructed pod-vault Vault M3 region {i} failed check_region_wf: {r:?}"
+            ));
+        }
+    }
+    verify_regions_disjoint_or_permitted(&layout)?;
+    Ok((layout, ret_addr_node))
+}
+
 // ============================================================================
 // Step 3: Steady-State RP-1..RP-8 Resolver & Binary Call-Graph Audit
 // ============================================================================
@@ -2240,7 +2584,44 @@ pub fn resolve_secrecy_release_points(
     symbols: &[(u64, String)],
 ) -> Result<Vec<ResolvedReleasePoint>, String> {
     let serve_loop_rip = find_symbol_vma(symbols, "10serve_loop")?;
-    let funcs = collect_reachable_steady_state_funcs(pe, symbols, serve_loop_rip)?;
+    resolve_secrecy_release_points_for_roots(pe, symbols, &[serve_loop_rip])
+}
+
+/// Resolve and audit every steady-state release point (`RP-1..RP-8`) across the dual
+/// `--features pod-vault` steady-state roots (`frontend_serve_loop` U `pod_vault_worker_loop`).
+pub fn resolve_pod_vault_release_points(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+) -> Result<Vec<ResolvedReleasePoint>, String> {
+    let frontend_rip = find_symbol_vma(symbols, "19frontend_serve_loop")?;
+    let vault_rip = find_symbol_vma(symbols, "21pod_vault_worker_loop")?;
+    resolve_secrecy_release_points_for_roots(pe, symbols, &[frontend_rip, vault_rip])
+}
+
+fn collect_reachable_funcs_multi(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    roots: &[u64],
+) -> Result<Vec<ReachableFunc>, String> {
+    let mut seen_entries: HashSet<u64> = HashSet::new();
+    let mut out = Vec::new();
+    for &root_rip in roots {
+        for f in collect_reachable_steady_state_funcs(pe, symbols, root_rip)? {
+            let entry = f.insns.first().map(|&(r, _, _)| r).unwrap_or(0);
+            if seen_entries.insert(entry) {
+                out.push(f);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_secrecy_release_points_for_roots(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    roots: &[u64],
+) -> Result<Vec<ResolvedReleasePoint>, String> {
+    let funcs = collect_reachable_funcs_multi(pe, symbols, roots)?;
 
     // Resolve key barrier/helper callee target addresses (optional only if not in map, though all exist in release).
     let vma_bool = find_symbol_vma_exact_ident(symbols, "ct_release_bool")?;
@@ -2261,6 +2642,12 @@ pub fn resolve_secrecy_release_points(
         if pol_sym == "decrypt_tls13_record_ct" {
             symbol_matches_ident(mangled, "decrypt_tls13_record_ct")
                 || symbol_matches_ident(mangled, "decrypt_tls13_record")
+        } else if pol_sym == "process_rx_records" {
+            symbol_matches_ident(mangled, "process_rx_records")
+                || symbol_matches_ident(mangled, "process_rx_records_no_vault")
+        } else if pol_sym == "http_plain_exchange" {
+            symbol_matches_ident(mangled, "http_plain_exchange")
+                || symbol_matches_ident(mangled, "http_plain_exchange_frontend")
         } else {
             symbol_matches_ident(mangled, pol_sym)
         }
@@ -3026,6 +3413,181 @@ pub fn verify_all_ct_release_calls_registered(
     Ok(())
 }
 
+/// Enforce the full M3-B policy gate for `--features pod-vault` across BOTH steady-state roots:
+/// - Root A (`frontend_serve_loop`): strictly omits `LIVE_TLS_CFG`, enforces Frontend secrets/sinks.
+/// - Root B (`pod_vault_worker_loop`): strictly omits NIC/MMIO/`LIVE_NET`, enforces Vault secrets/sinks.
+/// - Union of Root A + Root B secret intervals covers 100% of `M3_SECRET_FIELDS`.
+/// - Union of Root A + Root B release points covers 100% of `RP-1..RP-8` with zero unregistered
+///   `ct_release_*` calls, clean `.reloc`, and audited `boot_phase` handoff.
+pub fn enforce_pod_vault_secrecy_policy_gate(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    frontend_layout: &OwnedSteadyStateLayout,
+    vault_layout: &OwnedSteadyStateLayout,
+    rps: &[ResolvedReleasePoint],
+) -> Result<(), String> {
+    verify_regions_disjoint_or_permitted(frontend_layout)?;
+    verify_regions_disjoint_or_permitted(vault_layout)?;
+
+    let (tls_cfg_base, tls_cfg_len) =
+        find_static_symbol_span(symbols, "LIVE_TLS_CFG", LIVE_TLS_CFG_BYTES)?;
+    let (live_net_base, _) = find_static_symbol_span(symbols, "LIVE_NET", LIVE_NET_BYTES)?;
+
+    // Root A must NOT contain `LIVE_TLS_CFG`.
+    for r in &frontend_layout.regions {
+        let b = eval_const_u64(&frontend_layout.func_nodes, r.base_node)?;
+        let l = eval_const_u64(&frontend_layout.func_nodes, r.len_node)?;
+        if b < tls_cfg_base + tls_cfg_len && tls_cfg_base < b + l {
+            return Err(format!(
+                "pod-vault Root A policy violation: frontend_layout maps LIVE_TLS_CFG [{b:#x}..{:#x})",
+                b + l
+            ));
+        }
+    }
+    // Root B must NOT contain `LIVE_NET` or `MMIO_NOTIFY_BASE` / `MMIO_ISR_BASE`.
+    for r in &vault_layout.regions {
+        let b = eval_const_u64(&vault_layout.func_nodes, r.base_node)?;
+        let l = eval_const_u64(&vault_layout.func_nodes, r.len_node)?;
+        if b < live_net_base + LIVE_NET_BYTES && live_net_base < b + l {
+            return Err(format!(
+                "pod-vault Root B policy violation: vault_layout maps LIVE_NET [{b:#x}..{:#x})",
+                b + l
+            ));
+        }
+        if b == uws_ct_dag::pe::MMIO_NOTIFY_BASE || b == uws_ct_dag::pe::MMIO_ISR_BASE {
+            return Err(format!(
+                "pod-vault Root B policy violation: vault_layout maps NIC MMIO @ {b:#x}"
+            ));
+        }
+    }
+
+    // Union of Root A + Root B secret intervals must equal `expected_secret_intervals`.
+    let expected = expected_secret_intervals(pe, symbols)?;
+    let mut union_actual = compute_layout_secret_intervals(frontend_layout)?;
+    union_actual.extend(compute_layout_secret_intervals(vault_layout)?);
+    union_actual.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (s, e) in union_actual {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    if merged != expected {
+        return Err(format!(
+            "pod-vault secret union mismatch: expected {} B, got {} B",
+            count_interval_bytes(&expected),
+            count_interval_bytes(&merged),
+        ));
+    }
+
+    // Verify Root A sinks match all 8 `M3_SINK_REGIONS`, and Root B sinks are strictly
+    // `{MMIO_LAPIC, BUDDY_TX_PUB, BUDDY_TX_CT}`.
+    verify_sinks_policy(symbols, frontend_layout)?;
+    let mut vault_sinks: Vec<(u64, u64)> = Vec::new();
+    for r in &vault_layout.regions {
+        if r.is_sink {
+            let b = eval_const_u64(&vault_layout.func_nodes, r.base_node)?;
+            let l = eval_const_u64(&vault_layout.func_nodes, r.len_node)?;
+            vault_sinks.push((b, l));
+        }
+    }
+    vault_sinks.sort_unstable();
+    let mut expected_vault_sinks = vec![
+        (
+            uws_ct_dag::pe::MMIO_LAPIC_BASE,
+            crate::steady_state::MMIO_LAPIC_LEN,
+        ),
+        (
+            uws_ct_dag::pe::BUDDY_TX_PUB_BASE,
+            crate::steady_state::BUDDY_TX_PUB_LEN,
+        ),
+        (
+            uws_ct_dag::pe::BUDDY_TX_CT_BASE,
+            crate::steady_state::BUDDY_TX_CT_LEN,
+        ),
+    ];
+    expected_vault_sinks.sort_unstable();
+    if vault_sinks != expected_vault_sinks {
+        return Err(format!(
+            "pod-vault Root B sink mismatch: got {vault_sinks:#x?}, expected {expected_vault_sinks:#x?}"
+        ));
+    }
+
+    // Verify all `ct_release_*` calls across BOTH roots are registered and all `RP-1..RP-8` covered.
+    let frontend_rip = find_symbol_vma(symbols, "19frontend_serve_loop")?;
+    let vault_rip = find_symbol_vma(symbols, "21pod_vault_worker_loop")?;
+    let funcs = collect_reachable_funcs_multi(pe, symbols, &[frontend_rip, vault_rip])?;
+    let sym_matches_policy = |mangled: &str, pol_sym: &str| -> bool {
+        if pol_sym == "decrypt_tls13_record_ct" {
+            symbol_matches_ident(mangled, "decrypt_tls13_record_ct")
+                || symbol_matches_ident(mangled, "decrypt_tls13_record")
+        } else if pol_sym == "process_rx_records" {
+            symbol_matches_ident(mangled, "process_rx_records")
+                || symbol_matches_ident(mangled, "process_rx_records_no_vault")
+        } else if pol_sym == "http_plain_exchange" {
+            symbol_matches_ident(mangled, "http_plain_exchange")
+                || symbol_matches_ident(mangled, "http_plain_exchange_frontend")
+        } else {
+            symbol_matches_ident(mangled, pol_sym)
+        }
+    };
+    for func in &funcs {
+        for &(c_rip, inst, c_len) in &func.insns {
+            let X86Inst::Call { target } = inst else {
+                continue;
+            };
+            let Some((sym_vma, target_name)) = find_symbol_for_rip(symbols, target) else {
+                continue;
+            };
+            if sym_vma != target || !target_name.contains("ct_release_") {
+                continue;
+            }
+            let registered = M3_RELEASE_POINTS.iter().any(|p| {
+                matches!(p.trigger, RpTriggerKind::BarrierCallSite { callee } if symbol_matches_ident(target_name, callee))
+                    && sym_matches_policy(&func.symbol, p.symbol)
+            });
+            if !registered {
+                return Err(format!(
+                    "pod-vault unregistered `ct_release_*` call to `{target_name}` @ {c_rip:#x} inside `{}`",
+                    func.symbol
+                ));
+            }
+            let fallthrough = c_rip + (c_len as u64);
+            if !rps
+                .iter()
+                .any(|r| r.spec.rip == c_rip || r.spec.rip == fallthrough)
+            {
+                return Err(format!(
+                    "pod-vault `ct_release_*` call `{target_name}` @ {c_rip:#x} missing from rps"
+                ));
+            }
+        }
+    }
+    for id in [
+        ReleaseId::Rp1,
+        ReleaseId::Rp2,
+        ReleaseId::Rp3,
+        ReleaseId::Rp4,
+        ReleaseId::Rp5,
+        ReleaseId::Rp6,
+        ReleaseId::Rp7,
+        ReleaseId::Rp8,
+    ] {
+        if !rps.iter().any(|r| r.spec.id == id) {
+            return Err(format!(
+                "pod-vault steady-state ReleaseId {id:?} not exercised across Root A + Root B"
+            ));
+        }
+    }
+    verify_secrecy_relocs(pe, symbols)?;
+    verify_boot_to_serve_handoff(pe, symbols)?;
+    Ok(())
+}
+
 /// Enforce the full M3-B policy gate across secrets (§5), sinks (§4.1), release points (§6),
 /// `.reloc`, boot-phase writable-globals handoff, and the Verus-verified
 /// `check_boot_to_serve_layout_compatibility` bridge between M2 (`run_network`) and M3 (`serve_loop`).
@@ -3243,6 +3805,11 @@ pub const BOOT_HANDOFF_GLOBALS: &[BootHandoffGlobalPolicy] = &[
         symbol_name: "LIVE_BUDDY_STATE",
         class: BootGlobalHandoffClass::PublicByDesign,
         justification: "Per-core strictly public buddy slot/generation tracking metadata (0 secret bytes).",
+    },
+    BootHandoffGlobalPolicy {
+        symbol_name: "POD_VAULT_SCRUB_ROLE",
+        class: BootGlobalHandoffClass::PublicByDesign,
+        justification: "Per-core public role tag (0=boot, 1=Frontend, 2=Vault) selecting role-safe scrub_live_secrets under --features pod-vault.",
     },
     BootHandoffGlobalPolicy {
         symbol_name: "OUTBOUND_RNG_SEQ",

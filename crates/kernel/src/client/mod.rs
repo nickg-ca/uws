@@ -13,7 +13,13 @@ use uws_net::NetState;
 
 pub use dns::resolve_dns_a;
 pub use http::http_plain_exchange;
-pub use secret_manager::{gcp_boot_sync, gcp_send_heartbeat};
+#[cfg(feature = "pod-vault")]
+pub use http::http_plain_exchange_frontend;
+pub use secret_manager::gcp_boot_sync;
+#[cfg(not(feature = "pod-vault"))]
+pub use secret_manager::gcp_send_heartbeat;
+#[cfg(feature = "pod-vault")]
+pub use secret_manager::gcp_send_heartbeat_frontend;
 pub use tls::https_tls13_exchange;
 
 const METADATA_IP: [u8; 4] = [169, 254, 169, 254];

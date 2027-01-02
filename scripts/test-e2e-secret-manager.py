@@ -4,7 +4,7 @@ End-to-end QEMU test harness for boot-time Secret Manager `UWSTLS02` sync,
 hybrid `X25519MLKEM768` TLS 1.3, and fail-closed boot recovery
 (`local-stub-endpoints` feature -> SNI `uws.test`).
 
-Runs 8 isolated QEMU unikernel boots over a userspace virtual Ethernet switch
+Runs 9 isolated QEMU unikernel boots over a userspace virtual Ethernet switch
 connected via an OS-preconnected `socket.socketpair(AF_UNIX, SOCK_STREAM)` and
 QEMU `-netdev socket,id=n0,fd=<fd>` (avoiding any bind/listen/accept/connect
 handshake race or Unix path/sandbox restriction):
@@ -28,6 +28,13 @@ handshake race or Unix path/sandbox restriction):
      runtime Verus `verify_smp_arenas_isolated_exec` (`CR3 isolation verified,
      ARENA locked R--`), TLS 1.3 `X-Origin-Verify` HTTPS 200/403/400, and
      TLS 1.3 session-ticket resumption (deterministic 6h epoch STEK + SYN cookies)
+  I. `--features pod-vault` (`-smp 2`, `mq=on,vectors=6`): hardware-MMU pod
+     key-vault privilege separation (Core 0 frontend vault-unmapped, Core 1
+     pod-vault NIC-unmapped, `verify_pod_vault_isolated_exec`), full TLS 1.3
+     `X25519MLKEM768` + ECDSA P-384 (`REQ_KIND_TLS13_HS`), `ClientFinished` +
+     `NewSessionTicket` (`REQ_KIND_SEAL_NST`), `X-Origin-Verify` 200/403/400,
+     pipelined keep-alive bulk record striping (`REQ_KIND_SEAL_APP_RECORD`),
+     and TLS 1.3 session resumption
 """
 
 from __future__ import annotations
@@ -3487,7 +3494,12 @@ BCAST_IP = bytes([255, 255, 255, 255])
 # ---------------------------------------------------------------------------
 
 
-def build_test_kernel(work_dir: Path, target_dir: Path) -> Path:
+def build_test_kernel(
+    work_dir: Path,
+    target_dir: Path,
+    extra_features: str = "",
+    esp_subdir: str = "esp",
+) -> Path:
     env = os.environ.copy()
     env.pop("RUSTFLAGS", None)
     env["CARGO_TARGET_DIR"] = str(target_dir)
@@ -3495,41 +3507,47 @@ def build_test_kernel(work_dir: Path, target_dir: Path) -> Path:
 
     content_bin = work_dir / "content.bin"
     site_dir = work_dir / "site"
-    print("=== Building isolated content.bin + local-stub-endpoints uws-kernel ===")
-    subprocess.run(
-        [
-            "cargo",
-            "run",
-            "--quiet",
-            "--release",
-            "-p",
-            "uws-site-build",
-            "--",
-            str(REPO_ROOT / "examples" / "lorem"),
-            str(site_dir),
-        ],
-        cwd=REPO_ROOT,
-        env=env,
-        check=True,
+    feat_str = (
+        f"local-stub-endpoints,{extra_features}"
+        if extra_features
+        else "local-stub-endpoints"
     )
-    subprocess.run(
-        [
-            "cargo",
-            "run",
-            "--quiet",
-            "--release",
-            "-p",
-            "uws-content-gen",
-            "--",
-            str(site_dir),
-            str(content_bin),
-        ],
-        cwd=REPO_ROOT,
-        env=env,
-        check=True,
-    )
+    print(f"=== Building isolated content.bin + {feat_str} uws-kernel ===")
+    if not content_bin.is_file():
+        subprocess.run(
+            [
+                "cargo",
+                "run",
+                "--quiet",
+                "--release",
+                "-p",
+                "uws-site-build",
+                "--",
+                str(REPO_ROOT / "examples" / "lorem"),
+                str(site_dir),
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            check=True,
+        )
+        subprocess.run(
+            [
+                "cargo",
+                "run",
+                "--quiet",
+                "--release",
+                "-p",
+                "uws-content-gen",
+                "--",
+                str(site_dir),
+                str(content_bin),
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            check=True,
+        )
 
-    map_path = work_dir / "uws-kernel.map"
+    map_path = work_dir / f"uws-kernel-{esp_subdir}.map"
     env.update(
         {
             "CARGO_ENCODED_RUSTFLAGS": "-C\x1fjump-tables=no",
@@ -3553,7 +3571,7 @@ def build_test_kernel(work_dir: Path, target_dir: Path) -> Path:
             "x86_64-unknown-uefi",
             "--release",
             "--features",
-            "local-stub-endpoints",
+            feat_str,
             "--",
             "-C",
             f"link-arg=/MAP:{map_path}",
@@ -3565,10 +3583,10 @@ def build_test_kernel(work_dir: Path, target_dir: Path) -> Path:
     efi = target_dir / "x86_64-unknown-uefi" / "release" / "uws-kernel.efi"
     assert efi.is_file(), f"missing built kernel at {efi}"
 
-    esp_boot = work_dir / "esp" / "EFI" / "BOOT"
+    esp_boot = work_dir / esp_subdir / "EFI" / "BOOT"
     esp_boot.mkdir(parents=True, exist_ok=True)
     shutil.copy2(efi, esp_boot / "BOOTX64.EFI")
-    return work_dir / "esp"
+    return work_dir / esp_subdir
 
 
 def find_ovmf_vars(ovmf_code: Path) -> Path | None:
@@ -4558,6 +4576,188 @@ def run_all_scenarios(
             sw.stop()
             qemu.stop()
         print("[PASS] Scenario 8")
+
+        # Scenario 9 (I): --features pod-vault (-smp 2, mq=on) hardware-MMU key-vault split
+        print("=== Scenario 9: --features pod-vault (-smp 2, hardware-MMU vault split) ===")
+        esp_pv_dir = build_test_kernel(
+            work_dir,
+            target_dir,
+            extra_features="pod-vault",
+            esp_subdir="esp-pod-vault",
+        )
+        backend_pv = StubBackend(
+            openssl_bin=openssl_bin,
+            work_dir=work_dir,
+            scenario_name="I",
+            sm_access_status=200,
+            sm_access_body=sm_body_a,
+        )
+        qemu = QemuSession(
+            esp_pv_dir, ovmf_path, work_dir, legacy_virtio=legacy_virtio, smp=2
+        )
+        qemu.start()
+        sw = VirtualNetSwitch(
+            qemu.host_sock, stub_tls_ctx, backend_pv, acme_tls_ctx=acme_p256_tls_ctx
+        )
+        sw.start()
+        try:
+            qemu.wait_for_log(
+                "loaded Let's Encrypt certificate chain from Secret Manager", timeout=45.0
+            )
+            smp_line = qemu.wait_for_log(
+                "uws: SMP: 2 cores online", timeout=30.0, switch=sw
+            )
+            serial_so_far = "\n".join(qemu.serial_lines)
+            for marker in [
+                "pod-vault=1",
+                "Core 0 frontend vault-unmapped",
+                "Core 1 pod-vault NIC-unmapped",
+                "pod-vault isolation verified",
+                "CR3 isolation verified, ARENA locked R--",
+            ]:
+                assert marker in serial_so_far, (
+                    f"Scenario 9 missing serial marker `{marker}`:\n{serial_so_far}"
+                )
+            print(f"  [PASS] pod-vault (1) {smp_line.strip()}")
+
+            # Verify TLS 1.3 X25519MLKEM768 + ECDSA P-384 (REQ_KIND_TLS13_HS),
+            # ClientFinished + NST (REQ_KIND_SEAL_NST), and X-Origin-Verify 200/403/400
+            assert_origin_verify_https(sw, DOMAIN, client_ca_ctx)
+            print("  [PASS] pod-vault (2) TLS 1.3 REQ_KIND_TLS13_HS + X-Origin-Verify 200/403/400")
+
+            # Verify TLS 1.3 X25519MLKEM768 + ECDSA P-384 (REQ_KIND_TLS13_HS),
+            # pipelined keep-alive bulk GETs (REQ_KIND_SEAL_APP_RECORD), and
+            # NewSessionTicket (REQ_KIND_SEAL_NST) + session resumption
+            pv_sess_file = work_dir / "pv_tls_session.pem"
+            if pv_sess_file.exists():
+                pv_sess_file.unlink()
+
+            def run_pv_s_client(
+                extra_args: list[str], req_bytes: bytes | None = None
+            ) -> str:
+                srv = socket.create_server(("127.0.0.1", 0))
+                port = srv.getsockname()[1]
+                rconn = sw.open_raw_inbound_tcp(timeout=20.0)
+                stop_bridge = threading.Event()
+
+                def bridge_fn() -> None:
+                    conn, _ = srv.accept()
+                    conn.settimeout(0.05)
+                    srv.close()
+                    sent_off = 0
+                    try:
+                        while not stop_bridge.is_set():
+                            try:
+                                data = conn.recv(4096)
+                                if data:
+                                    sw.send_raw_inbound_tcp(rconn, data, max_chunk=1360)
+                            except socket.timeout:
+                                pass
+                            with sw._lock:
+                                avail = bytes(rconn["rx_buf"][sent_off:])
+                            if avail:
+                                conn.sendall(avail)
+                                sent_off += len(avail)
+                            if rconn["closed_ev"].is_set() and sent_off >= len(rconn["rx_buf"]):
+                                break
+                    finally:
+                        conn.close()
+
+                bt = threading.Thread(target=bridge_fn, daemon=True)
+                bt.start()
+                req = (
+                    req_bytes
+                    if req_bytes is not None
+                    else (
+                        f"GET / HTTP/1.1\r\nHost: {DOMAIN}\r\n"
+                        f"X-Origin-Verify: {ORIGIN_VERIFY_TOKEN}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                )
+                try:
+                    proc = subprocess.run(
+                        [
+                            openssl_bin,
+                            "s_client",
+                            "-connect",
+                            f"127.0.0.1:{port}",
+                            "-servername",
+                            DOMAIN,
+                            "-tls1_3",
+                            "-CAfile",
+                            str(inter_ca_crt),
+                            "-verify_return_error",
+                            "-ign_eof",
+                            *extra_args,
+                        ],
+                        input=req,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        timeout=25.0,
+                        check=False,
+                    )
+                    return proc.stdout.decode("utf-8", errors="replace")
+                finally:
+                    stop_bridge.set()
+                    bt.join(timeout=2.0)
+
+            pv_ka_req = (
+                f"GET / HTTP/1.1\r\nHost: {DOMAIN}\r\n"
+                f"X-Origin-Verify: {ORIGIN_VERIFY_TOKEN}\r\n"
+                f"Connection: keep-alive\r\n\r\n"
+            ).encode("ascii")
+            pv_feed_req = (
+                f"GET /feed.xml HTTP/1.1\r\nHost: {DOMAIN}\r\n"
+                f"X-Origin-Verify: {ORIGIN_VERIFY_TOKEN}\r\n"
+                f"Connection: keep-alive\r\n\r\n"
+            ).encode("ascii")
+            pv_close_req = (
+                f"GET / HTTP/1.1\r\nHost: {DOMAIN}\r\n"
+                f"X-Origin-Verify: {ORIGIN_VERIFY_TOKEN}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            out_pv_ka = run_pv_s_client(
+                ["-groups", "X25519MLKEM768:X25519"],
+                req_bytes=pv_ka_req + pv_feed_req + pv_close_req,
+            )
+            assert "Negotiated TLS1.3 group: X25519MLKEM768" in out_pv_ka, (
+                f"pod-vault keep-alive did not negotiate X25519MLKEM768:\n{out_pv_ka}"
+            )
+            assert out_pv_ka.count("HTTP/1.1 200 OK") == 3, (
+                f"expected 3 keep-alive 200 OK responses in Scenario 9:\n{out_pv_ka}"
+            )
+            print("  [PASS] pod-vault (3) 3x keep-alive HTTP 200 OK (REQ_KIND_SEAL_APP_RECORD)")
+
+            out_pv_full = run_pv_s_client(
+                ["-groups", "X25519MLKEM768:X25519", "-sess_out", str(pv_sess_file)]
+            )
+            assert "HTTP/1.1 200 OK" in out_pv_full, (
+                f"pod-vault full handshake failed:\n{out_pv_full}"
+            )
+            assert pv_sess_file.is_file() and pv_sess_file.stat().st_size > 0, (
+                f"pod-vault full handshake did not issue NewSessionTicket:\n{out_pv_full}"
+            )
+            out_pv_resumed = run_pv_s_client(
+                ["-groups", "X25519MLKEM768:X25519", "-sess_in", str(pv_sess_file)]
+            )
+            assert "HTTP/1.1 200 OK" in out_pv_resumed, (
+                f"pod-vault resumed handshake failed:\n{out_pv_resumed}"
+            )
+            assert "Reused, TLSv1.3" in out_pv_resumed, (
+                f"pod-vault session ticket not reused (expected Reused, TLSv1.3):\n{out_pv_resumed}"
+            )
+            print(
+                "  [PASS] pod-vault (4) X25519MLKEM768 + REQ_KIND_SEAL_NST + TLS 1.3 resumption OK"
+            )
+
+            serial_text = "\n".join(qemu.serial_lines)
+            assert "uws: PANIC" not in serial_text, (
+                f"Scenario 9 unexpected PANIC:\n{serial_text}"
+            )
+        finally:
+            sw.stop()
+            qemu.stop()
+        print("[PASS] Scenario 9")
 
 def main() -> int:
     parser = argparse.ArgumentParser(

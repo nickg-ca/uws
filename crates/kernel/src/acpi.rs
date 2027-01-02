@@ -57,6 +57,11 @@ pub struct BootSeedPage {
     /// (`slab_phys[c]` for `c in 0..online_cores`, `0` otherwise; strictly public, 0 secrets).
     /// S2.2/S2.3 compute `buddy_rx_ct_dma_phys = slab_phys[c ^ 1] + 0x6000`.
     pub slab_phys: [u64; MAX_CORES],
+    /// Public NIC MAC address written by Core 0 before locking `BOOT_SEED_BASE` `R-- | NX`,
+    /// allowing Vault Cores `2p + 1` (which unmap `LIVE_NET` and `LIVE_NIC` under
+    /// `--features pod-vault`) to tag ephemeral DRBG draws without NIC memory access.
+    pub nic_mac: [u8; 6],
+    pub _pad_mac: [u8; 2],
 }
 
 pub const BOOT_SEED_MAGIC: u64 = 0x5557_5342_5345_4544; // "UWSBSEED"

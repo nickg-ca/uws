@@ -620,6 +620,13 @@ pub fn map_scratch_range(
     }
 }
 
+/// Unmap `num_pages` contiguous 4 KiB pages starting at `vaddr_base` from Core 0's `CR3[0]`
+/// and flush their TLB entries via `invlpg`.
+#[cfg(feature = "pod-vault")]
+pub fn unmap_vma_range_and_flush(vaddr_base: u64, num_pages: usize) -> bool {
+    unmap_scratch_range(vaddr_base, num_pages)
+}
+
 /// Unmap `num_pages` contiguous 4 KiB pages starting at `vaddr_base` from Core 0's `CR3[0]`.
 pub fn unmap_scratch_range(vaddr_base: u64, num_pages: usize) -> bool {
     // SAFETY: single-threaded Core 0 boot before `ARENA` is locked read-only.

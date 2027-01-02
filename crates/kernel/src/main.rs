@@ -97,6 +97,7 @@ const _: () = {
     );
 };
 
+#[cfg(not(feature = "pod-vault"))]
 global_asm!(
     ".global uws_post_ebs_enter_run_network",
     "uws_post_ebs_enter_run_network:",
@@ -135,10 +136,65 @@ global_asm!(
     serve_loop = sym serve::serve_loop,
 );
 
+#[cfg(feature = "pod-vault")]
+global_asm!(
+    ".global uws_post_ebs_enter_run_network",
+    "uws_post_ebs_enter_run_network:",
+    "cli",
+    "cld",
+    "lea rsp, [rip + {kstack} + 528384]",
+    "lea rcx, [rip + {live_nic}]",
+    "lea rdx, [rip + {live_content}]",
+    "call {run_network}",
+    "ud2",
+    ".global uws_enter_frontend_serve_loop",
+    "uws_enter_frontend_serve_loop:",
+    "cli",
+    "cld",
+    "mov r8, rcx",
+    "lea rsp, [rip + {kstack} + 528384]",
+    "lea rcx, [rip + {live_nic}]",
+    "lea rdx, [rip + {live_content}]",
+    "call {frontend_serve_loop}",
+    "ud2",
+    ".global uws_ap_enter_frontend_serve_loop",
+    "uws_ap_enter_frontend_serve_loop:",
+    "cli",
+    "cld",
+    "lea rsp, [rip + {kstack} + 528384]",
+    "lea rcx, [rip + {live_nic}]",
+    "lea rdx, [rip + {live_content}]",
+    "xor r8d, r8d",
+    "call {frontend_serve_loop}",
+    "ud2",
+    ".global uws_ap_enter_pod_vault_loop",
+    "uws_ap_enter_pod_vault_loop:",
+    "cli",
+    "cld",
+    "lea rsp, [rip + {kstack} + 528384]",
+    "lea rcx, [rip + {live_content}]",
+    "call {pod_vault_worker_loop}",
+    "ud2",
+    kstack = sym mmu::KERNEL_STACK,
+    live_nic = sym LIVE_NIC,
+    live_content = sym LIVE_CONTENT,
+    run_network = sym serve::run_network,
+    frontend_serve_loop = sym serve::frontend_serve_loop,
+    pod_vault_worker_loop = sym serve::pod_vault_worker_loop,
+);
+
 unsafe extern "C" {
     fn uws_post_ebs_enter_run_network() -> !;
+    #[cfg(not(feature = "pod-vault"))]
     fn uws_enter_serve_loop(not_after_unix: u64) -> !;
+    #[cfg(not(feature = "pod-vault"))]
     pub(crate) fn uws_ap_enter_serve_loop() -> !;
+    #[cfg(feature = "pod-vault")]
+    fn uws_enter_frontend_serve_loop(not_after_unix: u64) -> !;
+    #[cfg(feature = "pod-vault")]
+    pub(crate) fn uws_ap_enter_frontend_serve_loop() -> !;
+    #[cfg(feature = "pod-vault")]
+    pub(crate) fn uws_ap_enter_pod_vault_loop() -> !;
 }
 
 /// Stage `nic` and `content` into `.bss` (`LIVE_NIC` / `LIVE_CONTENT`) after re-verifying
@@ -457,10 +513,17 @@ extern "sysv64" fn kernel_post_ebs(usable_bytes: u64, regions: usize) -> ! {
             desc_size,
         );
     }
-    // 3. Enter M2/M3-certified `uws_enter_serve_loop -> serve_loop` with full 512 KiB stack.
-    // SAFETY: `ARENA` locked `R--`, `verify_smp_arenas_isolated_exec` passed, `LIVE_NIC` &
+    // 3. Enter M2/M3-certified serve loop with full 512 KiB stack.
+    // SAFETY: `ARENA` locked `R--`, hardware MMU isolation verified, `LIVE_NIC` &
     // `LIVE_CONTENT` initialized.
-    unsafe { uws_enter_serve_loop(not_after_unix) }
+    #[cfg(not(feature = "pod-vault"))]
+    unsafe {
+        uws_enter_serve_loop(not_after_unix)
+    }
+    #[cfg(feature = "pod-vault")]
+    unsafe {
+        uws_enter_frontend_serve_loop(not_after_unix)
+    }
 }
 
 /// Obtain the final memory map and call `ExitBootServices`. After this we own

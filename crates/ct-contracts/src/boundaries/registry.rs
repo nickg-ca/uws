@@ -28,6 +28,7 @@ use uws_ct_explorer::contracts::types::{
 /// Shared kernel steady-state context used to construct declared `FnSpec`s for all 19 modules.
 pub struct KernelContractEnv<'a> {
     pub m3_mode: bool,
+    pub pod_vault_role: Option<u64>,
     pub rdata_parts: Vec<(RegionKind, u64, u64)>,
     pub pe: &'a PeSections,
     pub symbols: &'a [(u64, String)],
@@ -251,6 +252,20 @@ impl<'a> KernelContractEnv<'a> {
                     ));
             if !include {
                 continue;
+            }
+            if g.name == "POD_VAULT_SCRUB_ROLE" {
+                if let Some(role) = self.pod_vault_role {
+                    let ridx = b.add_static_region(
+                        RegionKind::StackArgRo,
+                        g.base,
+                        g.len,
+                        RegionDefault::PubUnknown,
+                        false,
+                        false,
+                    );
+                    b.set_entry_override_const_u64(ridx, 0, role);
+                    continue;
+                }
             }
             if self.m3_mode {
                 let specs = secrecy_global_region_specs(g)?;
@@ -686,7 +701,14 @@ pub fn compute_and_verify_secrecy_reachability(
     Ok(map)
 }
 
-fn build_for_kernel_with_mode(
+/// Build a declared M2 or M3 contract table rooted at an explicit symbol `root_sym`.
+///
+/// When `only_reachable_from_root` is `true` (used by `--features pod-vault` dual roots
+/// `frontend_serve_loop` and `pod_vault_worker_loop`), only boundary contracts reachable
+/// from `root_sym` (present in `func_static_refs`, plus `IsrEoi`) are built. In `m3_mode`,
+/// every reachable contract must declare `in_secrecy_steady_state() == true`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_for_kernel_with_root(
     pe: &PeSections,
     symbols: &[(u64, String)],
     globals: &[StaticGlobalRegion],
@@ -694,6 +716,8 @@ fn build_for_kernel_with_mode(
     isr_entry_rip: u64,
     placement: SteadyStatePlacement,
     m3_mode: bool,
+    root_sym: &str,
+    only_reachable_from_root: bool,
 ) -> Result<BoundaryContractTable, String> {
     placement.validate_disjoint_with_image(pe, globals)?;
     let (content_blob_vma, content_blob_len) = find_content_blob_slice(pe, symbols)?;
@@ -715,10 +739,9 @@ fn build_for_kernel_with_mode(
     };
     let reg = super::contract_dsl::load_source_contracts()?;
     let all_ids = uws_ct_explorer::contracts::types::all_module_ids();
-    let root_sym = if m3_mode { "serve_loop" } else { "run_network" };
     let root_rip = find_module_rip(symbols, root_sym)
         .ok_or_else(|| format!("missing `{root_sym}` symbol for bottom-up stack budgets"))?;
-    let reach = if m3_mode && !func_static_refs.is_empty() {
+    let reach = if !only_reachable_from_root && m3_mode && !func_static_refs.is_empty() {
         Some(compute_and_verify_secrecy_reachability(
             symbols,
             func_static_refs,
@@ -727,16 +750,36 @@ fn build_for_kernel_with_mode(
     } else {
         None
     };
+    let mut selected_ids: Vec<(BoundaryModuleId, u64)> = Vec::new();
     let mut boundary_rips: HashSet<u64> = HashSet::new();
     for &id in &all_ids {
-        if let Some(ref reach_map) = reach {
+        if only_reachable_from_root {
+            if let Some(rip) = find_module_rip(symbols, id.fn_suffix()) {
+                if id == BoundaryModuleId::IsrEoi || func_static_refs.contains_key(&rip) {
+                    if m3_mode
+                        && !id.in_secrecy_steady_state()
+                        && id != BoundaryModuleId::ArchIdleWait
+                    {
+                        return Err(format!(
+                            "pod-vault M3 reachability mismatch for root `{root_sym}`: `{}` (suffix=`{}`) is reachable but declared in_m3=false",
+                            id.name(),
+                            id.fn_suffix()
+                        ));
+                    }
+                    boundary_rips.insert(rip);
+                    selected_ids.push((id, rip));
+                }
+            }
+        } else if let Some(ref reach_map) = reach {
             if let Some(SecrecyModuleReachability::InM3 { rip }) = reach_map.get(&id) {
                 boundary_rips.insert(*rip);
+                selected_ids.push((id, *rip));
             }
         } else if m3_mode && !id.in_secrecy_steady_state() {
             continue;
         } else if let Some(rip) = find_module_rip(symbols, id.fn_suffix()) {
             boundary_rips.insert(rip);
+            selected_ids.push((id, rip));
         }
     }
     let stack_budgets = super::stack_budgets::compute_bottom_up_stack_budgets(
@@ -745,8 +788,18 @@ fn build_for_kernel_with_mode(
         &boundary_rips,
         root_rip,
     )?;
+    let pod_vault_role = if only_reachable_from_root {
+        match root_sym {
+            "frontend_serve_loop" => Some(1u64),
+            "pod_vault_worker_loop" => Some(2u64),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let env = KernelContractEnv {
         m3_mode,
+        pod_vault_role,
         rdata_parts,
         pe,
         symbols,
@@ -761,20 +814,34 @@ fn build_for_kernel_with_mode(
     };
     let mut table = BoundaryContractTable::with_placement(placement);
     table.m3_mode = m3_mode;
-    for &id in &all_ids {
-        if let Some(ref reach_map) = reach {
-            if let Some(SecrecyModuleReachability::InM3 { rip }) = reach_map.get(&id) {
-                let contract = env.build_module_contract(id, *rip, reg)?;
-                table.insert(contract);
-            }
-        } else if m3_mode && !id.in_secrecy_steady_state() {
-            continue;
-        } else if let Some(rip) = find_module_rip(symbols, id.fn_suffix()) {
-            let contract = env.build_module_contract(id, rip, reg)?;
-            table.insert(contract);
-        }
+    for (id, rip) in selected_ids {
+        let contract = env.build_module_contract(id, rip, reg)?;
+        table.insert(contract);
     }
     Ok(table)
+}
+
+fn build_for_kernel_with_mode(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    globals: &[StaticGlobalRegion],
+    func_static_refs: &HashMap<u64, HashSet<u64>>,
+    isr_entry_rip: u64,
+    placement: SteadyStatePlacement,
+    m3_mode: bool,
+) -> Result<BoundaryContractTable, String> {
+    let root_sym = if m3_mode { "serve_loop" } else { "run_network" };
+    build_for_kernel_with_root(
+        pe,
+        symbols,
+        globals,
+        func_static_refs,
+        isr_entry_rip,
+        placement,
+        m3_mode,
+        root_sym,
+        false,
+    )
 }
 
 /// Load all source-declared `@ct_contract` annotations and return all known `BoundaryModuleId`s

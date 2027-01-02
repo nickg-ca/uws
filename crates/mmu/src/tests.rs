@@ -1812,3 +1812,102 @@ fn buddy_pod_isolation_negative_tests() {
         ));
     }
 }
+
+#[test]
+fn pod_vault_isolation_positive_and_negative_tests() {
+    use crate::{
+        MAX_POD_VAULT_UNMAPPED_RANGES, MMIO_ISR_BASE, MMIO_NOTIFY_BASE, PodVaultConfig, VmaRange,
+        unmap_vma_range, verify_pod_vault_isolated_exec,
+    };
+
+    for num_cores in [2usize, 4] {
+        let (mut arenas, cfg, shared_ro, sw, mmio, layout) = build_buddy_cluster(num_cores);
+        // Pick safe private `.bss` pages strictly inside `sections[2]`, disjoint from guards/ARENA/mmap_buf.
+        let vault_va = (layout.k_stack_usable_start + 10 * PAGE_SIZE) as u64;
+        let fake_net_va = (layout.k_stack_usable_start + 20 * PAGE_SIZE) as u64;
+        let mut nic_ranges = [VmaRange {
+            start_va: 0,
+            num_pages: 0,
+        }; MAX_POD_VAULT_UNMAPPED_RANGES];
+        nic_ranges[0] = VmaRange {
+            start_va: MMIO_NOTIFY_BASE as u64,
+            num_pages: 2,
+        };
+        nic_ranges[1] = VmaRange {
+            start_va: MMIO_ISR_BASE as u64,
+            num_pages: 1,
+        };
+        nic_ranges[2] = VmaRange {
+            start_va: fake_net_va,
+            num_pages: 2,
+        };
+        let pv = PodVaultConfig {
+            vault_page_va: vault_va,
+            nic_unmapped_ranges: nic_ranges,
+            num_nic_ranges: 3,
+        };
+
+        // Before splitting, verifier MUST reject (Frontend still maps `vault_va`, Vault still maps NIC).
+        {
+            let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+            assert!(!verify_pod_vault_isolated_exec(
+                &refs, &cfg, &pv, &shared_ro, &sw, &mmio
+            ));
+        }
+
+        // Apply exact S2.5 pod-vault split:
+        // - Even cores (Frontend 2p): unmap `vault_va`
+        // - Odd cores (Vault 2p + 1): keep `vault_va` RW- | NX, unmap all `nic_ranges`
+        for (c, arena) in arenas.iter_mut().enumerate() {
+            if c % 2 == 0 {
+                unmap_vma_range(arena, vault_va, 1).unwrap();
+            } else {
+                for r in nic_ranges.iter().take(pv.num_nic_ranges) {
+                    unmap_vma_range(arena, r.start_va, r.num_pages).unwrap();
+                }
+            }
+        }
+
+        {
+            let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+            assert!(
+                verify_pod_vault_isolated_exec(&refs, &cfg, &pv, &shared_ro, &sw, &mmio),
+                "expected pod-vault isolation to pass for {num_cores} cores"
+            );
+        }
+
+        // Negative 1: Odd core count (1 core) rejected.
+        {
+            let refs = [arenas[0].as_ref()];
+            assert!(!verify_pod_vault_isolated_exec(
+                &refs, &cfg, &pv, &shared_ro, &sw, &mmio
+            ));
+        }
+
+        // Negative 2: Frontend Core 0 remapping `vault_va` rejected.
+        {
+            let rw_flags = PTE_PRESENT | PTE_WRITABLE | PTE_ACCESSED | PTE_DIRTY | PTE_NX;
+            arenas[0]
+                .map_page_4k(vault_va, 0x6400_0000, rw_flags)
+                .unwrap();
+            let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+            assert!(!verify_pod_vault_isolated_exec(
+                &refs, &cfg, &pv, &shared_ro, &sw, &mmio
+            ));
+            unmap_vma_range(&mut arenas[0], vault_va, 1).unwrap();
+        }
+
+        // Negative 3: Vault Core 1 remapping `MMIO_NOTIFY_BASE` rejected.
+        {
+            let uc_rw =
+                PTE_PRESENT | PTE_WRITABLE | PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_DIRTY | PTE_NX;
+            arenas[1]
+                .map_page_4k(MMIO_NOTIFY_BASE as u64, mmio[1].start_phys, uc_rw)
+                .unwrap();
+            let refs: std::vec::Vec<&PageTableArena> = arenas.iter().map(|a| a.as_ref()).collect();
+            assert!(!verify_pod_vault_isolated_exec(
+                &refs, &cfg, &pv, &shared_ro, &sw, &mmio
+            ));
+        }
+    }
+}

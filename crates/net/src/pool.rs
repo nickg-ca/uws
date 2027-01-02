@@ -3,7 +3,11 @@ use uws_tls::aead::{ct_barrier_u64, zeroize_32};
 use uws_tls::sha256::sha256;
 use vstd::prelude::*;
 
-use crate::buddy::{BUDDY_CH_WIRE_CAP, BuddyAeadKeyIv, BuddyHsSecrets, BuddyReqPub};
+use crate::buddy::{
+    BUDDY_CH_WIRE_CAP, BuddyAeadKeyIv, BuddyHsSecrets, BuddyNstReqSecrets, BuddyReqPub,
+};
+#[cfg(verus_only)]
+use crate::buddy::{REQ_KIND_NONE, REQ_KIND_SEAL_NST, REQ_KIND_TLS13_HS};
 use crate::ipv6::*;
 use crate::l2_l3::*;
 use crate::tcp::*;
@@ -4208,6 +4212,699 @@ impl NetState {
             }
         }
         ok
+    }
+
+    // ========================================================================
+    // Stage 2.5 Pod-Vault Frontend Entrypoints (ZERO `TlsServerConfig` Access)
+    // ========================================================================
+
+    fn tls_handle_slot_no_vault<'a>(
+        &mut self,
+        idx: usize,
+        content: &Content<'a>,
+        src_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        seg: &TcpSegment<'_>,
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            idx < TLS_POOL_SIZE,
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        assert((self.tls@[idx as int]).wf());
+        let ip_id = self.next_ip_id();
+        let hw_offloads = self.tx_offload_flags;
+        let mut meta = TxMeta::plain();
+        let (r, planned) = self.tls[idx].handle_segment_ex_no_vault(
+            content,
+            src_mac,
+            my_mac,
+            my_ip,
+            ip_id,
+            seg,
+            tx,
+            hw_offloads,
+            &mut meta,
+        );
+        let status = self.tls[idx].resp_status;
+        proof {
+            assert forall|j: int| 0 <= j < TLS_POOL_SIZE implies (#[trigger] self.tls@[j]).wf() by {
+                if j != idx as int {
+                    assert((old(self).tls@[j]).wf());
+                }
+            }
+        }
+        match r {
+            Some(n) => {
+                self.tls_post_handle_slot(idx, status, planned, false, false, meta);
+                Some(n)
+            }
+            None => {
+                self.tls_post_handle_slot(idx, status, planned, false, false, meta);
+                None
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn handle_https_v6_frame_no_vault<'a>(
+        &mut self,
+        content: &Content<'a>,
+        eth: &EthFrame<'_>,
+        ip: &Ipv6Packet<'_>,
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+            ip.payload@.len() <= 0xffff,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        if !mac_eq(&eth.dst_mac, &self.mac)
+            || !mac_is_valid_unicast(&eth.src_mac)
+            || !is_valid_unicast_ipv6(&ip.src)
+            || !self.ipv6.owns_local_ip(&ip.dst)
+            || is_link_local_ipv6(&ip.src) != is_link_local_ipv6(&ip.dst)
+        {
+            return None;
+        }
+        if !tcp_ipv6_checksum_valid(&ip.src, &ip.dst, ip.payload) {
+            return None;
+        }
+        let Some(seg) = TcpSegment::parse(ip.payload) else {
+            return None;
+        };
+        if seg.dst_port != HTTPS_PORT || (seg.flags & (TCP_SYN | TCP_RST)) == (TCP_SYN | TCP_RST) {
+            return None;
+        }
+        let Some(reply_mac) = self.resolve_reply_mac_v6(&eth.src_mac, &ip.src) else {
+            return None;
+        };
+        let my_mac = self.mac;
+        let my_ip = self.ip;
+        let local_ip6 = ip.dst;
+
+        if (seg.flags & TCP_SYN) != 0 && (seg.flags & TCP_ACK) == 0 {
+            if let Some(idx) =
+                self.find_matching_tls_slot_v6(&ip.src, &local_ip6, seg.src_port, seg.dst_port)
+            {
+                if !self.tls_slot(idx).is_reclaimable() {
+                    return self.tls_handle_slot_no_vault(
+                        idx, content, &reply_mac, &my_mac, &my_ip, &seg, tx,
+                    );
+                }
+                self.tls_close_slot(idx);
+            }
+            let (syn_mss, syn_wscale_opt) = TcpSegment::parse_syn_options(ip.payload, true);
+            let data6 = encode_syn_cookie_data6(syn_mss, syn_wscale_opt, true);
+            let cookie = compute_syn_cookie_v6(
+                &self.isn_secret,
+                &ip.src,
+                seg.src_port,
+                &local_ip6,
+                seg.dst_port,
+                seg.seq,
+                self.syn_cookie_epoch,
+                data6,
+            );
+            let n = if syn_wscale_opt.is_some() {
+                TlsTcpConn::write_syn_ack_frame_wscale(
+                    tx,
+                    &reply_mac,
+                    &my_mac,
+                    &my_ip,
+                    &self.router,
+                    true,
+                    &local_ip6,
+                    &ip.src,
+                    0,
+                    seg.dst_port,
+                    seg.src_port,
+                    cookie,
+                    seq_add(seg.seq, 1),
+                    TCP_ADV_WND,
+                )
+            } else {
+                TlsTcpConn::write_syn_ack_frame_no_wscale(
+                    tx,
+                    &reply_mac,
+                    &my_mac,
+                    &my_ip,
+                    &self.router,
+                    true,
+                    &local_ip6,
+                    &ip.src,
+                    0,
+                    seg.dst_port,
+                    seg.src_port,
+                    cookie,
+                    seq_add(seg.seq, 1),
+                    TCP_ADV_WND,
+                )
+            };
+            return Some(n);
+        }
+
+        if let Some(idx) =
+            self.find_matching_tls_slot_v6(&ip.src, &local_ip6, seg.src_port, seg.dst_port)
+        {
+            return self.tls_handle_slot_no_vault(
+                idx, content, &reply_mac, &my_mac, &my_ip, &seg, tx,
+            );
+        }
+
+        if (seg.flags & TCP_ACK) != 0 && (seg.flags & (TCP_SYN | TCP_RST | TCP_FIN)) == 0 {
+            let client_isn = seq_sub(seg.seq, 1);
+            let cookie = seq_sub(seg.ack, 1);
+            if verify_syn_cookie_v6(
+                &self.isn_secret,
+                &ip.src,
+                seg.src_port,
+                &local_ip6,
+                seg.dst_port,
+                client_isn,
+                cookie,
+                self.syn_cookie_epoch,
+            ) {
+                if let Some(raw_idx) = self.find_allocatable_tls_slot_for_ip6(&ip.src) {
+                    let idx = raw_idx % TLS_POOL_SIZE;
+                    self.tls_accept_cookie_slot_v6(
+                        idx,
+                        &reply_mac,
+                        &ip.src,
+                        &local_ip6,
+                        seg.src_port,
+                        seg.dst_port,
+                        cookie,
+                        seg.seq,
+                        seg.window,
+                    );
+                    return self.tls_handle_slot_no_vault(
+                        idx, content, &reply_mac, &my_mac, &my_ip, &seg, tx,
+                    );
+                }
+                return None;
+            }
+        }
+        write_closed_rst_reply_v6(
+            tx,
+            &eth.dst_mac,
+            &reply_mac,
+            &my_mac,
+            &local_ip6,
+            &ip.src,
+            &seg,
+        )
+    }
+
+    #[inline(never)]
+    /// @ct_contract(m3, dae(self), content, globals(LIVE_NET), len(rx = 14..=2048), dae_len(tx = 16352), tx_modes(tx, sink_pub_secret), alt_untouched(tx), ret = opt_usize(0..=16352))
+    pub fn handle_frame_v6_https_no_vault<'a>(
+        &mut self,
+        content: &Content<'a>,
+        rx: &[u8],
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            rx@.len() >= ETH_HDR_LEN,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        self.last_tx_meta = TxMeta::plain();
+        if rx.len() < ETH_HDR_LEN + IPV6_HDR_LEN {
+            return None;
+        }
+        let Some(eth) = EthFrame::parse(rx) else {
+            return None;
+        };
+        if eth.ethertype != ETHERTYPE_IPV6 {
+            return None;
+        }
+        let Some(ip) = Ipv6Packet::parse(eth.payload) else {
+            return None;
+        };
+        if ip.next_header == IPV4_PROTO_TCP {
+            return self.handle_https_v6_frame_no_vault(content, &eth, &ip, tx);
+        }
+        if ip.next_header == IPV4_PROTO_UDP {
+            return self.handle_dhcpv6_frame(rx, tx);
+        }
+        self.handle_ipv6_control_frame(rx, tx)
+    }
+
+    #[inline(never)]
+    /// @ct_contract(m3, dae(self), content, globals(LIVE_NET), m3_raw_reg(ip_id), len(rx = 54..=2048), dae_len(tx = 16352), tx_modes(tx, sink_pub_secret), alt_untouched(tx), ret = opt_usize(0..=16352))
+    fn handle_https_v4_frame_no_vault<'a>(
+        &mut self,
+        content: &Content<'a>,
+        rx: &[u8],
+        ip_id: u16,
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        let Some(eth) = EthFrame::parse(rx) else {
+            return None;
+        };
+        if eth.ethertype != ETHERTYPE_IPV4 {
+            return None;
+        }
+        let Some(ip) = Ipv4Packet::parse(eth.payload) else {
+            return None;
+        };
+        if ip.proto != IPV4_PROTO_TCP
+            || self.phase != PHASE_BOUND
+            || !ipv4_eq(&ip.dst, &self.ip)
+            || !tcp_ipv4_checksum_valid(&ip.src, &ip.dst, ip.payload)
+        {
+            return None;
+        }
+        let Some(seg) = TcpSegment::parse(ip.payload) else {
+            return None;
+        };
+        if seg.dst_port != HTTPS_PORT {
+            return None;
+        }
+        let bcast_mac = [0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff];
+        if !self.router_mac_known
+            && ipv4_eq(&ip.src, &self.router)
+            && !mac_eq(&eth.src_mac, &bcast_mac)
+        {
+            self.router_mac = eth.src_mac;
+            self.router_mac_known = true;
+        }
+        let my_mac = self.mac;
+        let my_ip = self.ip;
+
+        if (seg.flags & (TCP_SYN | TCP_RST)) == (TCP_SYN | TCP_RST)
+            || !mac_eq(&eth.dst_mac, &self.mac)
+            || (eth.src_mac[0] & 1u8) != 0
+            || !is_valid_unicast_ipv4(&ip.src)
+        {
+            return None;
+        }
+
+        if (seg.flags & TCP_SYN) != 0 && (seg.flags & TCP_ACK) == 0 {
+            if let Some(idx) = self.find_matching_tls_slot(&ip.src, seg.src_port, seg.dst_port) {
+                if !self.tls_slot(idx).is_reclaimable() {
+                    return self.tls_handle_slot_no_vault(
+                        idx, content, &eth.src_mac, &my_mac, &my_ip, &seg, tx,
+                    );
+                }
+                self.tls_close_slot(idx);
+            }
+            let (syn_mss, syn_wscale_opt) = TcpSegment::parse_syn_options(ip.payload, false);
+            let data6 = encode_syn_cookie_data6(syn_mss, syn_wscale_opt, false);
+            let cookie = compute_syn_cookie(
+                &self.isn_secret,
+                &ip.src,
+                seg.src_port,
+                &my_ip,
+                seg.dst_port,
+                seg.seq,
+                self.syn_cookie_epoch,
+                data6,
+            );
+            let n = if syn_wscale_opt.is_some() {
+                TlsTcpConn::write_syn_ack_frame_wscale(
+                    tx,
+                    &eth.src_mac,
+                    &my_mac,
+                    &my_ip,
+                    &ip.src,
+                    false,
+                    &self.ipv6.ll,
+                    &self.ipv6.addr,
+                    ip_id,
+                    seg.dst_port,
+                    seg.src_port,
+                    cookie,
+                    seq_add(seg.seq, 1),
+                    TCP_ADV_WND,
+                )
+            } else {
+                TlsTcpConn::write_syn_ack_frame_no_wscale(
+                    tx,
+                    &eth.src_mac,
+                    &my_mac,
+                    &my_ip,
+                    &ip.src,
+                    false,
+                    &self.ipv6.ll,
+                    &self.ipv6.addr,
+                    ip_id,
+                    seg.dst_port,
+                    seg.src_port,
+                    cookie,
+                    seq_add(seg.seq, 1),
+                    TCP_ADV_WND,
+                )
+            };
+            return Some(n);
+        }
+
+        if let Some(idx) = self.find_matching_tls_slot(&ip.src, seg.src_port, seg.dst_port) {
+            return self.tls_handle_slot_no_vault(
+                idx, content, &eth.src_mac, &my_mac, &my_ip, &seg, tx,
+            );
+        }
+
+        if (seg.flags & TCP_ACK) != 0 && (seg.flags & (TCP_SYN | TCP_RST | TCP_FIN)) == 0 {
+            let client_isn = seq_sub(seg.seq, 1);
+            let cookie = seq_sub(seg.ack, 1);
+            if verify_syn_cookie(
+                &self.isn_secret,
+                &ip.src,
+                seg.src_port,
+                &my_ip,
+                seg.dst_port,
+                client_isn,
+                cookie,
+                self.syn_cookie_epoch,
+            ) {
+                if let Some(raw_idx) = self.find_allocatable_tls_slot_for_ip(&ip.src) {
+                    let idx = raw_idx % TLS_POOL_SIZE;
+                    self.tls_accept_cookie_slot(
+                        idx,
+                        &eth.src_mac,
+                        &ip.src,
+                        seg.src_port,
+                        seg.dst_port,
+                        cookie,
+                        seg.seq,
+                        seg.window,
+                    );
+                    return self.tls_handle_slot_no_vault(
+                        idx, content, &eth.src_mac, &my_mac, &my_ip, &seg, tx,
+                    );
+                }
+                return None;
+            }
+        }
+        write_closed_rst_reply(
+            tx,
+            &eth.dst_mac,
+            &eth.src_mac,
+            &my_mac,
+            &my_ip,
+            &ip.src,
+            ip_id,
+            &seg,
+        )
+    }
+
+    /// Vault-free variant of [`handle_frame_https`] for Frontend Core `2p` under `--features pod-vault`:
+    /// processes ARP/ICMP/DHCP/NDP/SYN cookies/TCP/`TLS_STAGE_APP_DATA` locally while leaving
+    /// `ClientHello` and `ClientFinished` buffered in `rx_buf` for Vault Core `2p + 1` dispatch.
+    #[inline(never)]
+    /// @ct_contract(m3, dae(self), content, globals(LIVE_NET), len(rx = 0..=2048), dae_len(tx = 16352), tx_modes(tx, sink_pub_secret), alt_untouched(tx), ret = opt_usize(0..=16352))
+    pub fn handle_frame_https_no_vault<'a>(
+        &mut self,
+        content: &Content<'a>,
+        rx: &[u8],
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        self.last_tx_meta = TxMeta::plain();
+        if rx.len() >= ETH_HDR_LEN && read_u16_be(rx, 12) == ETHERTYPE_IPV6 {
+            return self.handle_frame_v6_https_no_vault(content, rx, tx);
+        }
+        if rx.len() >= ETH_HDR_LEN + IPV4_HDR_LEN + TCP_MIN_HDR_LEN {
+            if let Some(eth) = EthFrame::parse(rx) {
+                let bcast_mac = [0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff];
+                if mac_eq(&eth.dst_mac, &self.mac) || mac_eq(&eth.dst_mac, &bcast_mac) {
+                    if eth.ethertype == ETHERTYPE_IPV4 {
+                        if let Some(ip) = Ipv4Packet::parse(eth.payload) {
+                            if ip.proto == IPV4_PROTO_TCP
+                                && self.phase == PHASE_BOUND
+                                && ipv4_eq(&ip.dst, &self.ip)
+                                && ip.payload.len() >= TCP_MIN_HDR_LEN
+                                && read_u16_be(ip.payload, 2) == HTTPS_PORT
+                            {
+                                let ip_id = self.next_ip_id();
+                                return self.handle_https_v4_frame_no_vault(content, rx, ip_id, tx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.handle_frame_http(content, rx, tx)
+    }
+
+    /// Peek whether slot `idx` has a complete `ClientHello` (`REQ_KIND_TLS13_HS`) or
+    /// `ClientFinished` (`REQ_KIND_SEAL_NST`) record ready for Vault Core `2p + 1`.
+    pub fn peek_slot_pending_vault_req(&self, idx: usize) -> (res: (u32, usize))
+        requires
+            self.wf(),
+            idx < TLS_POOL_SIZE,
+        ensures
+            res.0 == REQ_KIND_NONE
+                || ((res.0 == REQ_KIND_TLS13_HS || res.0 == REQ_KIND_SEAL_NST)
+                    && 5 <= res.1
+                    && res.1 <= BUDDY_CH_WIRE_CAP),
+    {
+        let idx = (ct_barrier_u64(idx as u64) as usize) % TLS_POOL_SIZE;
+        assert((self.tls@[idx as int]).wf());
+        self.tls[idx].peek_pending_vault_req()
+    }
+
+    /// Stage a `REQ_KIND_TLS13_HS` ClientHello wire record from slot `idx` into `out_wire`.
+    pub fn stage_slot_vault_ch_req(
+        &self,
+        idx: usize,
+        ch_len: usize,
+        out_wire: &mut [u8; BUDDY_CH_WIRE_CAP],
+    ) -> (ok: bool)
+        requires
+            self.wf(),
+            idx < TLS_POOL_SIZE,
+    {
+        let idx = (ct_barrier_u64(idx as u64) as usize) % TLS_POOL_SIZE;
+        assert((self.tls@[idx as int]).wf());
+        if self.tls[idx].state != TCP_ESTABLISHED
+            || self.tls[idx].tls_stage != TLS_STAGE_WAIT_CLIENT_HELLO
+            || self.tls[idx].resp_ready
+            || ch_len < 5
+            || ch_len > BUDDY_CH_WIRE_CAP
+            || ch_len > self.tls[idx].rx_len
+        {
+            return false;
+        }
+        self.tls[idx].copy_rx_prefix(ch_len, out_wire);
+        true
+    }
+
+    /// Stage a `REQ_KIND_SEAL_NST` request from slot `idx` into `(out_req, out_wire, out_sec)`.
+    pub fn stage_slot_vault_nst_req(
+        &self,
+        idx: usize,
+        fin_len: usize,
+        conn_gen: u16,
+        hs_slot: u8,
+        out_req: &mut BuddyReqPub,
+        out_wire: &mut [u8; BUDDY_CH_WIRE_CAP],
+        out_sec: &mut BuddyNstReqSecrets,
+    ) -> (ok: bool)
+        requires
+            self.wf(),
+            idx < TLS_POOL_SIZE,
+    {
+        let idx = (ct_barrier_u64(idx as u64) as usize) % TLS_POOL_SIZE;
+        assert((self.tls@[idx as int]).wf());
+        let ticket_epoch_secs: u32 = (self.syn_cookie_epoch & 0x03ff_ffff) << 6;
+        self.tls[idx].stage_buddy_nst_req(
+            fin_len,
+            idx as u16,
+            conn_gen,
+            hs_slot,
+            ticket_epoch_secs,
+            out_req,
+            out_wire,
+            out_sec,
+        )
+    }
+
+    /// Install a completed Vault Core `REQ_KIND_TLS13_HS` result into slot `idx` without
+    /// touching `LIVE_TLS_CFG`, updating counters, `conn_meta`, and `TX_PENDING`.
+    #[inline(always)]
+    pub fn install_buddy_hs_result_no_vault(
+        &mut self,
+        idx: usize,
+        ch_rec_len: usize,
+        flight_len: usize,
+        flight_bytes: &[u8],
+        cipher_suite: u16,
+        transcript_buf_len: usize,
+        transcript_total_bytes: u64,
+        resumed: bool,
+        has_origin_verify: bool,
+        sec: &BuddyHsSecrets,
+    ) -> (ok: bool)
+        requires
+            old(self).wf(),
+            idx < TLS_POOL_SIZE,
+        ensures
+            final(self).wf(),
+    {
+        let idx = (ct_barrier_u64(idx as u64) as usize) % TLS_POOL_SIZE;
+        assert((self.tls@[idx as int]).wf());
+        let ok = self.tls[idx].install_buddy_hs_result_no_vault(
+            ch_rec_len,
+            flight_len,
+            flight_bytes,
+            cipher_suite,
+            transcript_buf_len,
+            transcript_total_bytes,
+            resumed,
+            has_origin_verify,
+            sec,
+        );
+        proof {
+            assert forall|j: int| 0 <= j < TLS_POOL_SIZE implies (#[trigger] self.tls@[j]).wf() by {
+                if j != idx as int {
+                    assert((old(self).tls@[j]).wf());
+                }
+            }
+        }
+        self.sync_conn_meta(idx);
+        if ok {
+            let is_alert = flight_len == 7
+                && flight_bytes.len() >= 1
+                && flight_bytes[0] == uws_tls::TLS_CONTENT_ALERT;
+            if self.tls_handshakes_started < 0xffff_ffff_ffff_ffff {
+                self.tls_handshakes_started += 1;
+            } else {
+                self.tls_handshakes_started = 0;
+            }
+            if resumed && !is_alert && self.tls_resumptions_served < 0xffff_ffff_ffff_ffff {
+                self.tls_resumptions_served += 1;
+            }
+            if self.tx_rr_quantum == 0 && self.is_tx_pending_mask(idx) {
+                self.active_tx_slot = idx;
+                self.tx_rr_quantum = TX_RR_QUANTUM_MAX - 1;
+            }
+        }
+        ok
+    }
+
+    /// Install a completed Vault Core `REQ_KIND_SEAL_NST` result into slot `idx`,
+    /// immediately processing any pipelined encrypted HTTP request and updating
+    /// `https_requests_served`, `conn_meta`, and `TX_PENDING`.
+    #[inline(always)]
+    pub fn install_buddy_nst_result<'a>(
+        &mut self,
+        idx: usize,
+        content: &Content<'a>,
+        fin_rec_len: usize,
+        nst_ok: bool,
+        has_nst: bool,
+        nst_bytes: &[u8; 117],
+    ) -> (ok: bool)
+        requires
+            old(self).wf(),
+            idx < TLS_POOL_SIZE,
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+        ensures
+            final(self).wf(),
+    {
+        let idx = (ct_barrier_u64(idx as u64) as usize) % TLS_POOL_SIZE;
+        assert((self.tls@[idx as int]).wf());
+        let (ok, planned) = self.tls[idx].install_buddy_nst_result(
+            content,
+            fin_rec_len,
+            nst_ok,
+            has_nst,
+            nst_bytes,
+        );
+        let status = self.tls[idx].resp_status;
+        proof {
+            assert forall|j: int| 0 <= j < TLS_POOL_SIZE implies (#[trigger] self.tls@[j]).wf() by {
+                if j != idx as int {
+                    assert((old(self).tls@[j]).wf());
+                }
+            }
+        }
+        if planned {
+            self.last_https_status = status;
+            if self.https_requests_served < 0xffff_ffff_ffff_ffff {
+                self.https_requests_served += 1;
+            }
+        }
+        self.sync_conn_meta(idx);
+        if ok && self.tx_rr_quantum == 0 && self.is_tx_pending_mask(idx) {
+            self.active_tx_slot = idx;
+            self.tx_rr_quantum = TX_RR_QUANTUM_MAX - 1;
+        }
+        ok
+    }
+
+    /// Close slot `idx`, zeroize its secrets, sync `conn_meta`, and write a TCP `RST|ACK` frame.
+    #[inline(never)]
+    /// @ct_contract(m3, dae(self), globals(LIVE_NET), range(idx = 0..=127), dae_len(tx = 16352), tx_modes(tx, sink_pub_secret), alt_untouched(tx), ret = opt_usize(0..=16352))
+    pub fn close_slot_with_rst(&mut self, idx: usize, tx: &mut [u8]) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            idx < TLS_POOL_SIZE,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        let idx = (ct_barrier_u64(idx as u64) as usize) % TLS_POOL_SIZE;
+        let my_mac = self.mac;
+        let my_ip = self.ip;
+        let ip_id = self.next_ip_id();
+        assert((self.tls@[idx as int]).wf());
+        let r = self.tls[idx].close_and_write_rst(&my_mac, &my_ip, ip_id, tx);
+        self.last_tx_meta = TxMeta::plain();
+        proof {
+            assert forall|j: int| 0 <= j < TLS_POOL_SIZE implies (#[trigger] self.tls@[j]).wf() by {
+                if j != idx as int {
+                    assert((old(self).tls@[j]).wf());
+                }
+            }
+        }
+        self.sync_conn_meta(idx);
+        r
     }
 }
 

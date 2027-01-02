@@ -5156,4 +5156,483 @@ pub fn verify_buddy_pods_isolated_exec(
     true
 }
 
+// ============================================================================
+// Stage 2.5 Pod Key-Vault Privilege Separation (`--features pod-vault`)
+// ============================================================================
+
+/// Maximum number of contiguous NIC/MMIO/network-parser VMA ranges unmapped on Vault Cores.
+pub const MAX_POD_VAULT_UNMAPPED_RANGES: usize = 8;
+
+/// Contiguous 4 KiB-aligned virtual memory range `[start_va, start_va + num_pages * 4096)`.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VmaRange {
+    pub start_va: u64,
+    pub num_pages: usize,
+}
+
+/// Hardware-MMU Pod Key-Vault privilege-separation configuration (`--features pod-vault`).
+///
+/// Requires `num_cores >= 2` and `num_cores % 2 == 0` (paired pods `(2p, 2p + 1)`):
+/// - **Frontend Core `2p`**: `[vault_page_va .. +4096)` (`LIVE_TLS_CFG + 0x2000`) is UNMAPPED!
+/// - **Vault Core `2p + 1`**: `[vault_page_va .. +4096)` is mapped `RW- | NX` (private RAM),
+///   while every range in `nic_unmapped_ranges[0..num_nic_ranges]` (`MMIO_NOTIFY_BASE`,
+///   `MMIO_ISR_BASE`, `LIVE_NET`, `BUFFERS`, `RX_QUEUE_MEM`, `TX_QUEUE_MEM`, `SG_TX_HDRS`)
+///   is UNMAPPED!
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PodVaultConfig {
+    pub vault_page_va: u64,
+    pub nic_unmapped_ranges: [VmaRange; MAX_POD_VAULT_UNMAPPED_RANGES],
+    pub num_nic_ranges: usize,
+}
+
+/// Valid 4 KiB-aligned canonical-lower virtual address range.
+pub open spec fn spec_vma_range_valid(r: VmaRange) -> bool {
+    (r.start_va & 0xfffu64) == 0
+        && (r.start_va as int) + (r.num_pages as int) * 4096 <= CANONICAL_LOWER_LIMIT as int
+}
+
+/// Valid [`PodVaultConfig`] (aligned canonical `vault_page_va` and aligned canonical NIC ranges).
+pub open spec fn spec_pod_vault_config_valid(pv: &PodVaultConfig) -> bool {
+    &&& pv.vault_page_va != 0
+    &&& (pv.vault_page_va & 0xfffu64) == 0
+    &&& (pv.vault_page_va as int) + 4096 <= CANONICAL_LOWER_LIMIT as int
+    &&& pv.num_nic_ranges <= MAX_POD_VAULT_UNMAPPED_RANGES
+    &&& forall|i: int| 0 <= i < pv.num_nic_ranges as int ==>
+        spec_vma_range_valid(#[trigger] pv.nic_unmapped_ranges@[i])
+}
+
+/// Master Stage 2.5 Pod Key-Vault hardware-MMU isolation specification, composed cleanly on top
+/// of [`spec_buddy_pods_isolated`] and [`spec_smp_arenas_isolated`] `(I-1)..(I-5)`:
+///
+/// - `(PV-1)` Even core count `>= 2` (at least one `(Frontend 2p, Vault 2p + 1)` pod).
+/// - `(PV-2)` Frontend Key-Vault Unmapping: on every Frontend Core `c = 2p`, every byte in
+///   `[pv.vault_page_va .. +4096)` translates to `None` (hardware `#PF` on any vault access).
+/// - `(PV-3)` Vault Key-Vault Mapping & Private-Frame Isolation: on every Vault Core `c = 2p + 1`,
+///   `[pv.vault_page_va .. +4096)` translates `RW- | NX` (write-back, supervisor-only, non-huge)
+///   to a core-private RAM frame (so by `(I-5)` NO other core maps that physical vault frame at
+///   ANY canonical VMA!).
+/// - `(PV-4)` Vault NIC/MMIO/Network-Parser Unmapping: on every Vault Core `c = 2p + 1`, every
+///   byte in every `pv.nic_unmapped_ranges[0..pv.num_nic_ranges]` translates to `None`.
+pub open spec fn spec_pod_vault_isolated(
+    arenas: Seq<&PageTableArena>,
+    buddy_cfg: &BuddyPodConfig,
+    pv: &PodVaultConfig,
+    shared_ro_frames: ISet<u64>,
+    single_writer_frames: Seq<(nat, u64)>,
+    mmio_frames: ISet<u64>,
+) -> bool {
+    &&& spec_buddy_pods_isolated(arenas, buddy_cfg, shared_ro_frames, single_writer_frames, mmio_frames)
+    &&& arenas.len() >= 2
+    &&& arenas.len() % 2 == 0
+    &&& spec_pod_vault_config_valid(pv)
+    // (PV-2) Frontend Core `2p`: vault page strictly unmapped
+    &&& forall|c: int, va: u64|
+        0 <= c < arenas.len()
+            && c % 2 == 0
+            && pv.vault_page_va <= va
+            && (va as int) < (pv.vault_page_va as int) + 4096 ==>
+            #[trigger] spec_translate_4level_arena(arenas[c], va) == None::<Translation>
+    // (PV-3) Vault Core `2p + 1`: vault page mapped RW- | NX to a core-private frame
+    &&& forall|c: int, va: u64|
+        0 <= c < arenas.len()
+            && c % 2 == 1
+            && pv.vault_page_va <= va
+            && (va as int) < (pv.vault_page_va as int) + 4096 ==>
+            match #[trigger] spec_translate_4level_arena(arenas[c], va) {
+                Some(tr) => {
+                    &&& tr.writable
+                    &&& !tr.executable
+                    &&& !tr.user
+                    &&& !tr.pwt
+                    &&& !tr.pcd
+                    &&& !tr.global
+                    &&& !tr.is_huge
+                    &&& spec_is_private_frame(
+                        shared_ro_frames,
+                        single_writer_frames,
+                        mmio_frames,
+                        tr.phys & PAGE_MASK,
+                    )
+                },
+                None => false,
+            }
+    // (PV-4) Vault Core `2p + 1`: all NIC/MMIO/network-parser VMA ranges strictly unmapped
+    &&& forall|c: int, ri: int, va: u64|
+        0 <= c < arenas.len()
+            && c % 2 == 1
+            && 0 <= ri < pv.num_nic_ranges as int
+            && (#[trigger] pv.nic_unmapped_ranges@[ri]).start_va <= va
+            && (va as int) < (pv.nic_unmapped_ranges@[ri].start_va as int)
+                + (pv.nic_unmapped_ranges@[ri].num_pages as int) * 4096 ==>
+            #[trigger] spec_translate_4level_arena(arenas[c], va) == None::<Translation>
+}
+
+/// Master Theorem: Stage 2.5 Hardware-MMU Pod Key-Vault Privilege Separation.
+///
+/// Proves that across all paired `(Frontend 2p, Vault 2p + 1)` pods:
+/// 1. All `(I-1)..(I-5)` and Buddy-Pod isolation invariants hold;
+/// 2. Every Frontend Core `2p` has `[vault_page_va .. +4096)` unmapped AND maps ZERO
+///    canonical VMAs to ANY Vault Core `2q + 1`'s physical `LongTermKeyVault` frame;
+/// 3. Every Vault Core `2p + 1` has `vault_page_va` mapped `RW- | NX` and has EVERY NIC/MMIO
+///    and network-parser VMA range (`MMIO_NOTIFY_BASE`, `MMIO_ISR_BASE`, `LIVE_NET`, `BUFFERS`,
+///    `RX_QUEUE_MEM`, `TX_QUEUE_MEM`, `SG_TX_HDRS`) strictly unmapped.
+pub proof fn theorem_smp_pod_vault_isolation(
+    arenas: Seq<&PageTableArena>,
+    buddy_cfg: &BuddyPodConfig,
+    pv: &PodVaultConfig,
+    shared_ro_frames: ISet<u64>,
+    single_writer_frames: Seq<(nat, u64)>,
+    mmio_frames: ISet<u64>,
+)
+    requires
+        spec_pod_vault_isolated(arenas, buddy_cfg, pv, shared_ro_frames, single_writer_frames, mmio_frames),
+    ensures
+        // 1. Frontend Core `2p` cannot access `vault_page_va`
+        forall|c: int, va: u64|
+            0 <= c < arenas.len()
+                && c % 2 == 0
+                && pv.vault_page_va <= va
+                && (va as int) < (pv.vault_page_va as int) + 4096 ==>
+                #[trigger] spec_translate_4level_arena(arenas[c], va) == None::<Translation>,
+        // 2. NO other core `c != v` (in particular NO Frontend Core `2p`) maps Vault Core `v`'s
+        //    physical `LongTermKeyVault` frame at ANY of the `2^48` canonical VMAs!
+        forall|c: int, v: int, va_other: u64|
+            0 <= c < arenas.len()
+                && 0 <= v < arenas.len()
+                && v % 2 == 1
+                && c != v
+                && spec_is_canonical_48(va_other) ==>
+                match (
+                    #[trigger] spec_translate_4level_arena(arenas[c], va_other),
+                    #[trigger] spec_translate_4level_arena(arenas[v], pv.vault_page_va),
+                ) {
+                    (Some(tr_c), Some(tr_v)) => (tr_c.phys & PAGE_MASK) != (tr_v.phys & PAGE_MASK),
+                    _ => true,
+                },
+        // 3. Vault Core `2p + 1` has every NIC/MMIO/network-parser VMA range unmapped
+        forall|c: int, ri: int, va: u64|
+            0 <= c < arenas.len()
+                && c % 2 == 1
+                && 0 <= ri < pv.num_nic_ranges as int
+                && (#[trigger] pv.nic_unmapped_ranges@[ri]).start_va <= va
+                && (va as int) < (pv.nic_unmapped_ranges@[ri].start_va as int)
+                    + (pv.nic_unmapped_ranges@[ri].num_pages as int) * 4096 ==>
+                #[trigger] spec_translate_4level_arena(arenas[c], va) == None::<Translation>,
+{
+    theorem_smp_buddy_pod_isolation(arenas, buddy_cfg, shared_ro_frames, single_writer_frames, mmio_frames);
+    assert forall|c: int, v: int, va_other: u64|
+        0 <= c < arenas.len()
+            && 0 <= v < arenas.len()
+            && v % 2 == 1
+            && c != v
+            && spec_is_canonical_48(va_other) implies
+            match (
+                #[trigger] spec_translate_4level_arena(arenas[c], va_other),
+                #[trigger] spec_translate_4level_arena(arenas[v], pv.vault_page_va),
+            ) {
+                (Some(tr_c), Some(tr_v)) => (tr_c.phys & PAGE_MASK) != (tr_v.phys & PAGE_MASK),
+                _ => true,
+            } by {
+        match (
+            spec_translate_4level_arena(arenas[c], va_other),
+            spec_translate_4level_arena(arenas[v], pv.vault_page_va),
+        ) {
+            (Some(tr_c), Some(tr_v)) => {
+                if (tr_c.phys & PAGE_MASK) == (tr_v.phys & PAGE_MASK) {
+                    assert(spec_is_canonical_48(pv.vault_page_va));
+                    let pa = tr_v.phys & PAGE_MASK;
+                    assert(spec_is_private_frame(shared_ro_frames, single_writer_frames, mmio_frames, pa));
+                    if c < v {
+                        assert(
+                            shared_ro_frames.contains(pa)
+                                || (exists|k: int|
+                                        0 <= k < single_writer_frames.len()
+                                            && (#[trigger] single_writer_frames[k]).1 == pa)
+                                || mmio_frames.contains(pa)
+                        );
+                    } else {
+                        assert(v < c);
+                        assert(
+                            shared_ro_frames.contains(pa)
+                                || (exists|k: int|
+                                        0 <= k < single_writer_frames.len()
+                                            && (#[trigger] single_writer_frames[k]).1 == pa)
+                                || mmio_frames.contains(pa)
+                        );
+                    }
+                    assert(false);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Executable post-build verifier proving [`spec_pod_vault_isolated`] across all paired
+/// `(Frontend 2p, Vault 2p + 1)` pods at runtime before locking `ARENA` and releasing APs,
+/// discharging the preconditions of [`theorem_smp_pod_vault_isolation`].
+#[allow(clippy::manual_is_multiple_of)]
+pub fn verify_pod_vault_isolated_exec(
+    arenas: &[&PageTableArena],
+    buddy_cfg: &BuddyPodConfig,
+    pv: &PodVaultConfig,
+    shared_ro_ranges: &[PhysRange],
+    single_writer_ranges: &[SingleWriterRange],
+    mmio_ranges: &[PhysRange],
+) -> (ok: bool)
+    requires
+        forall|c: int| 0 <= c < arenas@.len() ==> (#[trigger] arenas@[c]).wf(),
+    ensures
+        ok ==> spec_pod_vault_isolated(
+            arenas@,
+            buddy_cfg,
+            pv,
+            spec_phys_ranges_to_set(shared_ro_ranges@),
+            spec_sw_ranges_to_seq(single_writer_ranges@),
+            spec_phys_ranges_to_set(mmio_ranges@),
+        ),
+{
+    if arenas.len() < 2 || arenas.len() % 2 != 0 {
+        return false;
+    }
+    if pv.vault_page_va == 0
+        || (pv.vault_page_va & 0xfffu64) != 0
+        || (pv.vault_page_va as u128) + 4096u128 > (CANONICAL_LOWER_LIMIT as u128)
+        || pv.num_nic_ranges > MAX_POD_VAULT_UNMAPPED_RANGES
+    {
+        return false;
+    }
+    let mut ri: usize = 0;
+    while ri < pv.num_nic_ranges
+        invariant
+            pv.num_nic_ranges <= MAX_POD_VAULT_UNMAPPED_RANGES,
+            0 <= ri <= pv.num_nic_ranges,
+            forall|k: int| 0 <= k < ri as int ==> spec_vma_range_valid(#[trigger] pv.nic_unmapped_ranges@[k]),
+        decreases pv.num_nic_ranges - ri,
+    {
+        let r = pv.nic_unmapped_ranges[ri];
+        if (r.start_va & 0xfffu64) != 0
+            || (r.start_va as u128) + (r.num_pages as u128) * 4096u128
+                > (CANONICAL_LOWER_LIMIT as u128)
+        {
+            return false;
+        }
+        ri += 1;
+    }
+
+    if !verify_buddy_pods_isolated_exec(
+        arenas,
+        buddy_cfg,
+        shared_ro_ranges,
+        single_writer_ranges,
+        mmio_ranges,
+    ) {
+        return false;
+    }
+
+    let mut sri: usize = 0;
+    while sri < shared_ro_ranges.len()
+        invariant
+            0 <= sri <= shared_ro_ranges@.len(),
+            forall|k: int| 0 <= k < sri as int ==> spec_phys_range_valid(#[trigger] shared_ro_ranges@[k]),
+        decreases shared_ro_ranges@.len() - sri,
+    {
+        let r = shared_ro_ranges[sri];
+        if (r.start_phys & 0xfffu64) != 0
+            || (r.start_phys as u128) + (r.num_pages as u128) * 4096u128 > (u64::MAX as u128) + 1u128
+        {
+            return false;
+        }
+        sri += 1;
+    }
+    let mut swi: usize = 0;
+    while swi < single_writer_ranges.len()
+        invariant
+            0 <= swi <= single_writer_ranges@.len(),
+            forall|k: int| 0 <= k < swi as int ==>
+                (#[trigger] single_writer_ranges@[k].start_phys & 0xfffu64) == 0
+                    && (single_writer_ranges@[k].start_phys as int)
+                        + (single_writer_ranges@[k].num_pages as int) * 4096
+                        <= (u64::MAX as int) + 1,
+        decreases single_writer_ranges@.len() - swi,
+    {
+        let r = single_writer_ranges[swi];
+        if (r.start_phys & 0xfffu64) != 0
+            || (r.start_phys as u128) + (r.num_pages as u128) * 4096u128 > (u64::MAX as u128) + 1u128
+        {
+            return false;
+        }
+        swi += 1;
+    }
+    let mut mmi: usize = 0;
+    while mmi < mmio_ranges.len()
+        invariant
+            0 <= mmi <= mmio_ranges@.len(),
+            forall|k: int| 0 <= k < mmi as int ==> spec_phys_range_valid(#[trigger] mmio_ranges@[k]),
+        decreases mmio_ranges@.len() - mmi,
+    {
+        let r = mmio_ranges[mmi];
+        if (r.start_phys & 0xfffu64) != 0
+            || (r.start_phys as u128) + (r.num_pages as u128) * 4096u128 > (u64::MAX as u128) + 1u128
+        {
+            return false;
+        }
+        mmi += 1;
+    }
+
+    let mut c: usize = 0;
+    while c < arenas.len()
+        invariant
+            arenas@.len() >= 2,
+            arenas@.len() % 2 == 0,
+            spec_pod_vault_config_valid(pv),
+            forall|k: int| 0 <= k < arenas@.len() ==> (#[trigger] arenas@[k]).wf(),
+            forall|k: int| 0 <= k < shared_ro_ranges@.len() ==> spec_phys_range_valid(#[trigger] shared_ro_ranges@[k]),
+            forall|k: int| 0 <= k < single_writer_ranges@.len() ==>
+                (#[trigger] single_writer_ranges@[k].start_phys & 0xfffu64) == 0
+                    && (single_writer_ranges@[k].start_phys as int)
+                        + (single_writer_ranges@[k].num_pages as int) * 4096
+                        <= (u64::MAX as int) + 1,
+            forall|k: int| 0 <= k < mmio_ranges@.len() ==> spec_phys_range_valid(#[trigger] mmio_ranges@[k]),
+            0 <= c <= arenas@.len(),
+            forall|k: int, va: u64|
+                0 <= k < c as int
+                    && k % 2 == 0
+                    && pv.vault_page_va <= va
+                    && (va as int) < (pv.vault_page_va as int) + 4096 ==>
+                    #[trigger] spec_translate_4level_arena(arenas@[k], va) == None::<Translation>,
+            forall|k: int, va: u64|
+                0 <= k < c as int
+                    && k % 2 == 1
+                    && pv.vault_page_va <= va
+                    && (va as int) < (pv.vault_page_va as int) + 4096 ==>
+                    match #[trigger] spec_translate_4level_arena(arenas@[k], va) {
+                        Some(tr) => {
+                            &&& tr.writable
+                            &&& !tr.executable
+                            &&& !tr.user
+                            &&& !tr.pwt
+                            &&& !tr.pcd
+                            &&& !tr.global
+                            &&& !tr.is_huge
+                            &&& spec_is_private_frame(
+                                spec_phys_ranges_to_set(shared_ro_ranges@),
+                                spec_sw_ranges_to_seq(single_writer_ranges@),
+                                spec_phys_ranges_to_set(mmio_ranges@),
+                                tr.phys & PAGE_MASK,
+                            )
+                        },
+                        None => false,
+                    },
+            forall|k: int, idx: int, va: u64|
+                0 <= k < c as int
+                    && k % 2 == 1
+                    && 0 <= idx < pv.num_nic_ranges as int
+                    && (#[trigger] pv.nic_unmapped_ranges@[idx]).start_va <= va
+                    && (va as int) < (pv.nic_unmapped_ranges@[idx].start_va as int)
+                        + (pv.nic_unmapped_ranges@[idx].num_pages as int) * 4096 ==>
+                    #[trigger] spec_translate_4level_arena(arenas@[k], va) == None::<Translation>,
+        decreases arenas@.len() - c,
+    {
+        if c % 2 == 0 {
+            if !ap_verify_unmapped_range(arenas[c], pv.vault_page_va, 1) {
+                return false;
+            }
+        } else {
+            let Some(tr) = arenas[c].lookup_effective(pv.vault_page_va) else {
+                return false;
+            };
+            if !tr.writable
+                || tr.executable
+                || tr.user
+                || tr.pwt
+                || tr.pcd
+                || tr.global
+                || tr.is_huge
+            {
+                return false;
+            }
+            let vault_pa = tr.phys & PAGE_MASK;
+            proof { lemma_pte_mask_aligned(tr.phys); }
+            let in_ro = pa_in_phys_ranges_exec(shared_ro_ranges, vault_pa);
+            let (_, in_sw) = check_pa_single_writer_exec(single_writer_ranges, c, vault_pa, false, false);
+            let in_mmio = pa_in_phys_ranges_exec(mmio_ranges, vault_pa);
+            if in_ro || in_sw || in_mmio {
+                return false;
+            }
+            proof {
+                assert forall|va: u64|
+                    pv.vault_page_va <= va && (va as int) < (pv.vault_page_va as int) + 4096 implies
+                    match #[trigger] spec_translate_4level_arena(arenas@[c as int], va) {
+                        Some(tr_va) => {
+                            &&& tr_va.writable
+                            &&& !tr_va.executable
+                            &&& !tr_va.user
+                            &&& !tr_va.pwt
+                            &&& !tr_va.pcd
+                            &&& !tr_va.global
+                            &&& !tr_va.is_huge
+                            &&& spec_is_private_frame(
+                                spec_phys_ranges_to_set(shared_ro_ranges@),
+                                spec_sw_ranges_to_seq(single_writer_ranges@),
+                                spec_phys_ranges_to_set(mmio_ranges@),
+                                tr_va.phys & PAGE_MASK,
+                            )
+                        },
+                        None => false,
+                    } by {
+                    lemma_same_page_translation_offset(arenas@[c as int], pv.vault_page_va, va);
+                    let tr_va = spec_translate_4level_arena(arenas@[c as int], va).unwrap();
+                    let off = (va - pv.vault_page_va) as u64;
+                    assert(tr.phys == vault_pa && vault_pa < (1u64 << 52u64)) by {
+                        lemma_aligned_mod_4k(pv.vault_page_va);
+                        assert((pv.vault_page_va & 0xfffu64) == 0u64);
+                        lemma_translate_to_leaf_entry(arenas@[c as int], pv.vault_page_va);
+                        let pte = spec_leaf_entry_at(
+                            arenas@[c as int],
+                            spec_pml4_idx(pv.vault_page_va),
+                            spec_pdpt_idx(pv.vault_page_va),
+                            spec_pd_idx(pv.vault_page_va),
+                            spec_pt_idx(pv.vault_page_va),
+                        ).unwrap();
+                        let p = pte & PAGE_MASK;
+                        assert((p & PAGE_MASK) == p && p < (1u64 << 52u64) && (p | 0u64) == p) by (bit_vector)
+                            requires p == (pte & PAGE_MASK);
+                        assert(tr.phys == (p | 0u64));
+                    }
+                    lemma_or_eq_add_4k(vault_pa, off);
+                    lemma_phys_or_off_mask(vault_pa, off);
+                    assert((tr_va.phys & PAGE_MASK) == vault_pa);
+                }
+            }
+
+            let mut idx: usize = 0;
+            while idx < pv.num_nic_ranges
+                invariant
+                    0 <= c < arenas@.len(),
+                    arenas@[c as int].wf(),
+                    spec_pod_vault_config_valid(pv),
+                    0 <= idx <= pv.num_nic_ranges,
+                    forall|j: int, va: u64|
+                        0 <= j < idx as int
+                            && (#[trigger] pv.nic_unmapped_ranges@[j]).start_va <= va
+                            && (va as int) < (pv.nic_unmapped_ranges@[j].start_va as int)
+                                + (pv.nic_unmapped_ranges@[j].num_pages as int) * 4096 ==>
+                            #[trigger] spec_translate_4level_arena(arenas@[c as int], va) == None::<Translation>,
+                decreases pv.num_nic_ranges - idx,
+            {
+                let r = pv.nic_unmapped_ranges[idx];
+                if !ap_verify_unmapped_range(arenas[c], r.start_va, r.num_pages) {
+                    return false;
+                }
+                idx += 1;
+            }
+        }
+        c += 1;
+    }
+    true
+}
+
 } // verus!

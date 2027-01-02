@@ -8,11 +8,12 @@
 
 use uws_content_format::Content;
 use uws_http::CachedResponse;
-use uws_tls::aead::{TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256, zeroize_32};
+use uws_tls::aead::{TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256, zeroize_32, zeroize_64};
 use uws_tls::record::encrypt_tls13_record;
 use uws_tls::{
     TLS_CONTENT_ALERT, TLS_CONTENT_APPLICATION_DATA, TLS_CONTENT_HANDSHAKE,
     Tls13ResumableSessionKeys, TrafficKeys, check_record_complete,
+    verify_client_finished_and_issue_ticket_opt,
 };
 use vstd::prelude::*;
 
@@ -105,7 +106,8 @@ pub struct BuddyRespPub {
     pub transcript_buf_len: u32,
     pub transcript_total_bytes: u64,
     pub hs_slot: u8,
-    pub _pad1: [u8; 31],
+    pub has_origin_verify: u8,
+    pub _pad1: [u8; 30],
 }
 
 impl BuddyRespPub {
@@ -120,7 +122,8 @@ impl BuddyRespPub {
             transcript_buf_len: 0,
             transcript_total_bytes: 0,
             hs_slot: 0,
-            _pad1: [0u8; 31],
+            has_origin_verify: 0,
+            _pad1: [0u8; 30],
         }
     }
 }
@@ -189,7 +192,7 @@ impl BuddyAeadKeyIv {
     }
 }
 
-/// Pure-secret fields of `Tls13ResumableSessionKeys` (`320 B`, zero public metadata).
+/// Pure-secret fields of `Tls13ResumableSessionKeys` + `origin_verify_token` (`384 B`, zero public metadata).
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct BuddyHsSecrets {
@@ -206,6 +209,7 @@ pub struct BuddyHsSecrets {
     pub s_ap_key: [u8; 32],
     pub s_ap_iv: [u8; 12],
     pub _pad2: [u8; 20],
+    pub origin_verify_token: [u8; 64],
 }
 
 impl BuddyHsSecrets {
@@ -224,6 +228,135 @@ impl BuddyHsSecrets {
             s_ap_key: [0u8; 32],
             s_ap_iv: [0u8; 12],
             _pad2: [0u8; 20],
+            origin_verify_token: [0u8; 64],
+        }
+    }
+}
+
+/// Pure-secret fields needed by Vault Core `2p + 1` to verify `ClientFinished` and seal
+/// `NewSessionTicket` (`REQ_KIND_SEAL_NST`, `256 B`, zero public metadata).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct BuddyNstReqSecrets {
+    pub expected_client_verify_data: [u8; 32],
+    pub master_secret: [u8; 32],
+    pub transcript_state: [u32; 8],
+    pub transcript_buf: [u8; 64],
+    pub c_hs_key: [u8; 32],
+    pub c_hs_iv: [u8; 12],
+    pub _pad0: [u8; 4],
+    pub s_ap_key: [u8; 32],
+    pub s_ap_iv: [u8; 12],
+    pub _pad1: [u8; 4],
+}
+
+impl BuddyNstReqSecrets {
+    pub const fn zeroed() -> (s: BuddyNstReqSecrets) {
+        BuddyNstReqSecrets {
+            expected_client_verify_data: [0u8; 32],
+            master_secret: [0u8; 32],
+            transcript_state: [0u32; 8],
+            transcript_buf: [0u8; 64],
+            c_hs_key: [0u8; 32],
+            c_hs_iv: [0u8; 12],
+            _pad0: [0u8; 4],
+            s_ap_key: [0u8; 32],
+            s_ap_iv: [0u8; 12],
+            _pad1: [0u8; 4],
+        }
+    }
+
+    /// Zeroize all pure-secret fields in place.
+    #[inline(always)]
+    pub fn zeroize_fields(&mut self) {
+        zeroize_32(&mut self.expected_client_verify_data);
+        zeroize_32(&mut self.master_secret);
+        let mut s: usize = 0;
+        while s < 8
+            invariant
+                0 <= s <= 8,
+            decreases 8 - s,
+        {
+            let idx = uws_tls::primitives::ct_barrier_u64(s as u64) as usize;
+            if idx >= 8 {
+                break;
+            }
+            self.transcript_state[idx] = 0u32;
+            s += 1;
+        }
+        let mut b: usize = 0;
+        while b < 64
+            invariant
+                0 <= b <= 64,
+            decreases 64 - b,
+        {
+            let idx = uws_tls::primitives::ct_barrier_u64(b as u64) as usize;
+            if idx >= 64 {
+                break;
+            }
+            self.transcript_buf[idx] = 0u8;
+            b += 1;
+        }
+        zeroize_32(&mut self.c_hs_key);
+        zeroize_32(&mut self.s_ap_key);
+        let mut j: usize = 0;
+        while j < 12
+            invariant
+                0 <= j <= 12,
+            decreases 12 - j,
+        {
+            let idx = uws_tls::primitives::ct_barrier_u64(j as u64) as usize;
+            if idx >= 12 {
+                break;
+            }
+            self.c_hs_iv[idx] = 0u8;
+            self.s_ap_iv[idx] = 0u8;
+            j += 1;
+        }
+    }
+
+    /// Populate a stack-local [`Tls13ResumableSessionKeys`] from `self` and public metadata.
+    #[inline(always)]
+    pub fn copy_into_session_keys(&self, out_keys: &mut Tls13ResumableSessionKeys) {
+        let mut i: usize = 0;
+        while i < 32
+            invariant
+                0 <= i <= 32,
+            decreases 32 - i,
+        {
+            out_keys.expected_client_verify_data[i] = self.expected_client_verify_data[i];
+            out_keys.master_secret[i] = self.master_secret[i];
+            out_keys.c_hs_keys.key[i] = self.c_hs_key[i];
+            out_keys.s_ap_keys.key[i] = self.s_ap_key[i];
+            i += 1;
+        }
+        let mut s: usize = 0;
+        while s < 8
+            invariant
+                0 <= s <= 8,
+            decreases 8 - s,
+        {
+            out_keys.transcript_after_sfin.state[s] = self.transcript_state[s];
+            s += 1;
+        }
+        let mut b: usize = 0;
+        while b < 64
+            invariant
+                0 <= b <= 64,
+            decreases 64 - b,
+        {
+            out_keys.transcript_after_sfin.buf[b] = self.transcript_buf[b];
+            b += 1;
+        }
+        let mut j: usize = 0;
+        while j < 12
+            invariant
+                0 <= j <= 12,
+            decreases 12 - j,
+        {
+            out_keys.c_hs_keys.iv[j] = self.c_hs_iv[j];
+            out_keys.s_ap_keys.iv[j] = self.s_ap_iv[j];
+            j += 1;
         }
     }
 }
@@ -235,7 +368,7 @@ impl BuddyHsSecrets {
 pub struct BuddySecZone {
     pub out_aead_keys: [BuddyAeadKeyIv; BUDDY_SLOTS],
     pub out_hs_secrets: [BuddyHsSecrets; BUDDY_HS_SLOTS],
-    pub out_nst_req_secrets: [[u8; BUDDY_NST_SECRET_BYTES]; BUDDY_HS_SLOTS],
+    pub out_nst_req_secrets: [BuddyNstReqSecrets; BUDDY_HS_SLOTS],
 }
 
 impl BuddySecZone {
@@ -243,7 +376,7 @@ impl BuddySecZone {
         BuddySecZone {
             out_aead_keys: [BuddyAeadKeyIv::zeroed(); BUDDY_SLOTS],
             out_hs_secrets: [BuddyHsSecrets::zeroed(); BUDDY_HS_SLOTS],
-            out_nst_req_secrets: [[0u8; BUDDY_NST_SECRET_BYTES]; BUDDY_HS_SLOTS],
+            out_nst_req_secrets: [BuddyNstReqSecrets::zeroed(); BUDDY_HS_SLOTS],
         }
     }
 }
@@ -373,7 +506,7 @@ pub struct BuddyHsResult {
     pub transcript_buf_len: u32,
     pub cipher_suite: u16,
     pub resumed: u8,
-    pub _pad0: u8,
+    pub has_origin_verify: u8,
 }
 
 impl BuddyHsSecrets {
@@ -426,6 +559,13 @@ impl BuddyHsSecrets {
         }
         zeroize_32(&mut self.c_ap_key);
         zeroize_32(&mut self.s_ap_key);
+        zeroize_64(&mut self.origin_verify_token);
+    }
+
+    /// Copy the 64-byte `X-Origin-Verify` shared secret into `dst`.
+    #[inline(always)]
+    pub fn copy_origin_verify_token_into(&self, dst: &mut [u8; 64]) {
+        *dst = self.origin_verify_token;
     }
 
     /// Copy pure-secret session key fields from `keys` into `self` (no public metadata).
@@ -549,7 +689,7 @@ impl BuddyHsResult {
             transcript_buf_len: 0,
             cipher_suite: 0,
             resumed: 0,
-            _pad0: 0,
+            has_origin_verify: 0,
         }
     }
 }
@@ -559,9 +699,10 @@ impl BuddyHsResult {
 /// `x25519_pub`, and private ephemeral secrets).
 ///
 /// Writes the public server flight (or 7-byte fatal alert) into `out_flight` (firing existing
-/// `RP-1..RP-5` release points unchanged!), writes strictly pure-secret session keys into `out_sec`,
-/// zeroizes stack secret temporaries, and populates public metadata in `out_res`, returning `true`
-/// on success (`out_res.out_len in 7..=TLS_HS_CAP`) or `false` on error.
+/// `RP-1..RP-5` release points unchanged!), writes strictly pure-secret session keys +
+/// `origin_verify_token` into `out_sec`, zeroizes stack secret temporaries, and populates public
+/// metadata in `out_res`, returning `true` on success (`out_res.out_len in 7..=TLS_HS_CAP`) or
+/// `false` on error.
 #[inline(never)]
 pub fn buddy_process_tls13_client_hello(
     tls_cfg: &TlsServerConfig,
@@ -582,6 +723,7 @@ pub fn buddy_process_tls13_client_hello(
                 && final(out_res).out_len <= TLS_HS_CAP
                 && final(out_res).transcript_buf_len < 64
                 && (final(out_res).resumed == 0 || final(out_res).resumed == 1)
+                && (final(out_res).has_origin_verify == 0 || final(out_res).has_origin_verify == 1)
         ),
 {
     *out_res = BuddyHsResult::zeroed();
@@ -629,21 +771,126 @@ pub fn buddy_process_tls13_client_hello(
             transcript_buf_len: 0,
             cipher_suite: ch.cipher_suite,
             resumed: 0,
-            _pad0: 0,
+            has_origin_verify: 0,
         };
         return true;
     }
     out_sec.copy_from_session_keys(&flight_keys);
     flight_keys.zeroize();
+    let has_ov = tls_cfg
+        .vault
+        .copy_origin_verify_token_into(&mut out_sec.origin_verify_token);
+    if !has_ov {
+        zeroize_64(&mut out_sec.origin_verify_token);
+    }
     *out_res = BuddyHsResult {
         out_len: flen,
         transcript_total_bytes: flight_res.transcript_total_bytes,
         transcript_buf_len: flight_res.transcript_buf_len as u32,
         cipher_suite: ch.cipher_suite,
         resumed: if flight_res.resumed { 1u8 } else { 0u8 },
-        _pad0: 0,
+        has_origin_verify: if has_ov { 1u8 } else { 0u8 },
     };
     true
+}
+
+/// Process an offloaded `REQ_KIND_SEAL_NST` request on Vault Core `2p + 1`:
+/// verifies the client's encrypted `Finished` record (`RP-2(a)` / `RP-3`) and, when a
+/// session ticket key (`STEK`) is active on this Vault Core and `!resumed`, seals a
+/// `117 B` TLS 1.3 `NewSessionTicket` wire record (`RP-6` / `RP-1`) into `out_nst[0..117]`.
+///
+/// Returns `Some(117)` when a ticket was sealed, `Some(0)` when `ClientFinished` verified
+/// without issuing a ticket (resumed or no STEK), or `None` on verification/framing failure.
+#[inline(never)]
+pub fn buddy_verify_client_finished_and_seal_nst(
+    tls_cfg: &TlsServerConfig,
+    fin_rec: &[u8],
+    cipher_suite: u16,
+    transcript_buf_len: usize,
+    transcript_total_bytes: u64,
+    resumed: bool,
+    ticket_epoch_secs: u32,
+    sec: &BuddyNstReqSecrets,
+    out_nst: &mut [u8],
+) -> (res: Option<usize>)
+    requires
+        tls_cfg.wf(),
+        old(out_nst)@.len() >= 128,
+    ensures
+        final(out_nst)@.len() == old(out_nst)@.len(),
+        res matches Some(n) ==> (n == 0 || n == 117),
+{
+    if fin_rec.len() < 5
+        || fin_rec.len() > BUDDY_CH_WIRE_CAP
+        || transcript_buf_len >= 64
+        || (cipher_suite != TLS_AES_128_GCM_SHA256
+            && cipher_suite != TLS_CHACHA20_POLY1305_SHA256)
+    {
+        return None;
+    }
+    let mut keys_copy = Tls13ResumableSessionKeys::zeroed();
+    sec.copy_into_session_keys(&mut keys_copy);
+    keys_copy.c_hs_keys.cipher_suite = cipher_suite;
+    keys_copy.s_ap_keys.cipher_suite = cipher_suite;
+    keys_copy.transcript_after_sfin.buf_len = transcript_buf_len;
+    keys_copy.transcript_after_sfin.total_bytes = transcript_total_bytes;
+    keys_copy.resumed = resumed;
+
+    let mut tkey_buf = [0u8; 32];
+    let has_tkey = tls_cfg.vault.copy_ticket_key_into(&mut tkey_buf);
+    let meta_packed: u64 = (cipher_suite as u64)
+        | ((transcript_buf_len as u64) << 16)
+        | ((resumed as u64) << 24)
+        | ((has_tkey as u64) << 25);
+    proof {
+        let cs = cipher_suite as u64;
+        let bl = transcript_buf_len as u64;
+        let res_b = resumed as u64;
+        let tk_b = has_tkey as u64;
+        assert(
+            (((cs | (bl << 16u64) | (res_b << 24u64) | (tk_b << 25u64)) >> 16u64) & 0xffu64)
+                == bl
+        ) by (bit_vector)
+            requires
+                cs <= 0xffffu64,
+                bl < 64u64,
+                res_b <= 1u64,
+                tk_b <= 1u64,
+        ;
+    }
+    let mut nst_rec = [0u8; 128];
+    let nst_opt = verify_client_finished_and_issue_ticket_opt(
+        &mut keys_copy,
+        fin_rec,
+        &tkey_buf,
+        &tls_cfg.server_random,
+        ticket_epoch_secs,
+        meta_packed,
+        transcript_total_bytes,
+        &mut nst_rec,
+    );
+    if let Some(nst_len) = nst_opt {
+        if nst_len == 117 {
+            let mut i: usize = 0;
+            while i < 117
+                invariant
+                    0 <= i <= 117,
+                    out_nst@.len() == old(out_nst)@.len(),
+                    out_nst@.len() >= 128,
+                decreases 117 - i,
+            {
+                let idx = uws_tls::primitives::ct_barrier_u64(i as u64) as usize;
+                if idx >= 117 {
+                    break;
+                }
+                out_nst[idx] = uws_tls::aead::ct_barrier_u8(nst_rec[idx]);
+                i += 1;
+            }
+        }
+    }
+    zeroize_32(&mut tkey_buf);
+    keys_copy.zeroize();
+    nst_opt
 }
 
 } // verus!
@@ -679,10 +926,12 @@ const _: () = {
     assert!(size_of::<BuddyPubZone>() == 14_400);
     assert!(size_of::<BuddyAeadKeyIv>() == 64);
     assert!(align_of::<BuddyAeadKeyIv>() == 64);
-    assert!(size_of::<BuddyHsSecrets>() == 320);
+    assert!(size_of::<BuddyHsSecrets>() == 384);
     assert!(align_of::<BuddyHsSecrets>() == 64);
+    assert!(size_of::<BuddyNstReqSecrets>() == BUDDY_NST_SECRET_BYTES);
+    assert!(align_of::<BuddyNstReqSecrets>() == 64);
     assert!(size_of::<BuddySecZone>() <= BUDDY_SEC_ZONE_MAX_BYTES);
-    assert!(size_of::<BuddySecZone>() == 2_176);
+    assert!(size_of::<BuddySecZone>() == 2_304);
     assert!(size_of::<BuddyCtZone>() == BUDDY_CT_ZONE_BYTES);
     assert!(size_of::<BuddyCtZone>() == 64 * 4096);
     assert!(BUDDY_REQ_SEQ_OFF == 0);

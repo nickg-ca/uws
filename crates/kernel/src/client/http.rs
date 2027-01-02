@@ -438,8 +438,11 @@ pub fn http_plain_exchange(
                     state.snd_nxt = seq_add(state.snd_nxt, req.len() as u32);
                 }
             }
+            if state.done != 0 {
+                break 'http;
+            }
             let cur_resp_len = state.resp_len.min(out_resp.len());
-            if state.done == 0 && cur_resp_len > 0 {
+            if cur_resp_len > 0 {
                 let desc = arch::ct_release_http_framing(&http_deframe_ct(
                     &out_resp[..],
                     cur_resp_len,
@@ -449,9 +452,6 @@ pub fn http_plain_exchange(
                     send_fin_on_exit = true;
                     break 'http;
                 }
-            }
-            if state.done != 0 {
-                break 'http;
             }
         }
         nic.idle_wait();
@@ -494,4 +494,199 @@ pub fn http_plain_exchange(
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     let n = state.resp_len.min(out_resp.len());
     if n > 0 { Some(n) } else { None }
+}
+
+/// Vault-free variant of [`http_plain_exchange`] for Frontend Core 0 under `--features pod-vault`
+/// where `LIVE_TLS_CFG + 0x2000` is unmapped in hardware. Background inbound HTTPS frames are
+/// dispatched via `net.handle_frame_https_no_vault` with ZERO `TlsServerConfig` access.
+#[cfg(feature = "pod-vault")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+/// @ct_contract(name = "HttpPlainExchangeFrontend", m3, layer = L1, globals(LIVE_NET, LIVE_DRBG, EPHEMERAL_RNG_COUNTER), dae(net, dst_ip, dst_port), stack_win = 0x28, len(req = 1..=1400), dae_len(out_resp = 4096))
+pub fn http_plain_exchange_frontend(
+    nic: &mut VirtioNet,
+    net: &mut NetState,
+    content: &Content<'static>,
+    dst_ip: [u8; 4],
+    dst_port: u16,
+    req: &[u8],
+    out_resp: &mut [u8; 4096],
+) {
+    if !net.router_mac_known || req.is_empty() || req.len() > TCP_MSS {
+        return;
+    }
+    let is_head_req = req.starts_with(b"HEAD ");
+    let (_, local_port, iss) = next_outbound_random(net, b"HTTPCLNT");
+    let mut tx = [0u8; MIN_TX_BUF_LEN];
+    net.ip_id = net.ip_id.wrapping_add(1).max(1);
+    let syn_n = write_tcp_ipv4_frame(
+        &mut tx,
+        &net.router_mac,
+        &net.mac,
+        &net.ip,
+        &dst_ip,
+        net.ip_id,
+        local_port,
+        dst_port,
+        iss,
+        0,
+        TCP_SYN,
+        16384,
+        true,
+        &[],
+    );
+    nic.send(&tx[..syn_n]);
+
+    let req_base_seq = seq_add(iss, 1);
+    let mut state = HttpLoopState {
+        resp_len: 0,
+        dst_ip,
+        req_base_seq,
+        snd_una: req_base_seq,
+        snd_nxt: req_base_seq,
+        rcv_nxt: 0,
+        est_tick: 0,
+        tx_seq: 0,
+        dst_port,
+        local_port,
+        established: 0,
+        done: 0,
+        _pad: 0,
+    };
+    let mut asm = ClientTcpAssembler::new();
+    let mut send_fin_on_exit = false;
+
+    'http: for tick in 0..2000u32 {
+        let retx_info = HttpRetxInfo {
+            dst_ip,
+            iss,
+            req_base_seq,
+            snd_una: state.snd_una,
+            snd_nxt: state.snd_nxt,
+            rcv_nxt: state.rcv_nxt,
+            est_tick: state.est_tick,
+            tick,
+            dst_port,
+            local_port,
+            established: state.established,
+            resp_empty: (state.resp_len == 0) as u16,
+        };
+        maybe_retransmit_http_tick(nic, net, &retx_info, req, &mut tx);
+
+        let mut rx_buf = [0u8; uws_net::VIRTIO_BUF_CAPACITY];
+        for _ in 0..64usize {
+            let mut out_flags: u64 = 0;
+            let (had, frame_len) = nic.pop_rx_frame(&mut rx_buf);
+            if had == 0 {
+                break;
+            }
+            let frame_len = core::hint::black_box(frame_len);
+            if frame_len == 0 || frame_len > uws_net::VIRTIO_BUF_CAPACITY {
+                continue;
+            }
+            let f = try_handle_http_rx_frame(
+                net,
+                &rx_buf[..frame_len],
+                &mut asm,
+                out_resp,
+                &mut state,
+                tick,
+            );
+            if (f & 1) != 0 {
+                out_flags = f;
+            } else if let Some(slot) = nic.acquire_tx_slot() {
+                // SAFETY: `slot` is free from `acquire_tx_slot()`.
+                let tx_slice = unsafe { nic.tx_slot_payload_mut(slot) };
+                let bg_reply =
+                    net.handle_frame_https_no_vault(content, &rx_buf[..frame_len], tx_slice);
+                if let Some(n) = bg_reply
+                    && n <= tx_slice.len()
+                {
+                    let meta = net.last_tx_meta;
+                    nic.commit_tx_slot(slot, n, meta);
+                    drain_server_tx(nic, net, content, &mut tx);
+                }
+            }
+            crate::arch::zeroize_bytes(&mut rx_buf[..frame_len]);
+            let client_tx_flags = ((out_flags >> 8) & 0xff) as u8;
+            let send_initial_req = ((out_flags >> 16) & 1) != 0;
+            if client_tx_flags != 0 {
+                send_http_tcp_frame(
+                    nic,
+                    net,
+                    dst_ip,
+                    local_port,
+                    dst_port,
+                    state.tx_seq,
+                    state.rcv_nxt,
+                    client_tx_flags,
+                    false,
+                    &[],
+                );
+                if send_initial_req {
+                    send_http_tcp_frame(
+                        nic,
+                        net,
+                        dst_ip,
+                        local_port,
+                        dst_port,
+                        state.snd_nxt,
+                        state.rcv_nxt,
+                        TCP_PSH | TCP_ACK,
+                        false,
+                        req,
+                    );
+                    state.snd_nxt = seq_add(state.snd_nxt, req.len() as u32);
+                }
+            }
+            if state.done != 0 {
+                break 'http;
+            }
+            let cur_resp_len = state.resp_len.min(out_resp.len());
+            if cur_resp_len > 0 {
+                let desc = arch::ct_release_http_framing(&http_deframe_ct(
+                    &out_resp[..],
+                    cur_resp_len,
+                    is_head_req,
+                ));
+                if desc.complete || !desc.valid {
+                    send_fin_on_exit = true;
+                    break 'http;
+                }
+            }
+        }
+        nic.idle_wait();
+    }
+    if send_fin_on_exit {
+        net.ip_id = net.ip_id.wrapping_add(1).max(1);
+        let fin_n = write_tcp_ipv4_frame(
+            &mut tx,
+            &net.router_mac,
+            &net.mac,
+            &net.ip,
+            &dst_ip,
+            net.ip_id,
+            local_port,
+            dst_port,
+            state.snd_nxt,
+            state.rcv_nxt,
+            TCP_FIN | TCP_ACK,
+            16384,
+            false,
+            &[],
+        );
+        if fin_n <= tx.len() {
+            nic.send(&tx[..fin_n]);
+        }
+    }
+    // SAFETY: `asm` is a live stack local; volatile zeroing scrubs all fields and padding.
+    unsafe {
+        let asm_ptr = core::ptr::addr_of_mut!(asm).cast::<u8>();
+        let mut i = 0usize;
+        while i < core::mem::size_of::<ClientTcpAssembler>() {
+            core::ptr::write_volatile(asm_ptr.add(i), 0);
+            i += 1;
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }

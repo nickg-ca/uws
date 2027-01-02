@@ -75,9 +75,10 @@ pub use buddy::{
     BUDDY_SEC_NST_SECRETS_OFF, BUDDY_SEC_OFFSET, BUDDY_SEC_ZONE_MAX_BYTES, BUDDY_SLOTS,
     BUDDY_STATUS_ERR_BAD_KEY, BUDDY_STATUS_ERR_BAD_REQ, BUDDY_STATUS_ERR_BAD_RESP,
     BUDDY_STATUS_ERR_HS, BUDDY_STATUS_OK, BuddyAckPub, BuddyAeadKeyIv, BuddyCtZone, BuddyHsResult,
-    BuddyHsSecrets, BuddyPubZone, BuddyReqPub, BuddyRespPub, BuddySecZone, REQ_KIND_NONE,
-    REQ_KIND_SEAL_APP_RECORD, REQ_KIND_SEAL_NST, REQ_KIND_TLS13_HS,
+    BuddyHsSecrets, BuddyNstReqSecrets, BuddyPubZone, BuddyReqPub, BuddyRespPub, BuddySecZone,
+    REQ_KIND_NONE, REQ_KIND_SEAL_APP_RECORD, REQ_KIND_SEAL_NST, REQ_KIND_TLS13_HS,
     buddy_process_tls13_client_hello, buddy_seal_app_record, buddy_seal_app_record_raw,
+    buddy_verify_client_finished_and_seal_nst,
 };
 pub use virtio::{
     MODERN_QUEUE_CAP, SG2_CT_STRIDE, SG2_DESC_BASE, SG2_DESC_END, SG2_HDR_STRIDE, SG2_SLOT_COUNT,

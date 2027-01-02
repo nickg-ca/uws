@@ -6,7 +6,7 @@ mod verify;
 
 pub use registry::{
     SecrecyModuleReachability, build_for_kernel, build_for_kernel_secrecy,
-    compute_and_verify_secrecy_reachability, load_all_module_ids,
+    build_for_kernel_with_root, compute_and_verify_secrecy_reachability, load_all_module_ids,
 };
 pub use stack_budgets::{
     ISR_RESERVE_BYTES, KERNEL_STACK_BYTES, MIN_HEADROOM_BYTES, compute_bottom_up_stack_budgets,

@@ -103,6 +103,9 @@ pub(crate) fn kernel(opts: &Opts, qemu_exit: bool, verbose_ct: bool) -> Result<P
     if qemu_exit {
         features.push("qemu-exit");
     }
+    if opts.pod_vault {
+        features.push("pod-vault");
+    }
     if cfg_var("UWS_ALLOW_PLAINTEXT_HTTP")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     {
@@ -196,8 +199,10 @@ pub(crate) fn image(opts: &Opts, qemu_exit: bool) -> Result<PathBuf> {
     let efi_path = kernel(opts, qemu_exit, false)?;
     if !qemu_exit {
         let map_path = build_dir().join("uws-kernel.map");
-        if let Err(e) = verify_safety_binary(&efi_path, &map_path, false)
-            .and_then(|()| verify_secrecy_binary(&efi_path, &map_path, false, false, None))
+        if let Err(e) =
+            verify_safety_binary(&efi_path, &map_path, false, opts.pod_vault).and_then(|()| {
+                verify_secrecy_binary(&efi_path, &map_path, false, false, None, opts.pod_vault)
+            })
         {
             let _ = fs::remove_file(&efi_path);
             return Err(e);

@@ -19,6 +19,7 @@
 //!        --legacy-virtio  (qemu) force legacy I/O virtio-net-pci (`disable-modern=on`)
 //!        --scalar-cpu     (qemu) boot with baseline `qemu64,+rdrand,+rdseed,+smep,+smap` (no AVX2/AES-NI)
 //!        --smp=N          (qemu) vCPU count (default 1; enables `-smp N` + `mq=on,vectors=2*N+2` when N > 1)
+//!        --pod-vault      (kernel/image/qemu/verify-m2/verify-m3) enable `--features pod-vault` MMU key-vault split
 //!        --policy-only    (verify-m3) enforce & print M3-B policy gate without M3-C bundle synthesis
 //!        --iters=N        (fuzz) total adversarial inputs to run
 //!        --seed=S         (fuzz) deterministic PRNG seed (decimal or 0x hex)
@@ -79,6 +80,7 @@ struct Opts {
     test: bool,
     legacy_virtio: bool,
     scalar_cpu: bool,
+    pod_vault: bool,
     #[allow(dead_code)]
     force: bool,
     staging: bool,
@@ -182,6 +184,7 @@ fn main() -> ExitCode {
         test: args.iter().any(|a| a == "--test"),
         legacy_virtio: args.iter().any(|a| a == "--legacy-virtio"),
         scalar_cpu: args.iter().any(|a| a == "--scalar-cpu"),
+        pod_vault: args.iter().any(|a| a == "--pod-vault"),
         force: args.iter().any(|a| a == "--force"),
         staging: args.iter().any(|a| a == "--staging"),
         policy_only: args.iter().any(|a| a == "--policy-only"),
@@ -226,7 +229,7 @@ fn main() -> ExitCode {
         Some("bench") => bench(),
         _ => {
             eprintln!(
-                "usage: cargo xtask <site|content|kernel|image|qemu|verify|verify-ct|verify-safety|verify-secrecy|verify-m2|verify-m3|fuzz|test-e2e|ci|bench> [--release] [--test] [--legacy-virtio] [--smp=N] [--policy-only] [--force] [--staging] [--iters=N] [--seed=S]"
+                "usage: cargo xtask <site|content|kernel|image|qemu|verify|verify-ct|verify-safety|verify-secrecy|verify-m2|verify-m3|fuzz|test-e2e|ci|bench> [--release] [--test] [--legacy-virtio] [--smp=N] [--pod-vault] [--policy-only] [--force] [--staging] [--iters=N] [--seed=S]"
             );
             return ExitCode::from(2);
         }

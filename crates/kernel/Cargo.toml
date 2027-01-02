@@ -22,6 +22,10 @@ verbose-serial = []
 # (explicitly allowed self-signed test anchor in `uws-tls`) for local QEMU E2E stub testing.
 # NEVER enabled in production builds.
 local-stub-endpoints = ["uws-tls/test-helpers"]
+# Hardware-MMU Pod Key-Vault Privilege Separation (`S2.5`):
+# Unmaps `LIVE_TLS_CFG + 0x2000` (`LongTermKeyVault`) from Frontend Cores `2p` and unmaps
+# all NIC/MMIO/network-parser memory from Vault Cores `2p + 1` (requires `smp >= 2`).
+pod-vault = []
 
 [dependencies]
 uws-gcp-codecs.workspace = true

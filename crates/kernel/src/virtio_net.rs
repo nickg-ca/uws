@@ -551,6 +551,7 @@ impl VirtioNet {
 
     /// Return `true` iff this AP handle has no hardware Virtio-MQ queue pair (idle/helper AP).
     #[inline]
+    #[allow(dead_code)]
     pub fn is_idle_ap(&self) -> bool {
         self.queue_pair_idx == 0 && self.active_pairs == 0
     }

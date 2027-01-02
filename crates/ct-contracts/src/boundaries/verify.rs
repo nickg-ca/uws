@@ -14,13 +14,17 @@ use uws_x86_ct::symbolic::domain::{RegionKind, SymNode};
 use uws_x86_ct::symbolic::step::MemAccessCert;
 
 use super::super::secrecy_policy::{
-    build_secrecy_steady_state_layout_with_ret, enforce_secrecy_policy_gate,
-    expand_secrecy_static_refs, resolve_secrecy_release_points,
+    build_frontend_secrecy_layout_with_ret, build_pod_vault_secrecy_layout_with_ret,
+    build_secrecy_steady_state_layout_with_ret, enforce_pod_vault_secrecy_policy_gate,
+    enforce_secrecy_policy_gate, expand_secrecy_static_refs, resolve_pod_vault_release_points,
+    resolve_secrecy_release_points,
 };
 use super::super::steady_state::{
     STEADY_STATE_STACK_BYTES, SafetyCertSummary, StaticGlobalRegion, SteadyStatePlacement,
+    build_frontend_serve_loop_safety_layout, build_pod_vault_safety_layout,
     build_serve_loop_safety_layout, build_steady_state_layout, build_uws_irq_eoi_isr_cert,
-    collect_steady_state_globals, compute_transitive_static_refs,
+    collect_frontend_globals, collect_pod_vault_globals, collect_steady_state_globals,
+    compute_transitive_static_refs,
 };
 use uws_ct_dag::dag::SymDag;
 use uws_ct_dag::pe::PeSections;
@@ -2926,6 +2930,14 @@ pub fn verify_safety_compositional_on_pe_at(
     Ok(summary)
 }
 
+#[derive(Clone, Copy)]
+enum SafetyRootMode {
+    RunNetwork,
+    ServeLoop,
+    FrontendServeLoop,
+    PodVaultWorkerLoop,
+}
+
 #[allow(dead_code)]
 pub fn verify_serve_loop_safety_compositional_on_pe_with_bundle(
     pe: &PeSections,
@@ -2950,7 +2962,63 @@ pub fn verify_serve_loop_safety_compositional_on_pe_with_bundle(
         per_module_deadline_secs,
         verbose,
         placement,
-        true,
+        SafetyRootMode::ServeLoop,
+    )
+}
+
+#[allow(dead_code)]
+pub fn verify_frontend_serve_loop_safety_compositional_on_pe_with_bundle(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    sentinel_rip: u64,
+    per_module_deadline_secs: u64,
+    verbose: bool,
+) -> Result<
+    (
+        SafetyCertSummary,
+        OwnedSteadyStateLayout,
+        Vec<OwnedFuncCert>,
+        Option<u16>,
+    ),
+    String,
+> {
+    let placement = SteadyStatePlacement::from_kernel_map(symbols)?;
+    verify_safety_compositional_inner(
+        pe,
+        symbols,
+        sentinel_rip,
+        per_module_deadline_secs,
+        verbose,
+        placement,
+        SafetyRootMode::FrontendServeLoop,
+    )
+}
+
+#[allow(dead_code)]
+pub fn verify_pod_vault_safety_compositional_on_pe_with_bundle(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    sentinel_rip: u64,
+    per_module_deadline_secs: u64,
+    verbose: bool,
+) -> Result<
+    (
+        SafetyCertSummary,
+        OwnedSteadyStateLayout,
+        Vec<OwnedFuncCert>,
+        Option<u16>,
+    ),
+    String,
+> {
+    let placement = SteadyStatePlacement::from_kernel_map(symbols)?;
+    verify_safety_compositional_inner(
+        pe,
+        symbols,
+        sentinel_rip,
+        per_module_deadline_secs,
+        verbose,
+        placement,
+        SafetyRootMode::PodVaultWorkerLoop,
     )
 }
 
@@ -2978,7 +3046,7 @@ pub fn verify_safety_compositional_on_pe_at_with_bundle(
         per_module_deadline_secs,
         verbose,
         placement,
-        false,
+        SafetyRootMode::RunNetwork,
     )
 }
 
@@ -2989,7 +3057,7 @@ fn verify_safety_compositional_inner(
     per_module_deadline_secs: u64,
     verbose: bool,
     placement: SteadyStatePlacement,
-    serve_loop_root: bool,
+    root_mode: SafetyRootMode,
 ) -> Result<
     (
         SafetyCertSummary,
@@ -2999,40 +3067,61 @@ fn verify_safety_compositional_inner(
     ),
     String,
 > {
-    let globals = collect_steady_state_globals(symbols)?;
+    let globals = match root_mode {
+        SafetyRootMode::RunNetwork | SafetyRootMode::ServeLoop => {
+            collect_steady_state_globals(symbols)?
+        }
+        SafetyRootMode::FrontendServeLoop => collect_frontend_globals(symbols)?,
+        SafetyRootMode::PodVaultWorkerLoop => collect_pod_vault_globals(symbols)?,
+    };
     super::super::steady_state::verify_isr_standalone(pe, symbols)?;
     let isr_cert = build_uws_irq_eoi_isr_cert(pe, symbols)?;
     let isr_entry_rip = isr_cert.entry_rip;
-    let (mut layout, ret_addr_node) = if serve_loop_root {
-        build_serve_loop_safety_layout(pe, symbols, sentinel_rip, &globals, placement)?
-    } else {
-        build_steady_state_layout(pe, symbols, sentinel_rip, &globals, placement)?
+    let (mut layout, ret_addr_node) = match root_mode {
+        SafetyRootMode::RunNetwork => {
+            build_steady_state_layout(pe, symbols, sentinel_rip, &globals, placement)?
+        }
+        SafetyRootMode::ServeLoop => {
+            build_serve_loop_safety_layout(pe, symbols, sentinel_rip, &globals, placement)?
+        }
+        SafetyRootMode::FrontendServeLoop => {
+            build_frontend_serve_loop_safety_layout(pe, symbols, sentinel_rip, &globals, placement)?
+        }
+        SafetyRootMode::PodVaultWorkerLoop => {
+            build_pod_vault_safety_layout(pe, symbols, sentinel_rip, &globals, placement)?
+        }
     };
-    let root_name = if serve_loop_root {
-        "serve_loop"
-    } else {
-        "run_network"
+    let (root_name, root_cache_tag, nic_base_cfg) = match root_mode {
+        SafetyRootMode::RunNetwork => ("run_network", &b"M2_ROOT"[..], placement.nic_base),
+        SafetyRootMode::ServeLoop => ("serve_loop", &b"M2_SL_ROOT"[..], placement.nic_base),
+        SafetyRootMode::FrontendServeLoop => (
+            "frontend_serve_loop",
+            &b"M2_PV_FE_ROOT"[..],
+            placement.nic_base,
+        ),
+        SafetyRootMode::PodVaultWorkerLoop => {
+            ("pod_vault_worker_loop", &b"M2_PV_VAULT_ROOT"[..], 0u64)
+        }
     };
-    let root_cache_tag: &[u8] = if serve_loop_root {
-        b"M2_SL_ROOT"
-    } else {
-        b"M2_ROOT"
-    };
-    // Always compute `func_static_refs` from `run_network` so the boundary contract table and
-    // `cert-cache` keys are 100% identical between `run_network` and `serve_loop` M2 certifications.
-    let run_network_rip = find_module_rip(symbols, "run_network")
-        .ok_or_else(|| "missing `run_network` symbol in build/uws-kernel.map".to_string())?;
-    let (func_static_refs, rn_indirect) =
-        compute_transitive_static_refs(pe, symbols, run_network_rip, &globals)?;
-    let (_, root_indirect) = if serve_loop_root {
-        compute_transitive_static_refs(pe, symbols, layout.run_network_rip, &globals)?
-    } else {
-        (HashMap::new(), rn_indirect)
-    };
-    let indirect_branches = if serve_loop_root {
-        root_indirect
-    } else {
-        rn_indirect
+    let (func_static_refs, indirect_branches) = match root_mode {
+        SafetyRootMode::RunNetwork | SafetyRootMode::ServeLoop => {
+            // Always compute `func_static_refs` from `run_network` so the boundary contract table
+            // and `cert-cache` keys are 100% identical between `run_network` and `serve_loop` M2.
+            let run_network_rip = find_module_rip(symbols, "run_network").ok_or_else(|| {
+                "missing `run_network` symbol in build/uws-kernel.map".to_string()
+            })?;
+            let (refs, rn_ind) =
+                compute_transitive_static_refs(pe, symbols, run_network_rip, &globals)?;
+            let ind = if matches!(root_mode, SafetyRootMode::ServeLoop) {
+                compute_transitive_static_refs(pe, symbols, layout.run_network_rip, &globals)?.1
+            } else {
+                rn_ind
+            };
+            (refs, ind)
+        }
+        SafetyRootMode::FrontendServeLoop | SafetyRootMode::PodVaultWorkerLoop => {
+            compute_transitive_static_refs(pe, symbols, layout.run_network_rip, &globals)?
+        }
     };
     if indirect_branches > 0 {
         return Err(format!(
@@ -3040,14 +3129,31 @@ fn verify_safety_compositional_inner(
         ));
     }
 
-    let table = super::registry::build_for_kernel(
-        pe,
-        symbols,
-        &globals,
-        &func_static_refs,
-        isr_entry_rip,
-        placement,
-    )?;
+    let table = match root_mode {
+        SafetyRootMode::RunNetwork | SafetyRootMode::ServeLoop => {
+            super::registry::build_for_kernel(
+                pe,
+                symbols,
+                &globals,
+                &func_static_refs,
+                isr_entry_rip,
+                placement,
+            )?
+        }
+        SafetyRootMode::FrontendServeLoop | SafetyRootMode::PodVaultWorkerLoop => {
+            super::registry::build_for_kernel_with_root(
+                pe,
+                symbols,
+                &globals,
+                &func_static_refs,
+                isr_entry_rip,
+                placement,
+                false,
+                root_name,
+                true,
+            )?
+        }
+    };
 
     let inner_verbose = verbose && std::env::var_os("M2_VERBOSE").is_some();
     let show_top = profile_enabled(verbose);
@@ -3137,7 +3243,7 @@ fn verify_safety_compositional_inner(
             .push(OwnedCertifiedFunc::base_only(isr_cert.clone()));
         builder.m2 = Some(SafetyExplorerConfig {
             stack_top: root_layout.stack_top,
-            nic_base: placement.nic_base,
+            nic_base: nic_base_cfg,
             isr_entry_rip,
             isr_postorder_idx,
             isr_scratch_bytes: 8,
@@ -3566,7 +3672,7 @@ pub fn verify_secrecy_module_with_table(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn certify_secrecy_run_network_root_unit(
+fn certify_secrecy_root_unit_with_tag(
     pe: &PeSections,
     symbols: &[(u64, String)],
     layout: &mut OwnedSteadyStateLayout,
@@ -3576,6 +3682,9 @@ fn certify_secrecy_run_network_root_unit(
     isr_cert: &OwnedFuncCert,
     isr_m3_cert: &OwnedFuncReleaseCert,
     rps: &[ReleasePointSpec],
+    root_name: &str,
+    cache_tag: &[u8],
+    nic_base: u64,
     deadline_secs: u64,
     max_total_steps: usize,
     verbose: bool,
@@ -3588,7 +3697,7 @@ fn certify_secrecy_run_network_root_unit(
     let use_cache = cache_enabled(false);
     let cache_entry = if use_cache {
         Some(build_layout_cache_key_and_manifest(
-            b"M3_ROOT",
+            cache_tag,
             pe,
             symbols,
             table,
@@ -3652,7 +3761,7 @@ fn certify_secrecy_run_network_root_unit(
     ));
     builder.m2 = Some(SafetyExplorerConfig {
         stack_top: layout.stack_top,
-        nic_base: table.placement.nic_base,
+        nic_base,
         isr_entry_rip: isr_cert.entry_rip,
         isr_postorder_idx,
         isr_scratch_bytes: 8,
@@ -3666,7 +3775,7 @@ fn certify_secrecy_run_network_root_unit(
 
     let root_dag = SymDag::from_nodes(layout.num_func_vars, layout.func_nodes.clone());
     let (root_cert, root_m3_cert) = builder.certify_secrecy_function(
-        "run_network".to_string(),
+        root_name.to_string(),
         layout.run_network_rip,
         root_dag,
         ret_addr_node,
@@ -3701,6 +3810,40 @@ fn certify_secrecy_run_network_root_unit(
         declared_stack,
         false,
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn certify_secrecy_run_network_root_unit(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    layout: &mut OwnedSteadyStateLayout,
+    ret_addr_node: u16,
+    table: &BoundaryContractTable,
+    func_static_refs: &HashMap<u64, HashSet<u64>>,
+    isr_cert: &OwnedFuncCert,
+    isr_m3_cert: &OwnedFuncReleaseCert,
+    rps: &[ReleasePointSpec],
+    deadline_secs: u64,
+    max_total_steps: usize,
+    verbose: bool,
+) -> Result<(CompositionalUnitCert, usize, usize, u32, u32, bool), String> {
+    certify_secrecy_root_unit_with_tag(
+        pe,
+        symbols,
+        layout,
+        ret_addr_node,
+        table,
+        func_static_refs,
+        isr_cert,
+        isr_m3_cert,
+        rps,
+        "run_network",
+        b"M3_ROOT",
+        table.placement.nic_base,
+        deadline_secs,
+        max_total_steps,
+        verbose,
+    )
 }
 
 /// Certify `run_network` root (`L3`) standalone in M3 mode against a pre-built `BoundaryContractTable`,
@@ -3796,29 +3939,152 @@ pub fn verify_secrecy_compositional_on_pe_at(
     super::super::steady_state::verify_isr_standalone(pe, symbols)?;
     let isr_cert = build_uws_irq_eoi_isr_cert(pe, symbols)?;
     let isr_m3_cert = build_uws_irq_eoi_isr_release_cert(&isr_cert);
-    let isr_entry_rip = isr_cert.entry_rip;
-    let (mut layout, ret_addr_node) =
+    let (layout, ret_addr_node) =
         build_secrecy_steady_state_layout_with_ret(pe, symbols, sentinel_rip, placement)?;
     let resolved_rps = resolve_secrecy_release_points(pe, symbols)?;
     enforce_secrecy_policy_gate(pe, symbols, &layout, &resolved_rps)?;
     let rps: Vec<ReleasePointSpec> = resolved_rps.iter().map(|r| r.spec).collect();
-    let (base_static_refs, indirect_branches) =
-        compute_transitive_static_refs(pe, symbols, layout.run_network_rip, &globals)?;
-    if indirect_branches > 0 {
-        return Err(format!(
-            "M3 CFI gate failed: {indirect_branches} indirect branches in steady-state graph"
-        ));
-    }
-    let func_static_refs = expand_secrecy_static_refs(&base_static_refs, &globals)?;
-
-    let table = super::registry::build_for_kernel_secrecy(
+    verify_secrecy_compositional_root_inner(
         pe,
         symbols,
         &globals,
-        &func_static_refs,
-        isr_entry_rip,
+        layout,
+        ret_addr_node,
+        isr_cert,
+        isr_m3_cert,
+        &rps,
         placement,
+        "serve_loop",
+        "run_network",
+        b"M3_ROOT",
+        placement.nic_base,
+        false,
+        per_module_deadline_secs,
+        verbose,
+    )
+}
+
+/// Compositional whole-kernel M3 verification for `--features pod-vault`, proving BOTH:
+/// - **Root A (`frontend_serve_loop`)**: `LIVE_TLS_CFG` (`LongTermKeyVault`) completely omitted
+///   from the layout, proving 0 vault bytes are readable or writable on Core `2p`.
+/// - **Root B (`pod_vault_worker_loop`)**: NIC/MMIO/`LIVE_NET`/`BUFFERS`/`{RX,TX}_QUEUE_MEM`/
+///   `SG_TX_HDRS` completely omitted from the layout, proving 0 network-parser or NIC bytes are
+///   readable or writable on Core `2p + 1`, while enforcing M3 secrecy modulo `RP-1..RP-8`.
+#[allow(dead_code)]
+pub fn verify_pod_vault_secrecy_compositional_on_pe_opts(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    sentinel_rip: u64,
+    per_module_deadline_secs: u64,
+    verbose: bool,
+) -> Result<(SecrecyCertSummary, SecrecyCertSummary), String> {
+    let placement = SteadyStatePlacement::from_kernel_map(symbols)?;
+    let fe_globals = collect_frontend_globals(symbols)?;
+    let vault_globals = collect_pod_vault_globals(symbols)?;
+    super::super::steady_state::verify_isr_standalone(pe, symbols)?;
+    let isr_cert = build_uws_irq_eoi_isr_cert(pe, symbols)?;
+    let isr_m3_cert = build_uws_irq_eoi_isr_release_cert(&isr_cert);
+
+    let (fe_layout, fe_ret_node) =
+        build_frontend_secrecy_layout_with_ret(pe, symbols, sentinel_rip, placement)?;
+    let (vault_layout, vault_ret_node) =
+        build_pod_vault_secrecy_layout_with_ret(pe, symbols, sentinel_rip, placement)?;
+    let resolved_rps = resolve_pod_vault_release_points(pe, symbols)?;
+    enforce_pod_vault_secrecy_policy_gate(pe, symbols, &fe_layout, &vault_layout, &resolved_rps)?;
+    let rps: Vec<ReleasePointSpec> = resolved_rps.iter().map(|r| r.spec).collect();
+
+    let fe_summary = verify_secrecy_compositional_root_inner(
+        pe,
+        symbols,
+        &fe_globals,
+        fe_layout,
+        fe_ret_node,
+        isr_cert.clone(),
+        isr_m3_cert.clone(),
+        &rps,
+        placement,
+        "frontend_serve_loop",
+        "frontend_serve_loop",
+        b"M3_PV_FE_ROOT",
+        placement.nic_base,
+        true,
+        per_module_deadline_secs,
+        verbose,
     )?;
+
+    let vault_summary = verify_secrecy_compositional_root_inner(
+        pe,
+        symbols,
+        &vault_globals,
+        vault_layout,
+        vault_ret_node,
+        isr_cert,
+        isr_m3_cert,
+        &rps,
+        placement,
+        "pod_vault_worker_loop",
+        "pod_vault_worker_loop",
+        b"M3_PV_VAULT_ROOT",
+        0,
+        true,
+        per_module_deadline_secs,
+        verbose,
+    )?;
+
+    Ok((fe_summary, vault_summary))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_secrecy_compositional_root_inner(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    globals: &[StaticGlobalRegion],
+    mut layout: OwnedSteadyStateLayout,
+    ret_addr_node: u16,
+    isr_cert: OwnedFuncCert,
+    isr_m3_cert: OwnedFuncReleaseCert,
+    rps: &[ReleasePointSpec],
+    placement: SteadyStatePlacement,
+    root_sym: &str,
+    root_cert_name: &str,
+    root_cache_tag: &[u8],
+    nic_base_cfg: u64,
+    only_reachable_from_root: bool,
+    per_module_deadline_secs: u64,
+    verbose: bool,
+) -> Result<SecrecyCertSummary, String> {
+    let isr_entry_rip = isr_cert.entry_rip;
+    let (base_static_refs, indirect_branches) =
+        compute_transitive_static_refs(pe, symbols, layout.run_network_rip, globals)?;
+    if indirect_branches > 0 {
+        return Err(format!(
+            "M3 CFI gate failed: {indirect_branches} indirect branches in `{root_sym}` steady-state graph"
+        ));
+    }
+    let func_static_refs = expand_secrecy_static_refs(&base_static_refs, globals)?;
+
+    let table = if only_reachable_from_root {
+        super::registry::build_for_kernel_with_root(
+            pe,
+            symbols,
+            globals,
+            &func_static_refs,
+            isr_entry_rip,
+            placement,
+            true,
+            root_sym,
+            true,
+        )?
+    } else {
+        super::registry::build_for_kernel_secrecy(
+            pe,
+            symbols,
+            globals,
+            &func_static_refs,
+            isr_entry_rip,
+            placement,
+        )?
+    };
 
     let inner_verbose = verbose && std::env::var_os("M3_VERBOSE").is_some();
     let show_top = profile_enabled(verbose);
@@ -3843,7 +4109,7 @@ pub fn verify_secrecy_compositional_on_pe_at(
     let run_root = || -> Result<RootRunOutcome, String> {
         let t_root = Instant::now();
         let mut root_layout = layout_template.clone();
-        let (unit, blocks, internals, _, _, cache_hit) = certify_secrecy_run_network_root_unit(
+        let (unit, blocks, internals, _, _, cache_hit) = certify_secrecy_root_unit_with_tag(
             pe,
             symbols,
             &mut root_layout,
@@ -3852,7 +4118,10 @@ pub fn verify_secrecy_compositional_on_pe_at(
             &func_static_refs,
             &isr_cert,
             &isr_m3_cert,
-            &rps,
+            rps,
+            root_cert_name,
+            root_cache_tag,
+            nic_base_cfg,
             per_module_deadline_secs * 2,
             10_000_000,
             inner_verbose,
@@ -3860,7 +4129,7 @@ pub fn verify_secrecy_compositional_on_pe_at(
         let elapsed_ms = t_root.elapsed().as_millis();
         if verbose {
             eprintln!(
-                "[m3-comp] root `serve_loop` {} in {elapsed_ms} ms (blocks={blocks}, internals={internals}, boundaries={})",
+                "[m3-comp] root `{root_sym}` {} in {elapsed_ms} ms (blocks={blocks}, internals={internals}, boundaries={})",
                 if cache_hit { "CACHE HIT" } else { "OK" },
                 unit.stub_targets.len(),
             );
@@ -3895,7 +4164,7 @@ pub fn verify_secrecy_compositional_on_pe_at(
                 &func_static_refs,
                 &isr_cert,
                 &isr_m3_cert,
-                &rps,
+                rps,
                 base_spec,
                 (target_rip, variant, full_nv),
                 per_module_deadline_secs,
@@ -3937,7 +4206,7 @@ pub fn verify_secrecy_compositional_on_pe_at(
             &table,
             &isr_cert,
             &isr_m3_cert,
-            &rps,
+            rps,
             full_unit,
             base_spec,
             nv_mask,
@@ -3980,7 +4249,7 @@ pub fn verify_secrecy_compositional_on_pe_at(
                 &func_static_refs,
                 &isr_cert,
                 &isr_m3_cert,
-                &rps,
+                rps,
                 &proj_spec,
                 (target_rip, variant, nv_mask),
                 per_module_deadline_secs,
@@ -4039,7 +4308,7 @@ pub fn verify_secrecy_compositional_on_pe_at(
         merge_compositional_secrecy_bundle_timed(
             pe,
             &layout,
-            &rps,
+            rps,
             root_unit,
             module_units,
             isr_cert,

@@ -596,3 +596,57 @@ pub fn gcp_send_heartbeat(
         );
     }
 }
+
+/// Vault-free variant of [`gcp_send_heartbeat`] for Frontend Core 0 under `--features pod-vault`
+/// (zero `LIVE_TLS_CFG` access; delegates to [`super::http_plain_exchange_frontend`]).
+#[cfg(feature = "pod-vault")]
+#[inline(never)]
+/// @ct_contract(name = "SmHeartbeatFrontend", m3, layer = L2, globals(LIVE_NET, LIVE_DRBG, EPHEMERAL_RNG_COUNTER, LAST_UNIX_SECS))
+pub fn gcp_send_heartbeat_frontend(
+    nic: &mut VirtioNet,
+    net: &mut NetState,
+    content: &Content<'static>,
+    not_after_unix: u64,
+) {
+    if !super::GCP_PROJECT_CONFIGURED && (net.dns != METADATA_IP || arch::has_boot_clock()) {
+        return;
+    }
+    if net.dns != METADATA_IP {
+        if cfg!(feature = "qemu-exit") {
+            return;
+        }
+        println!("uws: ERROR: heartbeat suppressed: DHCP DNS is not 169.254.169.254");
+        return;
+    }
+    let now_unix = arch::unix_time_secs();
+    let mut hb_req = [0u8; 512];
+    let mut http_resp = [0u8; 4096];
+    if not_after_unix > 0
+        && let Some(exp_req_len) =
+            build_metadata_u64_put_request(b"uws/tls_not_after", not_after_unix, &mut hb_req)
+        && exp_req_len <= 512
+    {
+        let _ = super::http_plain_exchange_frontend(
+            nic,
+            net,
+            content,
+            METADATA_IP,
+            80,
+            &hb_req[..exp_req_len],
+            &mut http_resp,
+        );
+    }
+    if let Some(hb_len) = build_metadata_u64_put_request(b"uws/heartbeat", now_unix, &mut hb_req)
+        && hb_len <= 512
+    {
+        let _ = super::http_plain_exchange_frontend(
+            nic,
+            net,
+            content,
+            METADATA_IP,
+            80,
+            &hb_req[..hb_len],
+            &mut http_resp,
+        );
+    }
+}

@@ -10,15 +10,16 @@ use uws_tls::aead::{
 use uws_tls::p384::build_self_signed_p384_cert_der;
 use uws_tls::{
     TLS_CERT_KEY_P384, TLS_CONTENT_ALERT, TLS_CONTENT_APPLICATION_DATA,
-    TLS_CONTENT_CHANGE_CIPHER_SPEC, Tls13ResumableSessionKeys, check_record_complete,
-    parse_client_hello_record_into,
+    TLS_CONTENT_CHANGE_CIPHER_SPEC, TLS_CONTENT_HANDSHAKE, Tls13ResumableSessionKeys,
+    check_record_complete, parse_client_hello_record_into,
 };
 use vstd::prelude::*;
 
 #[cfg(verus_only)]
 use crate::MIN_TX_BUF_LEN;
 use crate::buddy::{
-    BUDDY_CH_WIRE_CAP, BuddyAeadKeyIv, BuddyHsSecrets, BuddyReqPub, REQ_KIND_SEAL_APP_RECORD,
+    BUDDY_CH_WIRE_CAP, BuddyAeadKeyIv, BuddyHsSecrets, BuddyNstReqSecrets, BuddyReqPub,
+    REQ_KIND_NONE, REQ_KIND_SEAL_APP_RECORD, REQ_KIND_SEAL_NST, REQ_KIND_TLS13_HS,
 };
 use crate::tcp::*;
 use crate::virtio::{TX_OFFLOAD_CSUM, TX_OFFLOAD_TSO4, TX_OFFLOAD_TSO6, TxMeta};
@@ -4478,6 +4479,1033 @@ impl TlsTcpConn {
         self.tls_stage = TLS_STAGE_WAIT_CLIENT_FINISHED;
         self.consume_rx(ch_rec_len);
         true
+    }
+
+    // ========================================================================
+    // Stage 2.5 Pod-Vault Frontend Helpers (ZERO `TlsServerConfig` / Vault Access)
+    // ========================================================================
+
+    /// Vault-free variant of [`process_rx_records`] for Frontend Core `2p` under
+    /// `--features pod-vault` where `LIVE_TLS_CFG + 0x2000` is unmapped in hardware.
+    ///
+    /// Leaves complete `ClientHello` (`TLS_STAGE_WAIT_CLIENT_HELLO`) and `ClientFinished`
+    /// (`TLS_STAGE_WAIT_CLIENT_FINISHED`) records buffered in `self.rx_buf` for offload to
+    /// Vault Core `2p + 1` via `REQ_KIND_TLS13_HS` / `REQ_KIND_SEAL_NST`, while handling
+    /// `ChangeCipherSpec`, `TLS_STAGE_APP_DATA` decryption, HTTP planning, and alerts locally.
+    #[inline(never)]
+    /// @ct_contract(m3, content, ret = u32)
+    pub fn process_rx_records_no_vault<'a>(
+        &mut self,
+        content: &Content<'a>,
+    ) -> (res: (bool, bool, bool, bool))
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+        ensures
+            final(self).wf(),
+    {
+        let mut just_planned = false;
+
+        if self.tls_stage == TLS_STAGE_FATAL_ALERT {
+            return (true, false, false, false);
+        }
+
+        if self.tls_stage == TLS_STAGE_WAIT_CLIENT_HELLO {
+            let rx_len0 = if self.rx_len <= TLS_RX_CAP {
+                self.rx_len
+            } else {
+                TLS_RX_CAP
+            };
+            if rx_len0 >= 5 {
+                let b0 = self.rx_buf[0];
+                let rec_body = uws_tls::read_u16_be(&self.rx_buf, 3) as usize;
+                if b0 != TLS_CONTENT_HANDSHAKE || rec_body == 0 || rec_body > BUDDY_CH_WIRE_CAP - 5
+                {
+                    return (false, false, false, false);
+                }
+            }
+            return (true, false, false, false);
+        }
+
+        if self.tls_stage == TLS_STAGE_APP_DATA && !self.resp_ready && self.http_req_len > 0 {
+            if self.try_plan_buffered_http(content) != 0 {
+                just_planned = true;
+            }
+        }
+
+        let mut iter: usize = 0;
+        while iter < 33 && self.tls_stage != TLS_STAGE_WAIT_CLIENT_HELLO && !self.resp_ready
+            invariant
+                0 <= iter <= 33,
+                self.wf(),
+                content.wf(),
+                content.bytes().len() <= 0x0800_0000,
+            decreases 33 - iter,
+        {
+            iter += 1;
+            let cur_rx_len = if self.rx_len <= TLS_RX_CAP {
+                self.rx_len
+            } else {
+                TLS_RX_CAP
+            };
+            let Some(rec_len) = check_record_complete(&self.rx_buf[..cur_rx_len]) else {
+                if cur_rx_len >= 5 && (uws_tls::read_u16_be(&self.rx_buf, 3) as usize) > 16640 {
+                    return (false, false, false, false);
+                }
+                break;
+            };
+            if iter > 32 {
+                return (false, false, false, false);
+            }
+            if rec_len > cur_rx_len {
+                return (false, false, false, false);
+            }
+            let rtype = self.rx_buf[0];
+            if rtype == TLS_CONTENT_CHANGE_CIPHER_SPEC {
+                let ccs_cnt = self.ccs_rcvd & 0x0fu8;
+                if self.tls_stage == TLS_STAGE_WAIT_CLIENT_FINISHED
+                    && rec_len == 6
+                    && self.rx_buf[5] == 0x01
+                    && ccs_cnt < 2
+                {
+                    self.ccs_rcvd = (self.ccs_rcvd & 0xf0u8) | (ccs_cnt + 1);
+                    self.consume_rx(rec_len);
+                } else {
+                    return (false, false, false, false);
+                }
+            } else if rtype == TLS_CONTENT_APPLICATION_DATA {
+                if self.tls_stage == TLS_STAGE_WAIT_CLIENT_FINISHED {
+                    if rec_len > BUDDY_CH_WIRE_CAP {
+                        return (false, false, false, false);
+                    }
+                    // Defer ClientFinished verification + NewSessionTicket sealing to Vault Core.
+                    break;
+                } else {
+                    if self.c_ap_seq == 0xffff_ffff_ffff_ffff {
+                        return (false, false, false, false);
+                    }
+                    let mut pt = [0u8; 16640];
+                    let Some((inner_type, pt_len)) = self.keys.open_app_record(
+                        self.c_ap_seq,
+                        &self.rx_buf[..rec_len],
+                        &mut pt,
+                    ) else {
+                        zeroize_slice(&mut pt);
+                        return (false, false, false, false);
+                    };
+                    self.c_ap_seq += 1;
+                    self.consume_rx(rec_len);
+
+                    if inner_type == TLS_CONTENT_APPLICATION_DATA {
+                        let req_len = if self.http_req_len <= 16384 {
+                            self.http_req_len
+                        } else {
+                            16384
+                        };
+                        let avail = 16384 - req_len;
+                        if pt_len > avail {
+                            zeroize_slice(&mut pt);
+                            return (false, false, false, false);
+                        }
+                        let copy_len = pt_len;
+                        let mut k: usize = 0;
+                        while k < copy_len
+                            invariant
+                                0 <= k <= copy_len,
+                                copy_len == pt_len,
+                                pt_len <= avail,
+                                pt_len <= 16640,
+                                pt.len() == 16640,
+                                req_len == self.http_req_len,
+                                self.http_req_consumed <= self.http_req_len,
+                                req_len + copy_len <= 16384,
+                                self.http_req_buf@.len() == 16384,
+                                forall|j: int|
+                                    (req_len + copy_len) as int <= j < 16384
+                                        ==> self.http_req_buf@[j] == 0u8,
+                                self.rx_len <= TLS_RX_CAP,
+                                self.hs_len <= TLS_HS_CAP,
+                                self.http_enc_len <= 0x0b00_0000,
+                                self.num_http_recs <= 0x0010_0000,
+                                self.s_ap_seq_base <= 0x1000_0000_0000_0000u64,
+                                self.tx_acked <= self.tx_sent,
+                                self.tx_sent <= (self.tx_max_sent as usize),
+                                (self.tx_max_sent as usize) <= self.tx_len,
+                                self.tx_len <= 0x0b00_1000,
+                                self.peer_wscale <= TCP_MAX_WSCALE,
+                                (self.state == TCP_CLOSED || (2 * TCP_MIN_MSS) as u32 <= self.cwnd),
+                                (self.cwnd as usize) <= TCP_SEND_WND,
+                                (self.state == TCP_CLOSED
+                                    || (2 * TCP_MIN_MSS) as u32 <= self.ssthresh),
+                                (self.ssthresh as usize) <= TCP_SEND_WND,
+                                self.keys.wf(),
+                                self.cached_resp.wf(),
+                                !self.resp_ready,
+                                !self.resp_keep_alive,
+                                self.tx_len == self.hs_len,
+                            decreases copy_len - k,
+                        {
+                            let dst_idx = req_len + k;
+                            proof {
+                                assert((dst_idx & 0x3fffusize) == dst_idx) by (bit_vector)
+                                    requires
+                                        dst_idx < 16384;
+                            }
+                            self.http_req_buf[dst_idx & 0x3fffusize] = ct_barrier_u8(pt[k]);
+                            k += 1;
+                        }
+                        zeroize_slice(&mut pt);
+                        self.http_req_len = req_len + copy_len;
+
+                        if self.try_plan_buffered_http(content) != 0 {
+                            just_planned = true;
+                        }
+                    } else if inner_type == TLS_CONTENT_ALERT {
+                        let (is_close_notify, is_user_canceled) = if pt_len == 2 {
+                            let level = ct_barrier_u8(pt[0]);
+                            let desc = ct_barrier_u8(pt[1]);
+                            let is_l1 = (level == 1u8) as u8;
+                            let is_l2 = (level == 2u8) as u8;
+                            let is_d0 = (desc == 0x00u8) as u8;
+                            let is_d90 = (desc == 90u8) as u8;
+                            let cn = ct_release_bool(((is_l1 | is_l2) & is_d0) != 0);
+                            let uc = ct_release_bool((is_l1 & is_d90) != 0);
+                            (cn, uc)
+                        } else {
+                            (false, false)
+                        };
+                        zeroize_slice(&mut pt);
+                        if is_close_notify {
+                            self.http_enc_len = 0;
+                            self.num_http_recs = 0;
+                            self.cached_resp = CachedResponse::zeroed();
+                            self.resp_keep_alive = false;
+                            self.tx_len = self.hs_len + 24;
+                            self.s_ap_seq = self.s_ap_seq_base + 1;
+                            self.resp_ready = true;
+                            self.keys.zeroize_client_app_keys();
+                        } else if is_user_canceled {
+                            let uc_cnt = self.ccs_rcvd >> 4;
+                            if uc_cnt < 2 {
+                                self.ccs_rcvd = ((uc_cnt + 1) << 4) | (self.ccs_rcvd & 0x0fu8);
+                            } else {
+                                return (false, false, false, false);
+                            }
+                        } else {
+                            return (false, false, false, false);
+                        }
+                    } else {
+                        zeroize_slice(&mut pt);
+                        return (false, false, false, false);
+                    }
+                }
+            } else {
+                return (false, false, false, false);
+            }
+        }
+
+        (true, just_planned, false, false)
+    }
+
+    #[inline(never)]
+    #[verifier::rlimit(40)]
+    fn handle_ack_and_keepalive_no_vault<'a>(
+        &mut self,
+        content: &Content<'a>,
+        src_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        seg: &TcpSegment<'_>,
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        let mut planned_ka = false;
+        if (self.tx_len > 0 || self.fin_sent) && (seg.flags & TCP_ACK) != 0 {
+            let base = self.tx_base_seq;
+            let acked_rel = seq_sub(seg.ack, base) as usize;
+            let snd_max = self.tx_max_sent as usize;
+            if acked_rel <= snd_max {
+                if acked_rel > self.tx_acked {
+                    let newly_acked = acked_rel - self.tx_acked;
+                    self.tx_acked = acked_rel;
+                    if self.tx_acked > self.tx_sent {
+                        self.tx_sent = self.tx_acked;
+                    }
+                    self.dup_ack_count = 0;
+                    if self.tx_acked >= (self.fast_retx_recovery as usize) {
+                        self.fast_retx_recovery = 0;
+                    }
+                    self.cc_on_ack(newly_acked);
+                }
+            } else if self.fin_sent
+                && self.tx_sent == self.tx_len
+                && acked_rel == self.tx_len + 1
+            {
+                self.tx_acked = self.tx_len;
+                self.dup_ack_count = 0;
+                self.fast_retx_recovery = 0;
+                self.fin_acked = true;
+                self.cached_resp = CachedResponse::zeroed();
+                if self.state == TCP_LAST_ACK || self.peer_fin_rcvd {
+                    self.close_and_zeroize();
+                } else {
+                    self.keys.zeroize_all();
+                    zeroize_64(&mut self.origin_verify_token_buf);
+                    self.zeroize_http_req_used();
+                    self.http_req_consumed = 0;
+                    self.http_req_len = 0;
+                    if self.state == TCP_FIN_WAIT_1 {
+                        self.state = TCP_FIN_WAIT_2;
+                    }
+                }
+            }
+        }
+
+        if !self.resp_ready
+            && self.tls_stage == TLS_STAGE_APP_DATA
+            && self.tx_len > 0
+            && self.tx_acked == self.tx_len
+        {
+            self.tx_base_seq = seq_add(self.tx_base_seq, self.tx_len as u32);
+            self.hs_len = 0;
+            self.tx_len = 0;
+            self.tx_sent = 0;
+            self.tx_acked = 0;
+            self.tx_max_sent = 0;
+            self.dup_ack_count = 0;
+            self.fast_retx_recovery = 0;
+        }
+
+        if self.resp_ready && self.resp_keep_alive && self.tx_acked == self.tx_len {
+            self.tx_base_seq = seq_add(self.tx_base_seq, self.tx_len as u32);
+            if self.s_ap_seq_base <= 0x0fff_fffe_0000_0000u64 {
+                self.s_ap_seq_base = self.s_ap_seq_base + (self.num_http_recs as u64);
+            }
+            self.s_ap_seq = self.s_ap_seq_base;
+            let consumed = self.http_req_consumed;
+            self.hs_len = 0;
+            self.http_enc_len = 0;
+            self.num_http_recs = 0;
+            self.tx_len = 0;
+            self.tx_sent = 0;
+            self.tx_acked = 0;
+            self.tx_max_sent = 0;
+            self.dup_ack_count = 0;
+            self.fast_retx_recovery = 0;
+            self.cached_resp = CachedResponse::zeroed();
+            self.resp_ready = false;
+            self.resp_keep_alive = false;
+            self.cycle_age_ticks = 0;
+            self.consume_http_req(consumed);
+
+            if self.rx_len > 0 || self.http_req_len > 0 {
+                let (ok, planned, _, _) = self.process_rx_records_no_vault(content);
+                if planned {
+                    planned_ka = true;
+                }
+                if !ok {
+                    let my_seq = self.tx_base_seq;
+                    let peer_ip = self.peer_ip;
+                    let peer_is_ipv6 = self.peer_is_ipv6;
+                    let local_ip6 = self.local_ip6;
+                    let peer_ip6 = self.peer_ip6;
+                    let local_port = self.local_port;
+                    let peer_port = self.peer_port;
+                    let rcv_nxt = self.rcv_nxt;
+                    self.close_and_zeroize();
+                    let n = Self::write_conn_tcp_ctrl_frame(
+                        tx,
+                        src_mac,
+                        my_mac,
+                        my_ip,
+                        &peer_ip,
+                        peer_is_ipv6,
+                        &local_ip6,
+                        &peer_ip6,
+                        ip_id,
+                        local_port,
+                        peer_port,
+                        my_seq,
+                        rcv_nxt,
+                        TCP_RST | TCP_ACK,
+                        0,
+                        false,
+                    );
+                    self.last_seg_flags = 0;
+                    return Some(n);
+                }
+            }
+        }
+        self.last_seg_flags = planned_ka as u8;
+        None
+    }
+
+    #[inline(never)]
+    fn handle_rx_payload_no_vault<'a>(
+        &mut self,
+        content: &Content<'a>,
+        src_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        seg: &TcpSegment<'_>,
+        had_pending_tx: bool,
+        rx_progress_out: &mut bool,
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+            seg.payload@.len() > 0,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        *rx_progress_out = false;
+        let peer_ip = self.peer_ip;
+        let peer_is_ipv6 = self.peer_is_ipv6;
+        let local_ip6 = self.local_ip6;
+        let peer_ip6 = self.peer_ip6;
+        let local_port = self.local_port;
+        let peer_port = self.peer_port;
+        let my_seq: u32;
+        let rcv_nxt: u32;
+        let flags: u8;
+        let window: u16;
+        let already_rcvd = seq_sub(self.rcv_nxt, seg.seq) as usize;
+        if already_rcvd < seg.payload.len() {
+            let new_payload = &seg.payload[already_rcvd..];
+            if !self.resp_ready {
+                let prev_stage = self.tls_stage;
+                let prev_http_req_len = self.http_req_len;
+                let prev_rx_len = self.rx_len;
+                let copied = self.append_rx_payload(new_payload);
+                self.rcv_nxt = seq_add(self.rcv_nxt, copied as u32);
+
+                let (ok, planned, _, _) = self.process_rx_records_no_vault(content);
+                self.last_seg_flags = self.last_seg_flags | (planned as u8);
+                if !ok {
+                    let f = self.last_seg_flags & !1u8;
+                    my_seq = seq_add(self.tx_base_seq, self.tx_sent as u32);
+                    rcv_nxt = self.rcv_nxt;
+                    flags = TCP_RST | TCP_ACK;
+                    window = 0;
+                    self.close_and_zeroize();
+                    self.last_seg_flags = f;
+                } else {
+                    let rx_progress = self.tls_stage != prev_stage
+                        || self.http_req_len > prev_http_req_len
+                        || self.rx_len > prev_rx_len;
+                    *rx_progress_out = !had_pending_tx && rx_progress;
+                    return None;
+                }
+            } else if self.resp_keep_alive {
+                if self.rx_len <= TLS_RX_CAP && new_payload.len() <= TLS_RX_CAP - self.rx_len {
+                    let copied = self.append_rx_payload(new_payload);
+                    self.rcv_nxt = seq_add(self.rcv_nxt, copied as u32);
+                }
+                return None;
+            } else if self.fin_sent && ((seg.flags & TCP_FIN) == 0 || self.peer_fin_rcvd) {
+                let f = self.last_seg_flags & !1u8;
+                my_seq = seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, 1));
+                rcv_nxt = self.rcv_nxt;
+                flags = TCP_RST | TCP_ACK;
+                window = 0;
+                self.close_and_zeroize();
+                self.last_seg_flags = f;
+            } else {
+                self.rcv_nxt = seq_add(self.rcv_nxt, new_payload.len() as u32);
+                return None;
+            }
+        } else {
+            let fin_off: u32 = if self.fin_sent { 1 } else { 0 };
+            my_seq = seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, fin_off));
+            rcv_nxt = self.rcv_nxt;
+            flags = TCP_ACK;
+            window = TCP_ADV_WND;
+            self.last_seg_flags = self.last_seg_flags & !1u8;
+        }
+        let n = Self::write_conn_tcp_ctrl_frame(
+            tx,
+            src_mac,
+            my_mac,
+            my_ip,
+            &peer_ip,
+            peer_is_ipv6,
+            &local_ip6,
+            &peer_ip6,
+            ip_id,
+            local_port,
+            peer_port,
+            my_seq,
+            rcv_nxt,
+            flags,
+            window,
+            false,
+        );
+        Some(n)
+    }
+
+    /// Vault-free variant of [`handle_segment_parts`] for Frontend Core `2p` under `--features pod-vault`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[verifier::rlimit(60)]
+    /// @ct_contract(m3, content, dae(out_flags), allow_out_buf(meta_out), exit_pub(meta_out), alt_exit_pub(meta_out, 0..8), len(payload = 0..=2048), dae_len(tx = 16352), tx_modes(tx, sink_pub_secret), alt_untouched(tx), ret = opt_usize(0..=16352))
+    pub fn handle_segment_parts_no_vault<'a>(
+        &mut self,
+        content: &Content<'a>,
+        src_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        hdr: &TcpSegHdr,
+        payload: &[u8],
+        tx: &mut [u8],
+        hw_offloads: u8,
+        meta_out: &mut TxMeta,
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        *meta_out = TxMeta::plain();
+        self.last_seg_flags = 0;
+        let seg = TcpSegment {
+            src_port: hdr.src_port,
+            dst_port: hdr.dst_port,
+            seq: hdr.seq,
+            ack: hdr.ack,
+            flags: hdr.flags,
+            window: hdr.window,
+            payload,
+        };
+        if self.state == TCP_CLOSED {
+            return None;
+        }
+        if (seg.flags & (TCP_RST | TCP_SYN)) != 0 {
+            return self.handle_rst_or_syn(src_mac, my_mac, my_ip, ip_id, &seg, tx);
+        }
+        if (seg.flags & TCP_ACK) == 0 {
+            return None;
+        }
+        if self.state == TCP_SYN_RCVD {
+            if seg.ack == seq_add(self.iss, 1) {
+                self.state = TCP_ESTABLISHED;
+                self.idle_ticks = 0;
+            } else {
+                return None;
+            }
+        }
+        let snd_max_chk = self.tx_max_sent as usize;
+        let acked_rel_chk = seq_sub(seg.ack, self.tx_base_seq) as usize;
+        let valid_fin_ack_chk =
+            self.fin_sent && self.tx_sent == self.tx_len && acked_rel_chk == self.tx_len + 1;
+        if acked_rel_chk > snd_max_chk && !valid_fin_ack_chk && acked_rel_chk < 0x8000_0000 {
+            return None;
+        }
+
+        let seq_valid = seq_in_rcv_window(seg.seq, self.rcv_nxt)
+            || (seg.payload.len() > 0
+                && (seq_sub(self.rcv_nxt, seg.seq) as usize) < seg.payload.len());
+        let had_pending_tx = self.resp_ready || self.tx_sent > self.tx_acked;
+        let prev_peer_wnd = self.peer_wnd;
+        let prev_tx_acked = self.tx_acked;
+        let prev_tx_base = self.tx_base_seq;
+        let prev_fin_acked = self.fin_acked;
+
+        if seq_valid {
+            self.peer_mac = *src_mac;
+            self.peer_wnd = seg.window;
+
+            if let Some(n) = self.handle_ack_and_keepalive_no_vault(
+                content, src_mac, my_mac, my_ip, ip_id, &seg, tx,
+            ) {
+                return Some(n);
+            }
+            if self.state == TCP_CLOSED {
+                return None;
+            }
+        }
+        let ack_progress = seq_valid
+            && (self.tx_acked > prev_tx_acked
+                || self.tx_base_seq != prev_tx_base
+                || (self.fin_acked && !prev_fin_acked));
+
+        if seq_valid
+            && !ack_progress
+            && acked_rel_chk == self.tx_acked
+            && self.tx_acked < (self.tx_max_sent as usize)
+            && !self.fin_acked
+            && seg.payload.len() == 0
+            && (seg.flags & (TCP_FIN | TCP_SYN | TCP_RST)) == 0
+            && seg.window == prev_peer_wnd
+        {
+            if self.dup_ack_count < 0xff {
+                self.dup_ack_count = self.dup_ack_count + 1;
+            }
+            if self.fast_retx_recovery == 0 && self.dup_ack_count == 3 {
+                self.cc_on_loss(false);
+                self.fast_retx_recovery = self.tx_max_sent;
+                self.tx_sent = self.tx_acked;
+                self.fin_sent = false;
+                self.state = TCP_ESTABLISHED;
+            }
+        }
+
+        let mut rx_progress = false;
+        if seg.payload.len() > 0 {
+            if let Some(n) = self.handle_rx_payload_no_vault(
+                content,
+                src_mac,
+                my_mac,
+                my_ip,
+                ip_id,
+                &seg,
+                had_pending_tx,
+                &mut rx_progress,
+                tx,
+            ) {
+                return Some(n);
+            }
+        }
+
+        if seq_valid && (ack_progress || rx_progress) {
+            self.idle_ticks = 0;
+        }
+
+        if (seg.flags & TCP_FIN) != 0 && self.state != TCP_CLOSED {
+            if let Some(n) = self.handle_incoming_fin(src_mac, my_mac, my_ip, ip_id, &seg, tx) {
+                return Some(n);
+            }
+        }
+
+        if self.can_emit_tx() {
+            return self.send_next_chunk_inner(
+                content,
+                my_mac,
+                my_ip,
+                ip_id,
+                tx,
+                false,
+                hw_offloads,
+                meta_out,
+            );
+        }
+
+        if seg.payload.len() > 0 {
+            let fin_off: u32 = if self.fin_sent { 1 } else { 0 };
+            let my_seq = seq_add(self.tx_base_seq, seq_add(self.tx_sent as u32, fin_off));
+            let n = Self::write_conn_tcp_ctrl_frame(
+                tx,
+                src_mac,
+                my_mac,
+                my_ip,
+                &self.peer_ip,
+                self.peer_is_ipv6,
+                &self.local_ip6,
+                &self.peer_ip6,
+                ip_id,
+                self.local_port,
+                self.peer_port,
+                my_seq,
+                self.rcv_nxt,
+                TCP_ACK,
+                TCP_ADV_WND,
+                false,
+            );
+            return Some(n);
+        }
+        None
+    }
+
+    pub(crate) fn handle_segment_ex_no_vault<'a>(
+        &mut self,
+        content: &Content<'a>,
+        src_mac: &[u8; 6],
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        seg: &TcpSegment<'_>,
+        tx: &mut [u8],
+        hw_offloads: u8,
+        meta_out: &mut TxMeta,
+    ) -> (r: (Option<usize>, bool))
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r.0 matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        let hdr = TcpSegHdr {
+            src_port: seg.src_port,
+            dst_port: seg.dst_port,
+            seq: seg.seq,
+            ack: seg.ack,
+            window: seg.window,
+            flags: seg.flags,
+            _pad: 0,
+        };
+        let r = self.handle_segment_parts_no_vault(
+            content,
+            src_mac,
+            my_mac,
+            my_ip,
+            ip_id,
+            &hdr,
+            seg.payload,
+            tx,
+            hw_offloads,
+            meta_out,
+        );
+        let planned = (self.last_seg_flags & 1) != 0;
+        (r, planned)
+    }
+
+    /// Inspect strictly public connection state to see if this slot has a complete
+    /// `ClientHello` (`REQ_KIND_TLS13_HS`) or `ClientFinished` (`REQ_KIND_SEAL_NST`)
+    /// record ready in `self.rx_buf` for dispatch to Vault Core `2p + 1`.
+    pub fn peek_pending_vault_req(&self) -> (res: (u32, usize))
+        requires
+            self.wf(),
+        ensures
+            res.0 == REQ_KIND_NONE
+                || ((res.0 == REQ_KIND_TLS13_HS || res.0 == REQ_KIND_SEAL_NST)
+                    && 5 <= res.1
+                    && res.1 <= BUDDY_CH_WIRE_CAP
+                    && res.1 <= self.rx_len),
+    {
+        if self.state != TCP_ESTABLISHED || self.resp_ready {
+            return (REQ_KIND_NONE, 0);
+        }
+        let rx_len = if self.rx_len <= TLS_RX_CAP {
+            self.rx_len
+        } else {
+            TLS_RX_CAP
+        };
+        let Some(rec_len) = check_record_complete(&self.rx_buf[..rx_len]) else {
+            return (REQ_KIND_NONE, 0);
+        };
+        if rec_len < 5 || rec_len > BUDDY_CH_WIRE_CAP || rec_len > rx_len {
+            return (REQ_KIND_NONE, 0);
+        }
+        if self.tls_stage == TLS_STAGE_WAIT_CLIENT_HELLO
+            && self.rx_buf[0] == TLS_CONTENT_HANDSHAKE
+        {
+            return (REQ_KIND_TLS13_HS, rec_len);
+        }
+        if self.tls_stage == TLS_STAGE_WAIT_CLIENT_FINISHED
+            && self.rx_buf[0] == TLS_CONTENT_APPLICATION_DATA
+        {
+            return (REQ_KIND_SEAL_NST, rec_len);
+        }
+        (REQ_KIND_NONE, 0)
+    }
+
+    /// Stage a `REQ_KIND_SEAL_NST` request for Vault Core `2p + 1`: copies strictly public
+    /// metadata into `out_req`, the encrypted `ClientFinished` wire record into `out_wire`,
+    /// and strictly pure-secret session fields into `out_sec` (`BUDDY_TX_SEC`).
+    #[inline(never)]
+    pub fn stage_buddy_nst_req(
+        &self,
+        fin_rec_len: usize,
+        conn_slot: u16,
+        conn_gen: u16,
+        hs_slot: u8,
+        ticket_epoch_secs: u32,
+        out_req: &mut BuddyReqPub,
+        out_wire: &mut [u8; BUDDY_CH_WIRE_CAP],
+        out_sec: &mut BuddyNstReqSecrets,
+    ) -> (ok: bool)
+        requires
+            self.wf(),
+    {
+        if self.state != TCP_ESTABLISHED
+            || self.tls_stage != TLS_STAGE_WAIT_CLIENT_FINISHED
+            || self.resp_ready
+            || fin_rec_len < 5
+            || fin_rec_len > BUDDY_CH_WIRE_CAP
+            || fin_rec_len > self.rx_len
+        {
+            return false;
+        }
+        self.copy_rx_prefix(fin_rec_len, out_wire);
+        let (cipher_suite, transcript_buf_len, transcript_total_bytes, resumed) =
+            self.keys.nst_req_meta();
+        out_req.req_kind = REQ_KIND_SEAL_NST;
+        out_req.cipher_suite = cipher_suite;
+        out_req.hs_slot = hs_slot;
+        out_req._pad0 = 0;
+        out_req.max_pt = transcript_buf_len;
+        out_req.pt_off = if resumed { 1u32 } else { 0u32 };
+        out_req.record_seq = transcript_total_bytes;
+        out_req.now_unix = ticket_epoch_secs as u64;
+        out_req.conn_slot = conn_slot;
+        out_req.conn_gen = conn_gen;
+        out_req.ch_len = fin_rec_len as u16;
+        out_req._pad1 = 0;
+        self.keys.copy_nst_req_secrets_into(
+            &mut out_sec.expected_client_verify_data,
+            &mut out_sec.master_secret,
+            &mut out_sec.transcript_state,
+            &mut out_sec.transcript_buf,
+            &mut out_sec.c_hs_key,
+            &mut out_sec.c_hs_iv,
+            &mut out_sec.s_ap_key,
+            &mut out_sec.s_ap_iv,
+        );
+        true
+    }
+
+    /// Vault-free variant of [`install_buddy_hs_result`] for Frontend Core `2p` under
+    /// `--features pod-vault`: installs `origin_verify_token` directly from `sec`
+    /// (`BUDDY_RX_SEC`) + `has_origin_verify` (`BUDDY_RX_PUB`), never touching `LIVE_TLS_CFG`.
+    #[inline(always)]
+    pub fn install_buddy_hs_result_no_vault(
+        &mut self,
+        ch_rec_len: usize,
+        flight_len: usize,
+        flight_bytes: &[u8],
+        cipher_suite: u16,
+        transcript_buf_len: usize,
+        transcript_total_bytes: u64,
+        resumed: bool,
+        has_origin_verify: bool,
+        sec: &BuddyHsSecrets,
+    ) -> (ok: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        if self.state != TCP_ESTABLISHED
+            || self.tls_stage != TLS_STAGE_WAIT_CLIENT_HELLO
+            || self.resp_ready
+        {
+            return false;
+        }
+        if ch_rec_len < 5
+            || ch_rec_len > self.rx_len
+            || ch_rec_len > BUDDY_CH_WIRE_CAP
+            || flight_len < 7
+            || flight_len > TLS_HS_CAP
+            || flight_len > flight_bytes.len()
+            || transcript_buf_len >= 64
+        {
+            return false;
+        }
+        let is_alert = flight_len == 7 && flight_bytes[0] == TLS_CONTENT_ALERT;
+        if !is_alert
+            && cipher_suite != uws_tls::aead::TLS_AES_128_GCM_SHA256
+            && cipher_suite != uws_tls::aead::TLS_CHACHA20_POLY1305_SHA256
+        {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < flight_len
+            invariant
+                0 <= i <= flight_len,
+                flight_len <= TLS_HS_CAP,
+                flight_len <= flight_bytes@.len(),
+                self.hs_buf@.len() == TLS_HS_CAP,
+                self.wf(),
+            decreases flight_len - i,
+        {
+            let idx = uws_tls::primitives::ct_barrier_u64(i as u64) as usize;
+            if idx >= flight_len || idx >= TLS_HS_CAP || idx >= flight_bytes.len() {
+                break;
+            }
+            self.hs_buf[idx] = ct_barrier_u8(flight_bytes[idx]);
+            i += 1;
+        }
+        self.hs_len = flight_len;
+        self.http_enc_len = 0;
+        self.num_http_recs = 0;
+        self.cached_resp = CachedResponse::zeroed();
+        self.resp_ready = false;
+        self.resp_keep_alive = false;
+        self.tx_len = flight_len;
+        self.tx_sent = 0;
+        self.tx_acked = 0;
+        self.tx_max_sent = 0;
+        if is_alert {
+            self.keys = uws_tls::SessionKeyVault::zeroed();
+            self.tls_stage = TLS_STAGE_FATAL_ALERT;
+            self.consume_rx(ch_rec_len);
+            return true;
+        }
+        let mut flight_keys = uws_tls::Tls13ResumableSessionKeys::zeroed();
+        sec.copy_into_session_keys(&mut flight_keys);
+        self.copy_server_keys_into(
+            &flight_keys,
+            cipher_suite,
+            transcript_buf_len,
+            transcript_total_bytes,
+            resumed,
+        );
+        flight_keys.zeroize();
+        if has_origin_verify {
+            sec.copy_origin_verify_token_into(&mut self.origin_verify_token_buf);
+            self.has_origin_verify_token = true;
+        } else {
+            zeroize_64(&mut self.origin_verify_token_buf);
+            self.has_origin_verify_token = false;
+        }
+        self.tls_stage = TLS_STAGE_WAIT_CLIENT_FINISHED;
+        self.consume_rx(ch_rec_len);
+        true
+    }
+
+    /// Install a completed Vault Core `REQ_KIND_SEAL_NST` result on Frontend Core `2p`:
+    /// appends the sealed `117 B` `NewSessionTicket` record (if present), scrubs handshake keys,
+    /// transitions to `TLS_STAGE_APP_DATA`, and immediately processes any pipelined encrypted
+    /// HTTP request already buffered in `self.rx_buf`!
+    #[inline(always)]
+    pub fn install_buddy_nst_result<'a>(
+        &mut self,
+        content: &Content<'a>,
+        fin_rec_len: usize,
+        nst_ok: bool,
+        has_nst: bool,
+        nst_bytes: &[u8; 117],
+    ) -> (res: (bool, bool))
+        requires
+            old(self).wf(),
+            content.wf(),
+            content.bytes().len() <= 0x0800_0000,
+        ensures
+            final(self).wf(),
+    {
+        if !nst_ok
+            || self.state != TCP_ESTABLISHED
+            || self.tls_stage != TLS_STAGE_WAIT_CLIENT_FINISHED
+            || self.resp_ready
+            || fin_rec_len < 5
+            || fin_rec_len > self.rx_len
+            || fin_rec_len > BUDDY_CH_WIRE_CAP
+        {
+            return (false, false);
+        }
+        let base_hs = self.hs_len;
+        if has_nst && base_hs <= TLS_HS_CAP && 117 <= TLS_HS_CAP - base_hs {
+            let mut ni: usize = 0;
+            while ni < 117
+                invariant
+                    0 <= ni <= 117,
+                    base_hs + 117 <= TLS_HS_CAP,
+                    self.hs_buf@.len() == TLS_HS_CAP,
+                    self.wf(),
+                decreases 117 - ni,
+            {
+                let idx = uws_tls::primitives::ct_barrier_u64(ni as u64) as usize;
+                if idx >= 117 {
+                    break;
+                }
+                self.hs_buf[base_hs + idx] = ct_barrier_u8(nst_bytes[idx]);
+                ni += 1;
+            }
+            self.hs_len = base_hs + 117;
+            self.tx_len = base_hs + 117;
+            self.s_ap_seq_base = 1;
+            self.s_ap_seq = 1;
+        } else if !has_nst {
+            self.s_ap_seq_base = 0;
+            self.s_ap_seq = 0;
+            if self.tx_acked == self.tx_len {
+                self.tx_base_seq = seq_add(self.tx_base_seq, self.tx_len as u32);
+                self.hs_len = 0;
+                self.tx_len = 0;
+                self.tx_sent = 0;
+                self.tx_acked = 0;
+                self.tx_max_sent = 0;
+            }
+        } else {
+            return (false, false);
+        }
+        self.keys.zeroize_after_client_finished();
+        self.consume_rx(fin_rec_len);
+        self.tls_stage = TLS_STAGE_APP_DATA;
+        self.c_ap_seq = 0;
+        self.idle_ticks = 0;
+        if self.rx_len > 0 {
+            let (ok, planned, _, _) = self.process_rx_records_no_vault(content);
+            return (ok, planned);
+        }
+        (true, false)
+    }
+
+    /// Close this connection slot, zeroize all secrets, and emit a TCP `RST|ACK` frame if open.
+    #[inline(never)]
+    pub fn close_and_write_rst(
+        &mut self,
+        my_mac: &[u8; 6],
+        my_ip: &[u8; 4],
+        ip_id: u16,
+        tx: &mut [u8],
+    ) -> (r: Option<usize>)
+        requires
+            old(self).wf(),
+            old(tx)@.len() >= MIN_TX_BUF_LEN,
+        ensures
+            final(self).wf(),
+            final(tx)@.len() == old(tx)@.len(),
+            r matches Some(n) ==> n <= final(tx)@.len(),
+    {
+        if self.state == TCP_CLOSED {
+            return None;
+        }
+        let peer_mac = self.peer_mac;
+        let peer_ip = self.peer_ip;
+        let peer_is_ipv6 = self.peer_is_ipv6;
+        let local_ip6 = self.local_ip6;
+        let peer_ip6 = self.peer_ip6;
+        let local_port = self.local_port;
+        let peer_port = self.peer_port;
+        let my_seq = seq_add(self.tx_base_seq, self.tx_sent as u32);
+        let rcv_nxt = self.rcv_nxt;
+        self.close_and_zeroize();
+        let n = Self::write_conn_tcp_ctrl_frame(
+            tx,
+            &peer_mac,
+            my_mac,
+            my_ip,
+            &peer_ip,
+            peer_is_ipv6,
+            &local_ip6,
+            &peer_ip6,
+            ip_id,
+            local_port,
+            peer_port,
+            my_seq,
+            rcv_nxt,
+            TCP_RST | TCP_ACK,
+            0,
+            false,
+        );
+        Some(n)
     }
 }
 

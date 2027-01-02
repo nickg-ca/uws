@@ -64,7 +64,12 @@ pub(crate) fn assert_qemu_selftest_markers(
 }
 
 pub(crate) fn qemu(opts: &Opts) -> Result {
-    let smp = opts.smp.unwrap_or(1);
+    let smp = opts.smp.unwrap_or(if opts.pod_vault { 2 } else { 1 });
+    if opts.pod_vault && (smp < 2 || !smp.is_multiple_of(2)) {
+        return Err(format!(
+            "--pod-vault requires an even --smp >= 2 (got --smp={smp})"
+        ));
+    }
     let disk_raw = image(opts, opts.test)?;
     let virtio_dev = if opts.legacy_virtio {
         if smp > 1 {
@@ -115,6 +120,12 @@ pub(crate) fn qemu(opts: &Opts) -> Result {
                 "xtask: QEMU legacy virtio-net boot test passed".to_string()
             },
         )
+    } else if opts.pod_vault {
+        (
+            build_dir().join(format!("qemu-pod-vault-smp{smp}.log")),
+            "initialized (modern MMIO",
+            format!("xtask: QEMU pod-vault SMP={smp} boot test passed"),
+        )
     } else {
         (
             build_dir().join(if smp > 1 {
@@ -147,6 +158,21 @@ pub(crate) fn qemu(opts: &Opts) -> Result {
                 "QEMU SMP={smp} boot test missing expected serial marker `{marker}`; full log in {}",
                 log.display()
             ));
+        }
+    }
+    if opts.pod_vault {
+        for marker in [
+            "pod-vault=1",
+            "Core 0 frontend vault-unmapped",
+            "Core 1 pod-vault NIC-unmapped",
+            "pod-vault isolation verified",
+        ] {
+            if !kernel_output.contains(marker) {
+                return Err(format!(
+                    "QEMU pod-vault SMP={smp} boot test missing expected serial marker `{marker}`; full log in {}",
+                    log.display()
+                ));
+            }
         }
     }
     eprint!("{kernel_output}");

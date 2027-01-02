@@ -68,17 +68,7 @@ fn verify_inner(skip_verus: bool, skip_m2: bool, skip_m3: bool) -> Result {
     kernel(
         &Opts {
             release: true,
-            test: false,
-            legacy_virtio: false,
-            scalar_cpu: false,
-            force: false,
-            staging: false,
-            policy_only: false,
-            no_cache: false,
-            only: None,
-            iters: None,
-            seed: None,
-            smp: None,
+            ..Opts::default()
         },
         false,
         false,
@@ -93,10 +83,10 @@ fn verify_inner(skip_verus: bool, skip_m2: bool, skip_m3: bool) -> Result {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     model_checks::verify_semantics_on_native_x86_64()?;
     if !skip_m2 {
-        verify_safety_binary(&boot_efi, &map_path, false)?;
+        verify_safety_binary(&boot_efi, &map_path, false, false)?;
     }
     if !skip_m3 {
-        verify_secrecy_binary(&boot_efi, &map_path, false, false, None)?;
+        verify_secrecy_binary(&boot_efi, &map_path, false, false, None, false)?;
     }
     Ok(())
 }
@@ -121,7 +111,15 @@ fn load_kernel_pe_and_symbols(
 /// (`uws_post_ebs_enter_run_network` -> `run_network` + all reachable steady-state functions +
 /// `uws_irq_eoi_isr`) compositionally via the Verus-verified
 /// `uws_x86_ct::symbolic::theorems::safety_cfi::check_m2_bundle` checker.
-pub(crate) fn verify_safety_binary(efi_path: &Path, map_path: &Path, verbose: bool) -> Result {
+pub(crate) fn verify_safety_binary(
+    efi_path: &Path,
+    map_path: &Path,
+    verbose: bool,
+    pod_vault: bool,
+) -> Result {
+    if pod_vault {
+        return verify_pod_vault_safety_binary(efi_path, map_path, verbose);
+    }
     let started = Instant::now();
     let (pe, symbols) = load_kernel_pe_and_symbols(efi_path, map_path)?;
     steady_state::verify_isr_standalone(&pe, &symbols)?;
@@ -387,6 +385,246 @@ pub(crate) fn verify_safety_binary(efi_path: &Path, map_path: &Path, verbose: bo
     Ok(())
 }
 
+/// Dual-root Milestone M2 verification for `--features pod-vault`:
+/// - Role-dispatched `scrub_live_secrets` (Frontend with `LIVE_TLS_CFG` unmapped, Vault with
+///   `LIVE_NET` unmapped, plus `scrub_buddy_tx_sec`), `uws_cpu_exception_handler`,
+///   `panic_claim_and_scrub`, `post_ebs_stage_handoff`, and `uws_post_ebs_enter_run_network`.
+/// - **Root A (`frontend_serve_loop`)** with `LIVE_TLS_CFG` omitted from layout + Core 0/AP
+///   entry trampolines (`uws_enter_frontend_serve_loop`, `uws_ap_enter_frontend_serve_loop`).
+/// - **Root B (`pod_vault_worker_loop`)** with NIC/MMIO/`LIVE_NET` omitted from layout + AP
+///   entry trampoline (`uws_ap_enter_pod_vault_loop`).
+fn verify_pod_vault_safety_binary(efi_path: &Path, map_path: &Path, verbose: bool) -> Result {
+    let started = Instant::now();
+    let (pe, symbols) = load_kernel_pe_and_symbols(efi_path, map_path)?;
+    steady_state::verify_isr_standalone(&pe, &symbols)?;
+    eprintln!(
+        "xtask: verified M2 standalone `uws_irq_eoi_isr` certificate in {}",
+        efi_path.display(),
+    );
+    let trampoline_ret_rip = fault_handoff::resolve_post_ebs_trampoline_ret_rip(&pe, &symbols)?;
+    let enter_fe_ret_rip = fault_handoff::resolve_enter_frontend_trampoline_ret_rip(&pe, &symbols)?;
+    let ap_enter_fe_ret_rip =
+        fault_handoff::resolve_ap_enter_frontend_trampoline_ret_rip(&pe, &symbols)?;
+    let ap_enter_vault_ret_rip =
+        fault_handoff::resolve_ap_enter_pod_vault_trampoline_ret_rip(&pe, &symbols)?;
+
+    let (
+        rn_summary,
+        fe_summary,
+        vault_summary,
+        scrub_stats,
+        exc_summary,
+        panic_summary,
+        stage_summary,
+        tramp_summary,
+        enter_fe_summary,
+        ap_enter_fe_summary,
+        ap_enter_vault_summary,
+    ) = thread::Builder::new()
+        .name("xtask-verify-m2-pod-vault".into())
+        .stack_size(128 * 1024 * 1024)
+        .spawn(move || -> Result<_> {
+            let (scrub_stats, exc_summary, panic_summary, stage_summary) =
+                thread::scope(|s| -> Result<_> {
+                    let pe_ref = &pe;
+                    let syms_ref = &symbols;
+                    let h_scrub = thread::Builder::new()
+                        .name("m2-pv-scrub".into())
+                        .stack_size(64 * 1024 * 1024)
+                        .spawn_scoped(s, move || {
+                            fault_handoff::verify_pod_vault_scrub_zeroization(pe_ref, syms_ref)
+                        })
+                        .map_err(|e| format!("spawn m2-pv-scrub: {e}"))?;
+                    let h_exc = thread::Builder::new()
+                        .name("m2-pv-exc".into())
+                        .stack_size(64 * 1024 * 1024)
+                        .spawn_scoped(s, move || {
+                            fault_handoff::verify_cpu_exception_handler_m2(pe_ref, syms_ref)
+                        })
+                        .map_err(|e| format!("spawn m2-pv-exc: {e}"))?;
+                    let h_panic = thread::Builder::new()
+                        .name("m2-pv-panic".into())
+                        .stack_size(64 * 1024 * 1024)
+                        .spawn_scoped(s, move || {
+                            fault_handoff::verify_panic_claim_and_scrub(pe_ref, syms_ref)
+                        })
+                        .map_err(|e| format!("spawn m2-pv-panic: {e}"))?;
+                    let h_stage = thread::Builder::new()
+                        .name("m2-pv-stage".into())
+                        .stack_size(64 * 1024 * 1024)
+                        .spawn_scoped(s, move || {
+                            fault_handoff::verify_post_ebs_stage_handoff(pe_ref, syms_ref)
+                        })
+                        .map_err(|e| format!("spawn m2-pv-stage: {e}"))?;
+                    Ok((
+                        h_scrub
+                            .join()
+                            .map_err(|_| "m2-pv-scrub panicked".to_string())??,
+                        h_exc
+                            .join()
+                            .map_err(|_| "m2-pv-exc panicked".to_string())??,
+                        h_panic
+                            .join()
+                            .map_err(|_| "m2-pv-panic panicked".to_string())??,
+                        h_stage
+                            .join()
+                            .map_err(|_| "m2-pv-stage panicked".to_string())??,
+                    ))
+                })?;
+
+            // Boot-to-frontend handoff root (`run_network`).
+            let (rn_summary, rn_layout, rn_funcs, rn_irq) =
+                boundaries::verify_safety_compositional_on_pe_opts_with_bundle(
+                    &pe,
+                    &symbols,
+                    trampoline_ret_rip,
+                    boundaries::DEFAULT_MODULE_DEADLINE_SECS,
+                    verbose,
+                )?;
+            let tramp_summary = fault_handoff::verify_post_ebs_enter_trampoline_m2(
+                &pe, &symbols, &rn_layout, &rn_funcs, rn_irq,
+            )?;
+
+            // Root A: `frontend_serve_loop` (`LIVE_TLS_CFG` omitted from layout!).
+            let (fe_summary, fe_layout_bsp, fe_funcs_bsp, fe_irq_bsp) =
+                boundaries::verify_frontend_serve_loop_safety_compositional_on_pe_with_bundle(
+                    &pe,
+                    &symbols,
+                    enter_fe_ret_rip,
+                    boundaries::DEFAULT_MODULE_DEADLINE_SECS,
+                    verbose,
+                )?;
+            let enter_fe_summary = fault_handoff::verify_enter_frontend_trampoline_m2(
+                &pe,
+                &symbols,
+                &fe_layout_bsp,
+                &fe_funcs_bsp,
+                fe_irq_bsp,
+            )?;
+            let (_, fe_layout_ap, fe_funcs_ap, fe_irq_ap) =
+                boundaries::verify_frontend_serve_loop_safety_compositional_on_pe_with_bundle(
+                    &pe,
+                    &symbols,
+                    ap_enter_fe_ret_rip,
+                    boundaries::DEFAULT_MODULE_DEADLINE_SECS,
+                    verbose,
+                )?;
+            let ap_enter_fe_summary = fault_handoff::verify_ap_enter_frontend_trampoline_m2(
+                &pe,
+                &symbols,
+                &fe_layout_ap,
+                &fe_funcs_ap,
+                fe_irq_ap,
+            )?;
+
+            // Root B: `pod_vault_worker_loop` (NIC/MMIO/`LIVE_NET` omitted from layout!).
+            let (vault_summary, v_layout, v_funcs, v_irq) =
+                boundaries::verify_pod_vault_safety_compositional_on_pe_with_bundle(
+                    &pe,
+                    &symbols,
+                    ap_enter_vault_ret_rip,
+                    boundaries::DEFAULT_MODULE_DEADLINE_SECS,
+                    verbose,
+                )?;
+            let ap_enter_vault_summary = fault_handoff::verify_ap_enter_pod_vault_trampoline_m2(
+                &pe, &symbols, &v_layout, &v_funcs, v_irq,
+            )?;
+
+            Ok((
+                rn_summary,
+                fe_summary,
+                vault_summary,
+                scrub_stats,
+                exc_summary,
+                panic_summary,
+                stage_summary,
+                tramp_summary,
+                enter_fe_summary,
+                ap_enter_fe_summary,
+                ap_enter_vault_summary,
+            ))
+        })
+        .map_err(|e| format!("spawn verify-m2-pod-vault worker: {e}"))?
+        .join()
+        .map_err(|_| "verify-m2-pod-vault worker panicked".to_string())??;
+
+    for (label, s) in [
+        ("run_network", &rn_summary),
+        ("Root A frontend_serve_loop", &fe_summary),
+        ("Root B pod_vault_worker_loop", &vault_summary),
+    ] {
+        if s.indirect_branches != 0 {
+            return Err(format!(
+                "M2 pod-vault CFI gate failed on `{label}`: {} indirect branches",
+                s.indirect_branches
+            ));
+        }
+        if s.max_stack_bytes > steady_state::STEADY_STATE_STACK_BYTES {
+            return Err(format!(
+                "M2 pod-vault stack gate failed on `{label}`: {} B > {} B",
+                s.max_stack_bytes,
+                steady_state::STEADY_STATE_STACK_BYTES
+            ));
+        }
+        if s.stack_headroom_bytes < steady_state::STEADY_STATE_MIN_STACK_HEADROOM_BYTES {
+            return Err(format!(
+                "M2 pod-vault stack headroom gate failed on `{label}`: {} B < {} B",
+                s.stack_headroom_bytes,
+                steady_state::STEADY_STATE_MIN_STACK_HEADROOM_BYTES
+            ));
+        }
+    }
+
+    eprintln!(
+        "xtask: verified pod-vault role-dispatched `scrub_live_secrets` (Frontend vault-unmapped + Vault net-unmapped + buddy TX sec = {} B, {}/{} writable M3_SECRET_FIELDS = {} B)",
+        scrub_stats.total_zeroed_bytes,
+        scrub_stats.rw_secret_fields_covered,
+        secrecy_policy::M3_SECRET_FIELDS.len() - scrub_stats.rdata_secret_fields,
+        scrub_stats.rw_secret_bytes_covered,
+    );
+    eprintln!(
+        "xtask: verified M2 `uws_cpu_exception_handler` @ {:#x} ({} funcs, max stack {} B), `panic_claim_and_scrub` @ {:#x} ({} funcs), `post_ebs_stage_handoff` @ {:#x} ({} funcs)",
+        exc_summary.entry_rip,
+        exc_summary.num_funcs,
+        exc_summary.max_stack_bytes,
+        panic_summary.entry_rip,
+        panic_summary.num_funcs,
+        stage_summary.entry_rip,
+        stage_summary.num_funcs,
+    );
+    eprintln!(
+        "xtask: verified M2 pod-vault trampolines: `uws_post_ebs_enter_run_network` ({} funcs), `uws_enter_frontend_serve_loop` ({} funcs), `uws_ap_enter_frontend_serve_loop` ({} funcs), `uws_ap_enter_pod_vault_loop` ({} funcs)",
+        tramp_summary.combined_num_funcs,
+        enter_fe_summary.combined_num_funcs,
+        ap_enter_fe_summary.combined_num_funcs,
+        ap_enter_vault_summary.combined_num_funcs,
+    );
+    eprintln!(
+        "xtask: verified M2 pod-vault Root A `frontend_serve_loop` @ {:#x} (LIVE_TLS_CFG UNMAPPED): {} unique funcs ({} instances), {} blocks, {} insts, max stack {} / {} B (headroom {:.1} KiB), 0 indirect branches",
+        fe_summary.run_network_rip,
+        fe_summary.unique_funcs,
+        fe_summary.num_funcs,
+        fe_summary.total_blocks,
+        fe_summary.total_insts,
+        fe_summary.max_stack_bytes,
+        steady_state::STEADY_STATE_STACK_BYTES,
+        (fe_summary.stack_headroom_bytes as f64) / 1024.0,
+    );
+    eprintln!(
+        "xtask: verified M2 pod-vault Root B `pod_vault_worker_loop` @ {:#x} (NIC/MMIO/LIVE_NET UNMAPPED): {} unique funcs ({} instances), {} blocks, {} insts, max stack {} / {} B (headroom {:.1} KiB), 0 indirect branches ({:.2}s)",
+        vault_summary.run_network_rip,
+        vault_summary.unique_funcs,
+        vault_summary.num_funcs,
+        vault_summary.total_blocks,
+        vault_summary.total_insts,
+        vault_summary.max_stack_bytes,
+        steady_state::STEADY_STATE_STACK_BYTES,
+        (vault_summary.stack_headroom_bytes as f64) / 1024.0,
+        started.elapsed().as_secs_f64(),
+    );
+    Ok(())
+}
+
 /// Standalone, reviewer-reproducible Milestone M2 steady-state verification command
 /// (`cargo xtask verify-m2`). Works on any clean checkout without `.uws.env` or cloud
 /// credentials:
@@ -398,6 +636,7 @@ pub(crate) fn verify_safety_binary(efi_path: &Path, map_path: &Path, verbose: bo
 ///    steady-state `run_network` bundle through `uws_x86_ct::symbolic::theorems::safety_cfi::check_m2_bundle`.
 pub(crate) fn verify_m2(args: &[String]) -> Result {
     let skip_verus = args.iter().any(|a| a == "--skip-verus");
+    let pod_vault = args.iter().any(|a| a == "--pod-vault");
     let mut only_module: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -434,17 +673,8 @@ pub(crate) fn verify_m2(args: &[String]) -> Result {
     let efi_path = kernel(
         &Opts {
             release: true,
-            test: false,
-            legacy_virtio: false,
-            scalar_cpu: false,
-            force: false,
-            staging: false,
-            policy_only: false,
-            no_cache: false,
-            only: None,
-            iters: None,
-            seed: None,
-            smp: None,
+            pod_vault,
+            ..Opts::default()
         },
         false,
         false,
@@ -475,7 +705,7 @@ pub(crate) fn verify_m2(args: &[String]) -> Result {
         );
         return Ok(());
     }
-    verify_safety_binary(&efi_path, &map_path, true)
+    verify_safety_binary(&efi_path, &map_path, true, pod_vault)
 }
 
 /// Standalone Milestone M3 policy & secrecy verifier (`cargo xtask verify-m3 [--policy-only]`).
@@ -491,7 +721,11 @@ pub(crate) fn verify_secrecy_binary(
     policy_only: bool,
     print_tables: bool,
     only: Option<&str>,
+    pod_vault: bool,
 ) -> Result {
+    if pod_vault {
+        return verify_pod_vault_secrecy_binary(efi_path, map_path, policy_only, only);
+    }
     let started = Instant::now();
     let (pe, symbols) = load_kernel_pe_and_symbols(efi_path, map_path)?;
     let placement = steady_state::SteadyStatePlacement::from_kernel_map(&symbols)?;
@@ -651,10 +885,179 @@ pub(crate) fn verify_secrecy_binary(
     }
 }
 
+fn verify_pod_vault_secrecy_binary(
+    efi_path: &Path,
+    map_path: &Path,
+    policy_only: bool,
+    only: Option<&str>,
+) -> Result {
+    let started = Instant::now();
+    let (pe, symbols) = load_kernel_pe_and_symbols(efi_path, map_path)?;
+    let placement = steady_state::SteadyStatePlacement::from_kernel_map(&symbols)?;
+    let (fe_layout, _) = secrecy_policy::build_frontend_secrecy_layout_with_ret(
+        &pe,
+        &symbols,
+        STEADY_STATE_SENTINEL_RIP,
+        placement,
+    )?;
+    let (vault_layout, _) = secrecy_policy::build_pod_vault_secrecy_layout_with_ret(
+        &pe,
+        &symbols,
+        STEADY_STATE_SENTINEL_RIP,
+        placement,
+    )?;
+    let rps = secrecy_policy::resolve_pod_vault_release_points(&pe, &symbols)?;
+    secrecy_policy::enforce_pod_vault_secrecy_policy_gate(
+        &pe,
+        &symbols,
+        &fe_layout,
+        &vault_layout,
+        &rps,
+    )?;
+    eprintln!(
+        "xtask: verified M3-B pod-vault policy gate (Root A vault-unmapped, Root B NIC/net-unmapped, {} release sites across RP-1..RP-8, .reloc clean) in {} ({:.2}s)",
+        rps.len(),
+        efi_path.display(),
+        started.elapsed().as_secs_f64(),
+    );
+    if policy_only {
+        return Ok(());
+    }
+    if let Some(filter) = only {
+        let module_timeout_secs = boundaries::secrecy_module_timeout_secs()?;
+        let filter_owned = filter.to_string();
+        let verbose = std::env::var_os("M3_VERBOSE").is_some();
+        thread::Builder::new()
+            .name("xtask-verify-m3-pv-only".into())
+            .stack_size(128 * 1024 * 1024)
+            .spawn(move || -> Result {
+                let isr_cert = steady_state::build_uws_irq_eoi_isr_cert(&pe, &symbols)?;
+                let isr_m3_cert = explorer::build_uws_irq_eoi_isr_release_cert(&isr_cert);
+                let rp_specs: Vec<_> = rps.iter().map(|r| r.spec).collect();
+                let mut matched = 0usize;
+                for (root_sym, globals, root_rip) in [
+                    (
+                        "frontend_serve_loop",
+                        steady_state::collect_frontend_globals(&symbols)?,
+                        fe_layout.run_network_rip,
+                    ),
+                    (
+                        "pod_vault_worker_loop",
+                        steady_state::collect_pod_vault_globals(&symbols)?,
+                        vault_layout.run_network_rip,
+                    ),
+                ] {
+                    let (base_refs, _) = steady_state::compute_transitive_static_refs(
+                        &pe, &symbols, root_rip, &globals,
+                    )?;
+                    let func_static_refs =
+                        secrecy_policy::expand_secrecy_static_refs(&base_refs, &globals)?;
+                    let table = boundaries::build_for_kernel_with_root(
+                        &pe,
+                        &symbols,
+                        &globals,
+                        &func_static_refs,
+                        isr_cert.entry_rip,
+                        placement,
+                        true,
+                        root_sym,
+                        true,
+                    )?;
+                    for id in boundaries::load_all_module_ids()? {
+                        if id.name().contains(filter_owned.as_str())
+                            && table.lookup_by_id(id).is_some()
+                        {
+                            let res = boundaries::verify_secrecy_module_with_table(
+                                &pe,
+                                &symbols,
+                                &table,
+                                &func_static_refs,
+                                &isr_cert,
+                                &isr_m3_cert,
+                                &rp_specs,
+                                id,
+                                module_timeout_secs,
+                                verbose,
+                            )?;
+                            eprintln!(
+                                "xtask: verify-m3 --pod-vault --only `{}` ({root_sym}) PASS in {} ms (blocks={}, internals={})",
+                                id.name(),
+                                res.elapsed_ms,
+                                res.blocks,
+                                res.internal_funcs,
+                            );
+                            matched += 1;
+                        }
+                    }
+                }
+                if matched == 0 {
+                    return Err(format!("verify-m3 --pod-vault --only `{filter_owned}` matched 0 modules"));
+                }
+                Ok(())
+            })
+            .map_err(|e| format!("spawn verify-m3-pv-only: {e}"))?
+            .join()
+            .map_err(|_| "verify-m3-pv-only panicked".to_string())??;
+        return Ok(());
+    }
+    let module_timeout_secs = boundaries::secrecy_module_timeout_secs()?;
+    let cert_started = Instant::now();
+    let efi_path_owned = efi_path.to_path_buf();
+    let (fe_summary, vault_summary) = thread::Builder::new()
+        .name("xtask-verify-m3-pod-vault".into())
+        .stack_size(128 * 1024 * 1024)
+        .spawn(move || {
+            boundaries::verify_pod_vault_secrecy_compositional_on_pe_opts(
+                &pe,
+                &symbols,
+                STEADY_STATE_SENTINEL_RIP,
+                module_timeout_secs,
+                false,
+            )
+            .map_err(|e| {
+                if let Some(idx) = pdb_lines::PdbLineIndex::load_for_efi(&efi_path_owned) {
+                    idx.annotate_message(pe.image_base, &e)
+                } else {
+                    e
+                }
+            })
+        })
+        .map_err(|e| format!("spawn verify-m3-pod-vault worker: {e}"))?
+        .join()
+        .map_err(|_| "verify-m3-pod-vault worker panicked".to_string())??;
+    if fe_summary.indirect_branches != 0 || vault_summary.indirect_branches != 0 {
+        return Err(format!(
+            "M3 pod-vault CFI gate failed: frontend={} vault={} indirect branches",
+            fe_summary.indirect_branches, vault_summary.indirect_branches
+        ));
+    }
+    eprintln!(
+        "xtask: verified M3 pod-vault Root A `frontend_serve_loop` @ {:#x} (LIVE_TLS_CFG UNMAPPED): {} funcs / {} unique, {} blocks, {} insts, {} release points, 0 indirect branches",
+        fe_summary.run_network_rip,
+        fe_summary.num_funcs,
+        fe_summary.unique_funcs,
+        fe_summary.total_blocks,
+        fe_summary.total_insts,
+        fe_summary.num_release_points,
+    );
+    eprintln!(
+        "xtask: verified M3 pod-vault Root B `pod_vault_worker_loop` @ {:#x} (NIC/MMIO/LIVE_NET UNMAPPED): {} funcs / {} unique, {} blocks, {} insts, {} release points, 0 indirect branches ({:.2}s)",
+        vault_summary.run_network_rip,
+        vault_summary.num_funcs,
+        vault_summary.unique_funcs,
+        vault_summary.total_blocks,
+        vault_summary.total_insts,
+        vault_summary.num_release_points,
+        cert_started.elapsed().as_secs_f64(),
+    );
+    Ok(())
+}
+
 pub(crate) fn verify_m3(opts: &Opts) -> Result {
     let efi_path = kernel(
         &Opts {
             release: true,
+            pod_vault: opts.pod_vault,
             ..Opts::default()
         },
         false,
@@ -667,6 +1070,7 @@ pub(crate) fn verify_m3(opts: &Opts) -> Result {
         opts.policy_only,
         true,
         opts.only.as_deref(),
+        opts.pod_vault,
     )
 }
 
@@ -698,17 +1102,7 @@ pub(crate) fn verify_ct() -> Result {
     kernel(
         &Opts {
             release: true,
-            test: false,
-            legacy_virtio: false,
-            scalar_cpu: false,
-            force: false,
-            staging: false,
-            policy_only: false,
-            no_cache: false,
-            only: None,
-            iters: None,
-            seed: None,
-            smp: None,
+            ..Opts::default()
         },
         false,
         true,
@@ -839,16 +1233,7 @@ pub(crate) fn ci(args: &[String]) -> Result {
     qemu(&Opts {
         release: true,
         test: true,
-        legacy_virtio: false,
-        scalar_cpu: false,
-        force: false,
-        staging: false,
-        policy_only: false,
-        no_cache: false,
-        only: None,
-        iters: None,
-        seed: None,
-        smp: None,
+        ..Opts::default()
     })?;
     let legacy_log = build_dir().join("qemu-legacy.log");
     let legacy_out = run_qemu_test_disk_with_device(

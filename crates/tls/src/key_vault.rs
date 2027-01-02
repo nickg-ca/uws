@@ -198,6 +198,17 @@ impl LongTermKeyVault {
     }
 
     #[inline(always)]
+    pub fn copy_ticket_key_into(&self, dst: &mut [u8; 32]) -> bool {
+        match self.ticket_key {
+            Some(k) => {
+                *dst = k.into_inner();
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[inline(always)]
     pub fn rotate_ticket_key(&mut self, new_key: Secret<[u8; 32]>) {
         zeroize_opt_secret_32(&mut self.prev_ticket_key);
         self.prev_ticket_key = self.ticket_key;
@@ -613,6 +624,95 @@ impl SessionKeyVault {
         zeroize_32(&mut self.0.master_secret);
         self.0.transcript_after_sfin = Sha256::new();
         nst_opt
+    }
+
+    /// Return strictly public metadata `(cipher_suite, transcript_buf_len, transcript_total_bytes, resumed)`
+    /// needed to stage a `REQ_KIND_SEAL_NST` request in `BUDDY_TX_PUB` without exposing key material.
+    #[inline(always)]
+    pub fn nst_req_meta(&self) -> (meta: (u16, u32, u64, bool))
+        requires
+            self.wf(),
+        ensures
+            meta.1 < 64,
+    {
+        (
+            self.0.c_hs_keys.cipher_suite,
+            self.0.transcript_after_sfin.buf_len as u32,
+            self.0.transcript_after_sfin.total_bytes,
+            self.0.resumed,
+        )
+    }
+
+    /// Copy strictly pure-secret session fields needed by Vault Core `2p + 1` to verify
+    /// `ClientFinished` and seal `NewSessionTicket` (`REQ_KIND_SEAL_NST`) into `BUDDY_TX_SEC`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_nst_req_secrets_into(
+        &self,
+        expected_client_verify_data: &mut [u8; 32],
+        master_secret: &mut [u8; 32],
+        transcript_state: &mut [u32; 8],
+        transcript_buf: &mut [u8; 64],
+        c_hs_key: &mut [u8; 32],
+        c_hs_iv: &mut [u8; 12],
+        s_ap_key: &mut [u8; 32],
+        s_ap_iv: &mut [u8; 12],
+    ) {
+        let mut i: usize = 0;
+        while i < 32
+            invariant
+                0 <= i <= 32,
+            decreases 32 - i,
+        {
+            expected_client_verify_data[i] = self.0.expected_client_verify_data[i];
+            master_secret[i] = self.0.master_secret[i];
+            c_hs_key[i] = self.0.c_hs_keys.key[i];
+            s_ap_key[i] = self.0.s_ap_keys.key[i];
+            i += 1;
+        }
+        let mut s: usize = 0;
+        while s < 8
+            invariant
+                0 <= s <= 8,
+            decreases 8 - s,
+        {
+            transcript_state[s] = self.0.transcript_after_sfin.state[s];
+            s += 1;
+        }
+        let mut b: usize = 0;
+        while b < 64
+            invariant
+                0 <= b <= 64,
+            decreases 64 - b,
+        {
+            transcript_buf[b] = self.0.transcript_after_sfin.buf[b];
+            b += 1;
+        }
+        let mut j: usize = 0;
+        while j < 12
+            invariant
+                0 <= j <= 12,
+            decreases 12 - j,
+        {
+            c_hs_iv[j] = self.0.c_hs_keys.iv[j];
+            s_ap_iv[j] = self.0.s_ap_keys.iv[j];
+            j += 1;
+        }
+    }
+
+    /// Zeroize client handshake keys, `expected_client_verify_data`, `master_secret`,
+    /// and handshake transcript state after `ClientFinished` verification succeeds.
+    #[inline(always)]
+    pub fn zeroize_after_client_finished(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        self.0.c_hs_keys.zeroize();
+        zeroize_32(&mut self.0.expected_client_verify_data);
+        zeroize_32(&mut self.0.master_secret);
+        self.0.transcript_after_sfin = Sha256::new();
     }
 
     #[inline(always)]

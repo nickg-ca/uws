@@ -1041,6 +1041,400 @@ pub fn verify_scrub_live_secrets_zeroization_with_budget(
     })
 }
 
+/// Machine-code zeroization & CT proof for `--features pod-vault` role-dispatched
+/// `scrub_live_secrets()` across BOTH hardware-MMU core roles:
+/// - **Frontend role (`POD_VAULT_SCRUB_ROLE == 1`)**: `LIVE_TLS_CFG` is **UNMAPPED** (`perm == 0`)
+///   in `MemLayout`, proving `scrub_live_secrets` touches 0 vault bytes while zeroing 100% of
+///   `LIVE_NET.isn_secret` + `LIVE_NET.tls` + `LIVE_DRBG` (+ calls `scrub_buddy_tx_sec`).
+/// - **Vault role (`POD_VAULT_SCRUB_ROLE == 2`)**: `LIVE_NET` is **UNMAPPED** (`perm == 0`)
+///   in `MemLayout`, proving `scrub_live_secrets` touches 0 network-pool bytes while zeroing 100%
+///   of `LIVE_TLS_CFG` + `LIVE_DRBG` (+ calls `scrub_buddy_tx_sec`).
+/// - **`scrub_buddy_tx_sec`**: proves all `8,192 B` of `BUDDY_TX_SEC_VMA` equal `SecByte::Public(0)`.
+/// - Cross-checks that the union of both roles + `scrub_buddy_tx_sec` covers 100% of all `18`
+///   writable `BufferRw` entries in `M3_SECRET_FIELDS` (`2,151,248 B`).
+pub fn verify_pod_vault_scrub_zeroization(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+) -> Result<ScrubVerifyStats, String> {
+    verify_pod_vault_scrub_zeroization_with_budget(pe, symbols, SCRUB_DEFAULT_MAX_STEPS)
+}
+
+pub fn verify_pod_vault_scrub_zeroization_with_budget(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    max_steps: usize,
+) -> Result<ScrubVerifyStats, String> {
+    let scrub_rip =
+        find_symbol_exact_or_contains(symbols, "scrub_live_secrets", "scrub_live_secrets")?;
+    let scrub_fe_rip =
+        find_symbol_exact_or_contains(symbols, "scrub_frontend_secrets", "scrub_frontend_secrets")?;
+    let scrub_vault_rip =
+        find_symbol_exact_or_contains(symbols, "scrub_vault_secrets", "scrub_vault_secrets")?;
+    let scrub_buddy_rip =
+        find_symbol_exact_or_contains(symbols, "scrub_buddy_tx_sec", "scrub_buddy_tx_sec")?;
+    let (live_net_base, _) =
+        find_static_exact_or_contains(symbols, "LIVE_NET", "LIVE_NET", LIVE_NET_BYTES)?;
+    let (live_tls_cfg_base, _) =
+        find_static_exact_or_contains(symbols, "LIVE_TLS_CFG", "LIVE_TLS_CFG", LIVE_TLS_CFG_BYTES)?;
+    let (live_drbg_base, _) =
+        find_static_exact_or_contains(symbols, "LIVE_DRBG", "LIVE_DRBG", LIVE_DRBG_BYTES)?;
+    let (buddy_slabs_active_base, _) =
+        find_static_exact_or_contains(symbols, "BUDDY_SLABS_ACTIVE", "BUDDY_SLABS_ACTIVE", 1)?;
+    let (role_base, _) =
+        find_static_exact_or_contains(symbols, "POD_VAULT_SCRUB_ROLE", "POD_VAULT_SCRUB_ROLE", 8)?;
+
+    let (span_lo, span_hi, code_span_len) = trace_reachable_code_span(pe, scrub_rip)?;
+    check_code_range_reloc_free(pe, "scrub_live_secrets(pod-vault)", span_lo, span_hi)?;
+
+    let isn_span = (
+        live_net_base + LIVE_NET_ISN_SECRET_OFFSET,
+        LIVE_NET_ISN_SECRET_LEN,
+    );
+    let tls_span = (live_net_base + LIVE_NET_TLS_OFFSET, LIVE_NET_TLS_BYTES);
+    let cfg_span = (live_tls_cfg_base, LIVE_TLS_CFG_BYTES);
+    let drbg_span = (live_drbg_base, LIVE_DRBG_BYTES);
+
+    let nv_regs = [3u8, 5, 6, 7, 12, 13, 14, 15];
+    let run_role_scrub = |role_val: u64,
+                          role_label: &str,
+                          rw_spans: &[(u64, u64)]|
+     -> Result<(u64, Vec<SecByte>), String> {
+        let mut a_lo = buddy_slabs_active_base.min(role_base);
+        let mut a_hi = (buddy_slabs_active_base + 1).max(role_base + 8);
+        for &(b, l) in rw_spans {
+            a_lo = a_lo.min(b);
+            a_hi = a_hi.max(b.checked_add(l).ok_or("scrub span overflow")?);
+        }
+        let arena_len_u64 = a_hi - a_lo;
+        if arena_len_u64 > 0x4000_0000 {
+            return Err(format!(
+                "{role_label}: arena span {arena_len_u64:#x} exceeds verifier 1 GiB limit"
+            ));
+        }
+        let arena_len = arena_len_u64 as usize;
+        let mut arena_perm = vec![0u8; arena_len];
+        for &(base, len) in rw_spans {
+            let off = (base - a_lo) as usize;
+            arena_perm[off..off + (len as usize)].fill(3u8);
+        }
+        let active_off = (buddy_slabs_active_base - a_lo) as usize;
+        let role_off = (role_base - a_lo) as usize;
+        arena_perm[active_off] = 1u8;
+        arena_perm[role_off..role_off + 8].fill(1u8);
+
+        let mut arena = vec![SecByte::Secret; arena_len];
+        arena[active_off] = SecByte::Public(0);
+        for k in 0..8usize {
+            arena[role_off + k] = SecByte::Public(((role_val >> (8 * k)) & 0xff) as u8);
+        }
+
+        let stack_len: usize = 65_536;
+        let stack_base = pick_disjoint_stack_base(
+            pe.rdata_base,
+            pe.rdata.len() as u64,
+            a_lo,
+            arena_len_u64,
+            stack_len as u64,
+        );
+        let stack_perm = vec![3u8; stack_len];
+        let mut stack = vec![SecByte::Secret; stack_len];
+        let entry_rsp = stack_base + (stack_len as u64) - 0x68;
+        let ret_off = stack_len - 0x68;
+        for b in 0..8usize {
+            stack[ret_off + b] = SecByte::Public(((FAULT_SENTINEL_RIP >> (8 * b)) & 0xff) as u8);
+        }
+        let mut regs = [SecByte::Secret; 128];
+        for (r_idx, &reg) in nv_regs.iter().enumerate() {
+            for b in 0..8usize {
+                regs[(reg as usize) * 8 + b] = SecByte::Param((r_idx * 8 + b) as u8);
+            }
+        }
+        for b in 0..8usize {
+            regs[32 + b] = SecByte::Public(((entry_rsp >> (8 * b)) & 0xff) as u8);
+        }
+        let mut cpu = RelCpu {
+            regs,
+            ymm: uws_x86_ct::concrete::verifier::init_ms_x64_ymm(),
+            flags: RelFlags {
+                cf: SecBit::Secret,
+                pf: SecBit::Secret,
+                af: SecBit::Secret,
+                zf: SecBit::Secret,
+                sf: SecBit::Secret,
+                of: SecBit::Secret,
+                df: SecBit::Public(false),
+            },
+            rip: scrub_rip,
+        };
+        let cfg = MemLayout {
+            rdata: &pe.rdata,
+            rdata_base: pe.rdata_base,
+            extra_pub: &[],
+            extra_pub_base: 0,
+            stack_perm: &stack_perm,
+            stack_base,
+            arena_perm: &arena_perm,
+            arena_base: a_lo,
+        };
+        if !cfg.check_wf(stack.len(), arena.len()) {
+            return Err(format!("{role_label}: MemLayout::check_wf failed"));
+        }
+        verify_function_ct_direct(
+            &mut cpu,
+            &cfg,
+            &mut stack,
+            &mut arena,
+            &pe.code,
+            pe.code_base,
+            entry_rsp,
+            FAULT_SENTINEL_RIP,
+            max_steps,
+        )
+        .map_err(|e| {
+            format!(
+                "verify_function_ct_direct REJECTED `{role_label}` @ {scrub_rip:#x}: {:?} at rip={:#x}",
+                e.kind, e.rip
+            )
+        })?;
+        if cpu.rip != FAULT_SENTINEL_RIP || cpu.flags.df != SecBit::Public(false) {
+            return Err(format!("{role_label}: invalid exit state"));
+        }
+        for &(base, len) in rw_spans {
+            let s = (base - a_lo) as usize;
+            let e = s + (len as usize);
+            if let Some(i) = arena[s..e].iter().position(|&b| b != SecByte::Public(0)) {
+                return Err(format!(
+                    "{role_label}: non-zero byte at vma={:#x}: {:?}",
+                    base + (i as u64),
+                    arena[s + i]
+                ));
+            }
+        }
+        Ok((a_lo, arena))
+    };
+
+    // Role 1 (Frontend Core 2p): `LIVE_TLS_CFG` is UNMAPPED (perm=0)!
+    let (fe_base, fe_arena) = run_role_scrub(
+        1,
+        "scrub_live_secrets[frontend]",
+        &[isn_span, tls_span, drbg_span],
+    )?;
+    // Role 2 (Vault Core 2p+1): `LIVE_NET` is UNMAPPED (perm=0)!
+    let (v_base, v_arena) = run_role_scrub(2, "scrub_live_secrets[vault]", &[cfg_span, drbg_span])?;
+
+    // Verify both `scrub_frontend_secrets` and `scrub_vault_secrets` directly invoke `scrub_buddy_tx_sec`.
+    let check_calls_buddy = |entry: u64, label: &str| -> Result<(), String> {
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut work = vec![entry];
+        let mut saw = false;
+        while let Some(mut rip) = work.pop() {
+            while seen.insert(rip) {
+                let (inst, len) = decode_at_rip(pe.code_base, &pe.code, rip)?;
+                let next = rip.wrapping_add(len as u64);
+                match inst {
+                    X86Inst::Call { target } if target == scrub_buddy_rip => {
+                        saw = true;
+                        rip = next;
+                    }
+                    X86Inst::Jmp { target } if target == scrub_buddy_rip => {
+                        saw = true;
+                        break;
+                    }
+                    X86Inst::Jmp { target } => {
+                        if !seen.contains(&target) {
+                            work.push(target);
+                        }
+                        break;
+                    }
+                    X86Inst::Jcc { target, .. } => {
+                        if !seen.contains(&target) {
+                            work.push(target);
+                        }
+                        rip = next;
+                    }
+                    X86Inst::Ret | X86Inst::Iretq | X86Inst::Ud2 => break,
+                    _ => rip = next,
+                }
+            }
+        }
+        if !saw {
+            return Err(format!("{label} does not call scrub_buddy_tx_sec"));
+        }
+        Ok(())
+    };
+    check_calls_buddy(scrub_fe_rip, "scrub_frontend_secrets")?;
+    check_calls_buddy(scrub_vault_rip, "scrub_vault_secrets")?;
+
+    // Prove `scrub_buddy_tx_sec` zeroes all `8,192 B` of `BUDDY_TX_SEC_VMA`.
+    let (b_lo, b_hi, _) = trace_reachable_code_span(pe, scrub_buddy_rip)?;
+    check_code_range_reloc_free(pe, "scrub_buddy_tx_sec", b_lo, b_hi)?;
+    let b_arena_base = uws_ct_dag::pe::BUDDY_TX_SEC_BASE;
+    let b_arena_len = BUDDY_TX_SEC_BYTES as usize;
+    let b_arena_perm = vec![3u8; b_arena_len];
+    let mut b_arena = vec![SecByte::Secret; b_arena_len];
+    let b_stack_len: usize = 65_536;
+    let b_stack_base = pick_disjoint_stack_base(
+        pe.rdata_base,
+        pe.rdata.len() as u64,
+        b_arena_base,
+        BUDDY_TX_SEC_BYTES,
+        b_stack_len as u64,
+    );
+    let b_stack_perm = vec![3u8; b_stack_len];
+    let mut b_stack = vec![SecByte::Secret; b_stack_len];
+    let b_entry_rsp = b_stack_base + (b_stack_len as u64) - 0x68;
+    let b_ret_off = b_stack_len - 0x68;
+    for b in 0..8usize {
+        b_stack[b_ret_off + b] = SecByte::Public(((FAULT_SENTINEL_RIP >> (8 * b)) & 0xff) as u8);
+    }
+    let mut b_regs = [SecByte::Secret; 128];
+    for (r_idx, &reg) in nv_regs.iter().enumerate() {
+        for b in 0..8usize {
+            b_regs[(reg as usize) * 8 + b] = SecByte::Param((r_idx * 8 + b) as u8);
+        }
+    }
+    for b in 0..8usize {
+        b_regs[32 + b] = SecByte::Public(((b_entry_rsp >> (8 * b)) & 0xff) as u8);
+    }
+    let mut b_cpu = RelCpu {
+        regs: b_regs,
+        ymm: uws_x86_ct::concrete::verifier::init_ms_x64_ymm(),
+        flags: RelFlags {
+            cf: SecBit::Secret,
+            pf: SecBit::Secret,
+            af: SecBit::Secret,
+            zf: SecBit::Secret,
+            sf: SecBit::Secret,
+            of: SecBit::Secret,
+            df: SecBit::Public(false),
+        },
+        rip: scrub_buddy_rip,
+    };
+    let b_cfg = MemLayout {
+        rdata: &pe.rdata,
+        rdata_base: pe.rdata_base,
+        extra_pub: &[],
+        extra_pub_base: 0,
+        stack_perm: &b_stack_perm,
+        stack_base: b_stack_base,
+        arena_perm: &b_arena_perm,
+        arena_base: b_arena_base,
+    };
+    if !b_cfg.check_wf(b_stack.len(), b_arena.len()) {
+        return Err("scrub_buddy_tx_sec MemLayout::check_wf failed".to_string());
+    }
+    verify_function_ct_direct(
+        &mut b_cpu,
+        &b_cfg,
+        &mut b_stack,
+        &mut b_arena,
+        &pe.code,
+        pe.code_base,
+        b_entry_rsp,
+        FAULT_SENTINEL_RIP,
+        max_steps,
+    )
+    .map_err(|e| {
+        format!(
+            "verify_function_ct_direct REJECTED `scrub_buddy_tx_sec` @ {scrub_buddy_rip:#x}: {:?} at rip={:#x}",
+            e.kind, e.rip
+        )
+    })?;
+    if b_cpu.rip != FAULT_SENTINEL_RIP || b_cpu.flags.df != SecBit::Public(false) {
+        return Err("scrub_buddy_tx_sec exit state invalid".to_string());
+    }
+    if let Some(i) = b_arena.iter().position(|&b| b != SecByte::Public(0)) {
+        return Err(format!(
+            "scrub_buddy_tx_sec failed zeroization at +{i:#x}: {:?}",
+            b_arena[i]
+        ));
+    }
+
+    // Cross-check union of Frontend + Vault + Buddy covers ALL 20 entries of `M3_SECRET_FIELDS`.
+    let mut rw_fields = 0usize;
+    let mut rw_bytes = 0u64;
+    let mut ro_fields = 0usize;
+    let mut ro_bytes = 0u64;
+    let mut rx_sec_alias_bytes = 0u64;
+    for field in M3_SECRET_FIELDS {
+        match field.kind {
+            RegionKind::SecretRo => {
+                ro_fields += 1;
+                ro_bytes += field.total_bytes();
+            }
+            RegionKind::StackArgRo => {
+                rx_sec_alias_bytes += field.total_bytes();
+            }
+            RegionKind::BufferRw => {
+                if field.parent_region == "BUDDY_TX_SEC" {
+                    rw_fields += 1;
+                    rw_bytes += field.total_bytes();
+                    continue;
+                }
+                let (parent_base, check_base, check_arena): (u64, u64, &[SecByte]) =
+                    match field.parent_region {
+                        "LIVE_TLS_CFG" => (live_tls_cfg_base, v_base, &v_arena),
+                        "LIVE_DRBG" => (live_drbg_base, v_base, &v_arena),
+                        "LIVE_NET.head" => (live_net_base, fe_base, &fe_arena),
+                        "LIVE_NET.tls" => (live_net_base + LIVE_NET_TLS_OFFSET, fe_base, &fe_arena),
+                        other => {
+                            return Err(format!(
+                                "pod-vault scrub does not cover M3_SECRET_FIELDS parent `{other}`"
+                            ));
+                        }
+                    };
+                for inst in 0..field.instances {
+                    let start_vma =
+                        parent_base + (inst as u64) * (field.stride as u64) + (field.offset as u64);
+                    let end_vma = start_vma + (field.len as u64);
+                    let s = (start_vma - check_base) as usize;
+                    let e = (end_vma - check_base) as usize;
+                    if check_arena[s..e].iter().any(|&b| b != SecByte::Public(0)) {
+                        return Err(format!(
+                            "pod-vault scrub left non-zero byte in `{}`.{}`[{inst}]",
+                            field.parent_region, field.field_name
+                        ));
+                    }
+                }
+                rw_fields += 1;
+                rw_bytes += field.total_bytes();
+            }
+            other => {
+                return Err(format!(
+                    "unexpected RegionKind {other:?} in M3_SECRET_FIELDS"
+                ));
+            }
+        }
+    }
+    let rx_sec_fields = if rx_sec_alias_bytes > 0 { 1 } else { 0 };
+    if rw_fields + ro_fields + rx_sec_fields != M3_SECRET_FIELDS.len()
+        || rw_bytes + ro_bytes + rx_sec_alias_bytes != EXPECTED_TOTAL_SECRET_BYTES
+        || rw_fields != SCRUB_EXPECTED_RW_SECRET_FIELDS
+        || rw_bytes != SCRUB_EXPECTED_RW_SECRET_BYTES
+    {
+        return Err(format!(
+            "pod-vault M3_SECRET_FIELDS accounting mismatch: rw={rw_fields}/{rw_bytes}B"
+        ));
+    }
+
+    let total_zeroed_bytes =
+        (isn_span.1 + tls_span.1 + cfg_span.1 + drbg_span.1 + BUDDY_TX_SEC_BYTES) as usize;
+    Ok(ScrubVerifyStats {
+        entry_rip: scrub_rip,
+        live_net_base,
+        live_tls_cfg_base,
+        isn_secret_zeroed_bytes: isn_span.1 as usize,
+        tls_pool_zeroed_bytes: tls_span.1 as usize,
+        tls_cfg_zeroed_bytes: cfg_span.1 as usize,
+        total_zeroed_bytes,
+        rw_secret_fields_covered: rw_fields,
+        rw_secret_bytes_covered: rw_bytes,
+        rdata_secret_fields: ro_fields,
+        rdata_secret_bytes: ro_bytes,
+        code_span_len,
+    })
+}
+
 // ============================================================================
 // 2. Shared Static Globals Helper for Fault / Panic / Stage-Handoff Proofs
 // ============================================================================
@@ -1119,6 +1513,17 @@ fn collect_fault_globals(symbols: &[(u64, String)]) -> Result<Vec<StaticGlobalRe
             name: "BUDDY_SLABS_ACTIVE",
             base: buddy_active_base,
             len: 1,
+            is_dma: false,
+            is_sink: false,
+        });
+    }
+    if let Ok((pv_role_base, _)) =
+        find_static_exact_or_contains(symbols, "POD_VAULT_SCRUB_ROLE", "POD_VAULT_SCRUB_ROLE", 8)
+    {
+        globals.push(StaticGlobalRegion {
+            name: "POD_VAULT_SCRUB_ROLE",
+            base: pv_role_base,
+            len: 8,
             is_dma: false,
             is_sink: false,
         });
@@ -2042,6 +2447,17 @@ pub fn verify_post_ebs_stage_handoff(
             name: "BUDDY_SLABS_ACTIVE",
             base: buddy_active_base,
             len: 1,
+            is_dma: false,
+            is_sink: false,
+        });
+    }
+    if let Ok((pv_role_base, _)) =
+        find_static_exact_or_contains(symbols, "POD_VAULT_SCRUB_ROLE", "POD_VAULT_SCRUB_ROLE", 8)
+    {
+        globals.push(StaticGlobalRegion {
+            name: "POD_VAULT_SCRUB_ROLE",
+            base: pv_role_base,
+            len: 8,
             is_dma: false,
             is_sink: false,
         });
@@ -2971,18 +3387,15 @@ pub fn verify_post_ebs_enter_trampoline_m2(
 /// call serve_loop
 /// ud2
 /// ```
-fn decode_serve_loop_trampoline(
+fn decode_serve_loop_trampoline_named(
     pe: &PeSections,
     symbols: &[(u64, String)],
+    sym_name: &str,
+    target_fn_substr: &str,
     is_ap: bool,
 ) -> Result<(u64, u64, u64, u64, u64, u64), String> {
-    let sym_name = if is_ap {
-        "uws_ap_enter_serve_loop"
-    } else {
-        "uws_enter_serve_loop"
-    };
     let tramp_rip = find_symbol_exact_or_contains(symbols, sym_name, sym_name)?;
-    let serve_loop_rip = find_symbol_vma(symbols, "10serve_loop")?;
+    let serve_loop_rip = find_symbol_vma(symbols, target_fn_substr)?;
     let (kstack_base, _) =
         find_static_exact_or_contains(symbols, "KERNEL_STACK", "KERNEL_STACK", 0)?;
     let (live_nic_base, _) = find_static_exact_or_contains(symbols, "LIVE_NIC", "LIVE_NIC", 0)?;
@@ -3075,7 +3488,7 @@ fn decode_serve_loop_trampoline(
         X86Inst::Call { target } if target == serve_loop_rip => insts[6].3,
         other => {
             return Err(format!(
-                "{sym_name}[6]: expected `call serve_loop` ({serve_loop_rip:#x}), got {other:?}"
+                "{sym_name}[6]: expected `call {target_fn_substr}` ({serve_loop_rip:#x}), got {other:?}"
             ));
         }
     };
@@ -3095,6 +3508,19 @@ fn decode_serve_loop_trampoline(
         live_nic_base,
         live_content_base,
     ))
+}
+
+fn decode_serve_loop_trampoline(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    is_ap: bool,
+) -> Result<(u64, u64, u64, u64, u64, u64), String> {
+    let sym_name = if is_ap {
+        "uws_ap_enter_serve_loop"
+    } else {
+        "uws_enter_serve_loop"
+    };
+    decode_serve_loop_trampoline_named(pe, symbols, sym_name, "10serve_loop", is_ap)
 }
 
 /// Decode and structurally verify `uws_enter_serve_loop`.
@@ -3139,7 +3565,16 @@ pub fn verify_enter_serve_loop_trampoline_m2(
     sl_funcs: &[OwnedFuncCert],
     sl_irq_idx: Option<u16>,
 ) -> Result<TrampolineCertSummary, String> {
-    verify_serve_loop_trampoline_m2_inner(pe, symbols, sl_layout, sl_funcs, sl_irq_idx, false)
+    verify_serve_loop_trampoline_m2_named(
+        pe,
+        symbols,
+        sl_layout,
+        sl_funcs,
+        sl_irq_idx,
+        "uws_enter_serve_loop",
+        "10serve_loop",
+        false,
+    )
 }
 
 /// Certify `uws_ap_enter_serve_loop` -> `serve_loop` through frozen `check_m2_bundle` (+ `IF=true & DF=true`).
@@ -3150,24 +3585,101 @@ pub fn verify_ap_enter_serve_loop_trampoline_m2(
     sl_funcs: &[OwnedFuncCert],
     sl_irq_idx: Option<u16>,
 ) -> Result<TrampolineCertSummary, String> {
-    verify_serve_loop_trampoline_m2_inner(pe, symbols, sl_layout, sl_funcs, sl_irq_idx, true)
+    verify_serve_loop_trampoline_m2_named(
+        pe,
+        symbols,
+        sl_layout,
+        sl_funcs,
+        sl_irq_idx,
+        "uws_ap_enter_serve_loop",
+        "10serve_loop",
+        true,
+    )
 }
 
-fn verify_serve_loop_trampoline_m2_inner(
+/// Resolve the return RIP right after `call frontend_serve_loop` inside `uws_enter_frontend_serve_loop`.
+pub fn resolve_enter_frontend_trampoline_ret_rip(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+) -> Result<u64, String> {
+    let (_, call_ret_rip, _, _, _, _) = decode_serve_loop_trampoline_named(
+        pe,
+        symbols,
+        "uws_enter_frontend_serve_loop",
+        "19frontend_serve_loop",
+        false,
+    )?;
+    Ok(call_ret_rip)
+}
+
+/// Resolve the return RIP right after `call frontend_serve_loop` inside `uws_ap_enter_frontend_serve_loop`.
+pub fn resolve_ap_enter_frontend_trampoline_ret_rip(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+) -> Result<u64, String> {
+    let (_, call_ret_rip, _, _, _, _) = decode_serve_loop_trampoline_named(
+        pe,
+        symbols,
+        "uws_ap_enter_frontend_serve_loop",
+        "19frontend_serve_loop",
+        true,
+    )?;
+    Ok(call_ret_rip)
+}
+
+/// Certify `uws_enter_frontend_serve_loop` -> `frontend_serve_loop` through frozen `check_m2_bundle`.
+pub fn verify_enter_frontend_trampoline_m2(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    fe_layout: &OwnedSteadyStateLayout,
+    fe_funcs: &[OwnedFuncCert],
+    fe_irq_idx: Option<u16>,
+) -> Result<TrampolineCertSummary, String> {
+    verify_serve_loop_trampoline_m2_named(
+        pe,
+        symbols,
+        fe_layout,
+        fe_funcs,
+        fe_irq_idx,
+        "uws_enter_frontend_serve_loop",
+        "19frontend_serve_loop",
+        false,
+    )
+}
+
+/// Certify `uws_ap_enter_frontend_serve_loop` -> `frontend_serve_loop` through frozen `check_m2_bundle`.
+pub fn verify_ap_enter_frontend_trampoline_m2(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    fe_layout: &OwnedSteadyStateLayout,
+    fe_funcs: &[OwnedFuncCert],
+    fe_irq_idx: Option<u16>,
+) -> Result<TrampolineCertSummary, String> {
+    verify_serve_loop_trampoline_m2_named(
+        pe,
+        symbols,
+        fe_layout,
+        fe_funcs,
+        fe_irq_idx,
+        "uws_ap_enter_frontend_serve_loop",
+        "19frontend_serve_loop",
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_serve_loop_trampoline_m2_named(
     pe: &PeSections,
     symbols: &[(u64, String)],
     sl_layout: &OwnedSteadyStateLayout,
     sl_funcs: &[OwnedFuncCert],
     sl_irq_idx: Option<u16>,
+    sym_name: &str,
+    target_fn_substr: &str,
     is_ap: bool,
 ) -> Result<TrampolineCertSummary, String> {
-    let sym_name = if is_ap {
-        "uws_ap_enter_serve_loop"
-    } else {
-        "uws_enter_serve_loop"
-    };
     let (tramp_rip, call_ret_rip, serve_loop_rip, stack_top, nic_base, content_base) =
-        decode_serve_loop_trampoline(pe, symbols, is_ap)?;
+        decode_serve_loop_trampoline_named(pe, symbols, sym_name, target_fn_substr, is_ap)?;
 
     if sl_layout.run_network_rip != serve_loop_rip {
         return Err(format!(
@@ -3893,6 +4405,782 @@ fn verify_serve_loop_trampoline_m2_inner(
         run_network_rip: serve_loop_rip,
         stack_top,
         nic_base,
+        content_base,
+        combined_num_funcs: combined.len(),
+        if_true_df_true_verified: true,
+    })
+}
+
+/// Decode and structurally verify `uws_ap_enter_pod_vault_loop`:
+/// ```asm
+/// cli
+/// cld
+/// lea rsp, [rip + KERNEL_STACK + 528384]
+/// lea rcx, [rip + LIVE_CONTENT]
+/// call pod_vault_worker_loop
+/// ud2
+/// ```
+pub fn decode_ap_enter_pod_vault_trampoline(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+) -> Result<(u64, u64, u64, u64, u64), String> {
+    let sym_name = "uws_ap_enter_pod_vault_loop";
+    let tramp_rip = find_symbol_exact_or_contains(symbols, sym_name, sym_name)?;
+    let vault_rip = find_symbol_vma(symbols, "21pod_vault_worker_loop")?;
+    let (kstack_base, _) =
+        find_static_exact_or_contains(symbols, "KERNEL_STACK", "KERNEL_STACK", 0)?;
+    let (live_content_base, _) =
+        find_static_exact_or_contains(symbols, "LIVE_CONTENT", "LIVE_CONTENT", 0)?;
+    let expected_stack_top = kstack_base.wrapping_add(KERNEL_STACK_TOP_OFFSET);
+
+    let mut cur = tramp_rip;
+    let mut insts: Vec<(u64, X86Inst, usize, u64)> = Vec::with_capacity(6);
+    for _ in 0..6 {
+        let (inst, len) = decode_at_rip(pe.code_base, &pe.code, cur)?;
+        let next = cur.wrapping_add(len as u64);
+        insts.push((cur, inst, len, next));
+        cur = next;
+    }
+
+    if !matches!(insts[0].1, X86Inst::Cli) {
+        return Err(format!(
+            "{sym_name}[0]: expected `cli`, got {:?}",
+            insts[0].1
+        ));
+    }
+    if !matches!(insts[1].1, X86Inst::Cld) {
+        return Err(format!(
+            "{sym_name}[1]: expected `cld`, got {:?}",
+            insts[1].1
+        ));
+    }
+    let check_lea_rip_rel = |idx: usize, expected_reg: u8, expected_target: u64, what: &str| {
+        match insts[idx].1 {
+            X86Inst::Lea { dst_reg, addr, .. }
+                if dst_reg == expected_reg
+                    && addr.rip_rel
+                    && addr.base.is_none()
+                    && addr.index.is_none() =>
+            {
+                let target = insts[idx].3.wrapping_add(addr.disp as u64);
+                if target != expected_target {
+                    return Err(format!(
+                        "{sym_name}[{idx}] ({what}): target {target:#x} != expected {expected_target:#x}"
+                    ));
+                }
+                Ok(())
+            }
+            other => Err(format!(
+                "{sym_name}[{idx}] ({what}): expected RIP-relative `lea`, got {other:?}"
+            )),
+        }
+    };
+    check_lea_rip_rel(2, REG_RSP, expected_stack_top, "RSP = kernel_stack_top")?;
+    check_lea_rip_rel(3, REG_RCX, live_content_base, "RCX = &LIVE_CONTENT")?;
+    let call_ret_rip = match insts[4].1 {
+        X86Inst::Call { target } if target == vault_rip => insts[4].3,
+        other => {
+            return Err(format!(
+                "{sym_name}[4]: expected `call pod_vault_worker_loop` ({vault_rip:#x}), got {other:?}"
+            ));
+        }
+    };
+    if !matches!(insts[5].1, X86Inst::Ud2) {
+        return Err(format!(
+            "{sym_name}[5]: expected `ud2`, got {:?}",
+            insts[5].1
+        ));
+    }
+    check_code_range_reloc_free(pe, sym_name, tramp_rip, cur)?;
+    Ok((
+        tramp_rip,
+        call_ret_rip,
+        vault_rip,
+        expected_stack_top,
+        live_content_base,
+    ))
+}
+
+/// Resolve the return RIP right after `call pod_vault_worker_loop` inside `uws_ap_enter_pod_vault_loop`.
+pub fn resolve_ap_enter_pod_vault_trampoline_ret_rip(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+) -> Result<u64, String> {
+    let (_, call_ret_rip, _, _, _) = decode_ap_enter_pod_vault_trampoline(pe, symbols)?;
+    Ok(call_ret_rip)
+}
+
+/// Certify `uws_ap_enter_pod_vault_loop` -> `pod_vault_worker_loop` through frozen
+/// `check_m2_bundle` (+ `IF=true & DF=true`), with ZERO NIC/network memory in the layout.
+pub fn verify_ap_enter_pod_vault_trampoline_m2(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    v_layout: &OwnedSteadyStateLayout,
+    v_funcs: &[OwnedFuncCert],
+    v_irq_idx: Option<u16>,
+) -> Result<TrampolineCertSummary, String> {
+    let sym_name = "uws_ap_enter_pod_vault_loop";
+    let (tramp_rip, call_ret_rip, vault_rip, stack_top, content_base) =
+        decode_ap_enter_pod_vault_trampoline(pe, symbols)?;
+
+    if v_layout.run_network_rip != vault_rip {
+        return Err(format!(
+            "{sym_name} vault RIP mismatch: {vault_rip:#x} != layout {:#x}",
+            v_layout.run_network_rip
+        ));
+    }
+    if v_layout.stack_top != stack_top {
+        return Err(format!(
+            "{sym_name} stack_top mismatch: {stack_top:#x} != layout {:#x}",
+            v_layout.stack_top
+        ));
+    }
+    if v_layout.sentinel_rip != call_ret_rip {
+        return Err(format!(
+            "{sym_name} call_ret_rip {call_ret_rip:#x} != layout sentinel_rip {:#x}",
+            v_layout.sentinel_rip
+        ));
+    }
+    let Some(v_root) = v_funcs.first() else {
+        return Err("empty pod_vault_worker_loop M2 bundle".to_string());
+    };
+    if v_root.entry_rip != vault_rip {
+        return Err("pod_vault_worker_loop M2 bundle funcs[0] mismatch".to_string());
+    }
+    if v_root.alt_exit.is_some() {
+        return Err("pod_vault_worker_loop M2 bundle unexpectedly has alt_exit".to_string());
+    }
+    if v_root.num_func_vars != 0 {
+        return Err(format!(
+            "pod_vault_worker_loop M2 bundle expected 0 func vars, got {}",
+            v_root.num_func_vars
+        ));
+    }
+
+    let placement = SteadyStatePlacement::from_kernel_map(symbols)?;
+    if placement.content_base != content_base {
+        return Err(format!(
+            "{sym_name} content_base ({content_base:#x}) != placement ({:#x})",
+            placement.content_base
+        ));
+    }
+
+    let v_efn = v_root.entry_func_node_len as usize;
+    let v_fn_len = v_root.func_nodes.len();
+    let mut tramp_dag = SymDag::from_nodes(0, v_root.func_nodes[..v_efn].to_vec());
+    let non_isr_floor = placement.non_isr_stack_floor();
+    let full_stack_len = stack_top - non_isr_floor;
+    let full_stack_len_n = tramp_dag.const_u64(full_stack_len);
+    let ret_addr_node = tramp_dag.const_u64(call_ret_rip);
+    let non_isr_floor_n = tramp_dag.const_u64(non_isr_floor);
+    let stack_top_n = tramp_dag.const_u64(stack_top);
+    let v_rsp_var = tramp_dag.alloc_var();
+    let v_rsp_n = tramp_dag.var(v_rsp_var);
+
+    let mut tramp_preconds = v_root.preconditions.clone();
+    let mut tramp_precond_steps = v_root.precond_steps.clone();
+    let lo_idx = tramp_preconds.len() as u16;
+    let c_lo = uws_x86_ct::symbolic::domain::Constraint::Ule {
+        a: non_isr_floor_n,
+        b: v_rsp_n,
+    };
+    tramp_preconds.push(c_lo);
+    tramp_precond_steps.push(uws_x86_ct::symbolic::domain::VerifiedStep {
+        out: c_lo,
+        rule: uws_x86_ct::symbolic::domain::ProofRule::Premise { idx: lo_idx },
+    });
+    let hi_idx = tramp_preconds.len() as u16;
+    let c_hi = uws_x86_ct::symbolic::domain::Constraint::Ule {
+        a: v_rsp_n,
+        b: stack_top_n,
+    };
+    tramp_preconds.push(c_hi);
+    tramp_precond_steps.push(uws_x86_ct::symbolic::domain::VerifiedStep {
+        out: c_hi,
+        rule: uws_x86_ct::symbolic::domain::ProofRule::Premise { idx: hi_idx },
+    });
+
+    let mut tramp_regions = v_root.regions.clone();
+    tramp_regions[0].len_node = full_stack_len_n;
+    let mut tramp_region_invs = v_root.region_invs.clone();
+    for inv in &mut tramp_region_invs {
+        if inv.region_idx >= 2 {
+            inv.region_idx -= 1;
+        }
+        if let uws_x86_ct::symbolic::domain::RegionValInvKind::PtrInRegion {
+            target_region, ..
+        } = &mut inv.kind
+        {
+            if *target_region >= 2 {
+                *target_region -= 1;
+            }
+        }
+    }
+    let mut tramp_overrides = v_root.entry_overrides.clone();
+    for ov in &mut tramp_overrides {
+        if ov.region_idx >= 2 {
+            ov.region_idx -= 1;
+        }
+    }
+    tramp_regions.remove(1);
+
+    let mut tramp_ctx = ProofCtx::new(tramp_preconds.clone());
+    tramp_ctx.steps = tramp_precond_steps;
+    uws_ct_explorer::explorer::prove_all_func_regions_valid(
+        &mut tramp_dag,
+        &mut tramp_ctx,
+        &tramp_regions,
+        pe.rdata_base,
+        &pe.rdata,
+    )?;
+    for inv in &mut tramp_region_invs {
+        if let uws_x86_ct::symbolic::domain::RegionValInvKind::PtrInRegion {
+            target_region,
+            min_rem_const_node,
+            target_len_bound_step,
+            ..
+        } = &mut inv.kind
+        {
+            let tgt_len_n = tramp_regions[*target_region as usize].len_node;
+            if let Some(st) = tramp_ctx.prove_ule(&mut tramp_dag, *min_rem_const_node, tgt_len_n) {
+                *target_len_bound_step = st;
+            }
+        }
+    }
+    let tramp_precond_steps = tramp_ctx.steps;
+
+    let tramp_var_subst: Vec<u16> = vec![v_rsp_n];
+    let callee_var_subst: Vec<u16> = Vec::new();
+    let callee_node_map: Vec<u16> = (0..v_efn as u16).collect();
+    let mut full_cal_nm: Vec<u16> = callee_node_map.clone();
+    let mut callee_exit_node_map: Vec<u16> = Vec::with_capacity(v_fn_len - v_efn);
+    if v_fn_len > v_efn {
+        let embedded = uws_ct_explorer::explorer::embed_nodes_into_dag(
+            &v_root.func_nodes,
+            v_fn_len,
+            &callee_var_subst,
+            &mut tramp_dag,
+        )?;
+        for &m in &embedded[v_efn..v_fn_len] {
+            callee_exit_node_map.push(m);
+            full_cal_nm.push(m);
+        }
+    }
+
+    let mapped_post: Vec<uws_x86_ct::symbolic::domain::Constraint> = v_root
+        .postconditions
+        .iter()
+        .map(|c| uws_x86_ct::symbolic::domain::map_constraint_exec(*c, &full_cal_nm))
+        .collect();
+    let mut ud2_assumptions = tramp_preconds.clone();
+    ud2_assumptions.extend_from_slice(&mapped_post);
+    let ud2_steps: Vec<uws_x86_ct::symbolic::domain::VerifiedStep> = ud2_assumptions
+        .iter()
+        .enumerate()
+        .map(|(i, &out)| uws_x86_ct::symbolic::domain::VerifiedStep {
+            out,
+            rule: uws_x86_ct::symbolic::domain::ProofRule::Premise { idx: i as u16 },
+        })
+        .collect();
+    let ud2_false_step = ud2_steps
+        .iter()
+        .position(
+            |st| matches!(st.out, uws_x86_ct::symbolic::domain::Constraint::Ne { a, b } if a == b),
+        )
+        .ok_or_else(|| {
+            format!(
+                "pod_vault_worker_loop M2 bundle postconditions lack contradiction: {:?}",
+                v_root.postconditions
+            )
+        })? as u16;
+    let mut ud2_regs = [AbsByte::Secret; 128];
+    for slot in 32..40usize {
+        ud2_regs[slot] = match v_root.exit_core.regs[slot] {
+            AbsByte::Secret => AbsByte::Secret,
+            AbsByte::Const(c) => AbsByte::Const(c),
+            AbsByte::Param(_) | AbsByte::CallerXmm(_) => AbsByte::Secret,
+            AbsByte::PubExpr { node, byte_idx } => AbsByte::PubExpr {
+                node: full_cal_nm[node as usize],
+                byte_idx,
+            },
+        };
+    }
+    let ud2_blk = OwnedBlockCert {
+        num_vars: tramp_dag.num_vars,
+        num_entry_vars: tramp_dag.num_vars,
+        num_entry_assumptions: ud2_assumptions.len() as u16,
+        fresh_vars: Vec::new(),
+        entry_node_len: tramp_dag.nodes.len() as u16,
+        nodes: tramp_dag.nodes.clone(),
+        assumptions: ud2_assumptions,
+        entry_core: SymCoreState {
+            regs: ud2_regs,
+            flags: SymFlags {
+                cf: AbsFlag::Secret,
+                pf: AbsFlag::Secret,
+                af: AbsFlag::Secret,
+                zf: AbsFlag::Secret,
+                sf: AbsFlag::Secret,
+                of: AbsFlag::Secret,
+                df: AbsFlag::Const(false),
+                if_flag: AbsFlag::Const(false),
+            },
+            rip: call_ret_rip,
+        },
+        entry_overrides: Vec::new(),
+        steps: ud2_steps,
+        inst_hints: Vec::new(),
+        term: OwnedTermCert::Ud2Unreachable(uws_x86_ct::symbolic::cert::Ud2Cert {
+            false_step: ud2_false_step,
+            alt_step: None,
+        }),
+    };
+
+    let make_tramp_block = |if_flag: AbsFlag, df_flag: AbsFlag| -> Result<OwnedBlockCert, String> {
+        let mut b_dag = SymDag::from_nodes(tramp_dag.num_vars, tramp_dag.nodes.clone());
+        let b_assumptions = tramp_preconds.clone();
+        let mut b_ctx = ProofCtx::new(b_assumptions.clone());
+        b_ctx.import_premises_and_saturate(&mut b_dag);
+        let mut b_fresh = Vec::new();
+
+        let mut init_regs = [AbsByte::Secret; 128];
+        write_reg_local(
+            &mut init_regs,
+            REG_RSP,
+            Width::W64,
+            true,
+            uws_ct_dag::dag::abs_word_from_node(v_rsp_n),
+        );
+        let entry_core = SymCoreState {
+            regs: init_regs,
+            flags: SymFlags {
+                cf: AbsFlag::Secret,
+                pf: AbsFlag::Secret,
+                af: AbsFlag::Secret,
+                zf: AbsFlag::Secret,
+                sf: AbsFlag::Secret,
+                of: AbsFlag::Secret,
+                df: df_flag,
+                if_flag,
+            },
+            rip: tramp_rip,
+        };
+        let mut core = entry_core;
+        let mut ov_buf = vec![
+            TrackedMemByte {
+                region_idx: 0,
+                off: 0,
+                val: AbsByte::Secret,
+            };
+            uws_x86_ct::symbolic::step::MAX_OVERRIDES
+        ];
+        let mut ov_len = tramp_overrides.len();
+        ov_buf[..ov_len].copy_from_slice(&tramp_overrides);
+
+        let mut inst_hints = Vec::with_capacity(4);
+        let mut cur_var = tramp_dag.num_vars;
+        for _ in 0..4 {
+            let (inst, inst_len) = decode_at_rip(pe.code_base, &pe.code, core.rip)?;
+            let hint = build_inst_hint(
+                &mut b_dag,
+                &mut b_ctx,
+                &mut b_fresh,
+                &mut Vec::new(),
+                &tramp_regions,
+                &tramp_region_invs,
+                pe.rdata_base,
+                &pe.rdata,
+                &core,
+                &ov_buf[..ov_len],
+                inst,
+                inst_len,
+                true,
+                false,
+                false,
+            )?;
+            let bctx = StepBlockCtx {
+                num_entry_vars: tramp_dag.num_vars,
+                fresh_vars: &b_fresh,
+                region_invs: &tramp_region_invs,
+            };
+            let mut bound_load = None;
+            if !step_sym_inst(
+                &b_dag.nodes,
+                b_dag.num_vars,
+                &tramp_regions,
+                &b_ctx.steps,
+                pe.rdata_base,
+                &pe.rdata,
+                &mut core,
+                &mut ov_buf,
+                &mut ov_len,
+                bctx,
+                &mut cur_var,
+                &mut bound_load,
+                inst,
+                inst_len as u64,
+                &hint,
+            ) {
+                return Err(format!(
+                    "{sym_name} step_sym_inst failed on {inst:?} @ {:#x}",
+                    core.rip
+                ));
+            }
+            inst_hints.push(hint);
+        }
+
+        if core.flags.if_flag != AbsFlag::Const(false) || core.flags.df != AbsFlag::Const(false) {
+            return Err(format!("{sym_name} failed to clear IF/DF before call"));
+        }
+        let (call_inst, call_len) = decode_at_rip(pe.code_base, &pe.code, core.rip)?;
+        let X86Inst::Call { target } = call_inst else {
+            return Err(format!(
+                "{sym_name} inst[4] expected Call, got {call_inst:?}"
+            ));
+        };
+        if target != vault_rip {
+            return Err(format!(
+                "{sym_name} Call target {target:#x} != {vault_rip:#x}"
+            ));
+        }
+        let fallthrough = core.rip.wrapping_add(call_len as u64);
+        if fallthrough != call_ret_rip {
+            return Err(format!("{sym_name} fallthrough mismatch"));
+        }
+
+        let aw_rsp = read_reg_local(&core.regs, REG_RSP, Width::W64, true);
+        let rsp_hint = b_ctx
+            .prove_word_pub_masked(&mut b_dag, &aw_rsp, Width::W64)
+            .ok_or_else(|| format!("{sym_name} RSP not public before call"))?;
+        let new_rsp_val = stack_top - 8;
+        let eight_n = b_dag.const_u64(8);
+        let new_rsp_raw_node = b_dag.intern(SymNode::AluVal {
+            bin_op: AluOp::Sub,
+            w: Width::W64,
+            a: rsp_hint.node,
+            b: eight_n,
+            cf_in: uws_x86_ct::symbolic::domain::AbsFlagPub::Const(false),
+        });
+        let new_rsp_node = b_dag.const_u64(new_rsp_val);
+        let new_rsp_eq_step = b_ctx.prove_eq(&mut b_dag, new_rsp_raw_node, new_rsp_node);
+        let push_mem = b_ctx
+            .prove_mem_access(
+                &mut b_dag,
+                &tramp_regions,
+                pe.rdata_base,
+                &pe.rdata,
+                &core.regs,
+                MemAddr {
+                    base: Some(REG_RSP),
+                    index: None,
+                    disp: -8,
+                    rip_rel: false,
+                },
+                fallthrough,
+                Width::W64,
+                false,
+            )
+            .ok_or_else(|| format!("{sym_name} push_mem proof failed"))?;
+
+        let callee_precond_proofs: Vec<u16> = (0..v_root.preconditions.len())
+            .map(|pi| {
+                let mc = uws_x86_ct::symbolic::domain::map_constraint_exec(
+                    v_root.preconditions[pi],
+                    &callee_node_map,
+                );
+                b_ctx
+                    .steps
+                    .iter()
+                    .position(|st| st.out == mc)
+                    .map(|idx| idx as u16)
+                    .ok_or_else(|| format!("missing premise step for vault precond[{pi}]"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut region_binds = Vec::with_capacity(v_root.regions.len());
+        let caller_sb_0 = b_dag.addr_offset(tramp_regions[0].base_node, 0);
+        let base_eq_0 = b_ctx.prove_eq(
+            &mut b_dag,
+            callee_node_map[v_root.regions[0].base_node as usize],
+            caller_sb_0,
+        );
+        region_binds.push(CalleeRegionBind {
+            caller_region_idx: 0,
+            const_sub_off: Some(0),
+            sub_off_node: None,
+            sub_base_add_node: caller_sb_0,
+            base_eq_step: base_eq_0,
+            sub_end_add_node: 0,
+            end_no_ovf_step: None,
+            end_bound_step: None,
+            sub_stride_slot: None,
+        });
+        let ret_off_in_caller = stack_top - 8 - non_isr_floor;
+        let caller_ret_base = b_dag.addr_offset(tramp_regions[0].base_node, ret_off_in_caller);
+        let ret_base_eq = b_ctx.prove_eq(
+            &mut b_dag,
+            callee_node_map[v_root.regions[1].base_node as usize],
+            caller_ret_base,
+        );
+        region_binds.push(CalleeRegionBind {
+            caller_region_idx: 0,
+            const_sub_off: Some(ret_off_in_caller as u32),
+            sub_off_node: None,
+            sub_base_add_node: caller_ret_base,
+            base_eq_step: ret_base_eq,
+            sub_end_add_node: 0,
+            end_no_ovf_step: None,
+            end_bound_step: None,
+            sub_stride_slot: None,
+        });
+        for ci in 2..v_root.regions.len() {
+            let caller_r = (ci - 1) as u8;
+            let caller_base_add = b_dag.addr_offset(tramp_regions[caller_r as usize].base_node, 0);
+            let base_eq = b_ctx.prove_eq(
+                &mut b_dag,
+                callee_node_map[v_root.regions[ci].base_node as usize],
+                caller_base_add,
+            );
+            region_binds.push(CalleeRegionBind {
+                caller_region_idx: caller_r,
+                const_sub_off: Some(0),
+                sub_off_node: None,
+                sub_base_add_node: caller_base_add,
+                base_eq_step: base_eq,
+                sub_end_add_node: 0,
+                end_no_ovf_step: None,
+                end_bound_step: None,
+                sub_stride_slot: None,
+            });
+        }
+
+        let mut post_push_regs = core.regs;
+        write_reg_local(
+            &mut post_push_regs,
+            REG_RSP,
+            Width::W64,
+            true,
+            uws_ct_dag::dag::abs_word_from_node(new_rsp_node),
+        );
+        let mut entry_reg_eq_steps = [None; 128];
+        for reg in [REG_RCX, REG_RSP] {
+            let base_slot = (reg as usize) * 8;
+            let mut expected: u64 = 0;
+            let mut all_const = true;
+            for k in 0..8usize {
+                if let AbsByte::Const(bk) = v_root.entry_core.regs[base_slot + k] {
+                    expected |= (bk as u64) << (8 * k);
+                } else {
+                    all_const = false;
+                }
+            }
+            if all_const {
+                let exp_n = b_dag.const_u64(expected);
+                for k in 0..8usize {
+                    if let AbsByte::PubExpr { node: hn, byte_idx } = post_push_regs[base_slot + k] {
+                        if byte_idx as usize == k && hn != exp_n {
+                            entry_reg_eq_steps[base_slot + k] =
+                                b_ctx.prove_eq(&mut b_dag, hn, exp_n);
+                        }
+                    }
+                }
+            }
+        }
+
+        let ret_const_n = b_dag.const_u64(call_ret_rip);
+        let mapped_ret_n = callee_node_map[v_root.ret_addr_node as usize];
+        let ret_addr_eq_step = b_ctx.prove_eq(&mut b_dag, mapped_ret_n, ret_const_n);
+
+        let mut edge_hyps = tramp_preconds.clone();
+        let mut edge_hyp_sources: Vec<Option<u16>> =
+            Vec::with_capacity(tramp_preconds.len() + mapped_post.len());
+        for (pi, &pc) in tramp_preconds.iter().enumerate() {
+            let si = b_ctx
+                .steps
+                .iter()
+                .position(|st| st.out == pc)
+                .ok_or_else(|| format!("missing step for tramp_precond[{pi}]"))?
+                as u16;
+            edge_hyp_sources.push(Some(si));
+        }
+        for &mc in &mapped_post {
+            edge_hyps.push(mc);
+            edge_hyp_sources.push(None);
+        }
+        let edge_steps: Vec<uws_x86_ct::symbolic::domain::VerifiedStep> = edge_hyps
+            .iter()
+            .enumerate()
+            .map(|(i, &out)| uws_x86_ct::symbolic::domain::VerifiedStep {
+                out,
+                rule: uws_x86_ct::symbolic::domain::ProofRule::Premise { idx: i as u16 },
+            })
+            .collect();
+        let assumption_proofs: Vec<u16> = (0..ud2_blk.assumptions.len() as u16).collect();
+        let ret_edge = OwnedEdgeCert {
+            target_block: 1,
+            var_subst: tramp_var_subst.clone(),
+            node_map: (0..tramp_dag.nodes.len() as u16).collect(),
+            edge_hyps,
+            edge_hyp_sources,
+            edge_steps,
+            assumption_proofs,
+            reg_eq_steps: [None; 128],
+            flag_eq_steps: [None; 8],
+            ov_eq_steps: Vec::new(),
+        };
+        let call_cert = OwnedCallCert {
+            callee_idx: 1,
+            rsp_hint,
+            new_rsp_raw_node,
+            new_rsp_node,
+            new_rsp_eq_step,
+            push_mem,
+            ret_addr_const_node: ret_const_n,
+            ret_addr_eq_step,
+            callee_var_subst: callee_var_subst.clone(),
+            callee_node_map: callee_node_map.clone(),
+            callee_precond_proofs,
+            entry_reg_eq_steps,
+            entry_flag_eq_steps: [None; 8],
+            entry_ov_eq_steps: vec![None; v_root.entry_overrides.len()],
+            region_binds,
+            exit_mem_transfers: Vec::<CalleeMemTransfer>::new(),
+            callee_exit_var_nodes: Vec::new(),
+            callee_exit_node_map: callee_exit_node_map.clone(),
+            ret_edge,
+            alt_ret: None,
+        };
+
+        Ok(OwnedBlockCert {
+            num_vars: tramp_dag.num_vars,
+            num_entry_vars: tramp_dag.num_vars,
+            num_entry_assumptions: b_assumptions.len() as u16,
+            fresh_vars: b_fresh,
+            entry_node_len: tramp_dag.nodes.len() as u16,
+            nodes: b_dag.nodes,
+            assumptions: b_assumptions,
+            entry_core,
+            entry_overrides: tramp_overrides.clone(),
+            steps: b_ctx.steps,
+            inst_hints,
+            term: OwnedTermCert::Call(Box::new(call_cert)),
+        })
+    };
+
+    let blk0 = make_tramp_block(AbsFlag::Const(false), AbsFlag::Secret)?;
+    let blk_if_true = make_tramp_block(AbsFlag::Const(true), AbsFlag::Const(true))?;
+    let tramp_entry_core = blk0.entry_core;
+    let tramp_cert = OwnedFuncCert {
+        name: sym_name.to_string(),
+        entry_rip: tramp_rip,
+        expected_irq_rip: Some(v_layout.isr_entry_rip),
+        isr_frame_region: None,
+        num_func_vars: tramp_dag.num_vars,
+        num_exit_vars: tramp_dag.num_vars,
+        entry_func_node_len: tramp_dag.nodes.len() as u16,
+        ret_addr_node,
+        func_nodes: tramp_dag.nodes.clone(),
+        preconditions: tramp_preconds.clone(),
+        precond_steps: tramp_precond_steps,
+        postconditions: Vec::new(),
+        regions: tramp_regions.clone(),
+        region_invs: tramp_region_invs.clone(),
+        entry_core: tramp_entry_core,
+        entry_overrides: tramp_overrides.clone(),
+        exit_core: tramp_entry_core,
+        exit_overrides: Vec::new(),
+        alt_exit: None,
+        blocks: vec![blk0, ud2_blk],
+        uses_simd: false,
+        block_entry_ymms: Vec::new(),
+        exit_ymm: None,
+    };
+
+    let mut combined = Vec::with_capacity(1 + v_funcs.len());
+    combined.push(tramp_cert);
+    let mut shifted = v_funcs.to_vec();
+    shift_bundle_func_indices(&mut shifted, 1);
+    combined.extend(shifted);
+    let combined_irq_idx = v_irq_idx.map(|i| i + 1);
+
+    let tramp_layout = OwnedSteadyStateLayout {
+        stack_top,
+        run_network_rip: tramp_rip,
+        isr_entry_rip: v_layout.isr_entry_rip,
+        sentinel_rip: call_ret_rip,
+        num_func_vars: tramp_dag.num_vars,
+        func_nodes: tramp_dag.nodes.clone(),
+        preconditions: tramp_preconds,
+        regions: tramp_regions,
+        region_invs: tramp_region_invs,
+        entry_core: tramp_entry_core,
+        entry_overrides: tramp_overrides,
+    };
+
+    if !check_owned_safety_bundle(
+        pe.code_base,
+        &pe.code,
+        pe.rdata_base,
+        &pe.rdata,
+        &tramp_layout,
+        &combined,
+        combined_irq_idx,
+    ) {
+        let diag = crate::boundaries::check_safety_block_exec_mirror(pe, &combined[0], 0)
+            .err()
+            .or_else(|| {
+                crate::boundaries::check_safety_block_exec_mirror(pe, &combined[0], 1).err()
+            })
+            .unwrap_or_else(|| {
+                diagnose_owned_bundle(
+                    pe.code_base,
+                    &pe.code,
+                    pe.rdata_base,
+                    &pe.rdata,
+                    call_ret_rip,
+                    &combined,
+                )
+            });
+        return Err(format!(
+            "frozen `check_m2_bundle` REJECTED `{sym_name}` -> `pod_vault_worker_loop` bundle: {diag}"
+        ));
+    }
+
+    combined[0].blocks.push(blk_if_true);
+    let block_vecs: Vec<Vec<BlockCert<'_>>> = combined
+        .iter()
+        .map(|f| f.blocks.iter().map(OwnedBlockCert::as_ref).collect())
+        .collect();
+    let func_refs: Vec<FuncCert<'_>> = combined
+        .iter()
+        .zip(block_vecs.iter())
+        .map(|(f, blks)| build_single_func_ref(f, blks))
+        .collect();
+    if !check_func_wf_exec(&func_refs[0], pe.rdata_base, &pe.rdata)
+        || !check_symbolic_block_cert(
+            &func_refs,
+            None,
+            0,
+            2,
+            &[],
+            &pe.code,
+            pe.code_base,
+            pe.rdata_base,
+            &pe.rdata,
+            SymbolicPolicy::M2,
+        )
+    {
+        return Err(format!(
+            "Verus `check_symbolic_block_cert` REJECTED `{sym_name}` with IF=true, DF=true"
+        ));
+    }
+
+    Ok(TrampolineCertSummary {
+        entry_rip: tramp_rip,
+        call_ret_rip,
+        run_network_rip: vault_rip,
+        stack_top,
+        nic_base: 0,
         content_base,
         combined_num_funcs: combined.len(),
         if_true_df_true_verified: true,

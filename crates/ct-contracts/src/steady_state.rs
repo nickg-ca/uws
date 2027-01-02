@@ -751,6 +751,53 @@ pub fn collect_steady_state_globals(
             is_sink: false,
         });
     }
+    if let Ok((pod_role_base, _)) = find_static_symbol_span(symbols, "POD_VAULT_SCRUB_ROLE", 8) {
+        globals.push(StaticGlobalRegion {
+            name: "POD_VAULT_SCRUB_ROLE",
+            base: pod_role_base,
+            len: 8,
+            is_dma: false,
+            is_sink: false,
+        });
+    }
+    Ok(globals)
+}
+
+/// Discover static `.data`/`.bss` globals mapped on Frontend Core `2p` under `--features pod-vault`:
+/// **strictly omits `LIVE_TLS_CFG`** so ANY instruction reachable from `frontend_serve_loop`
+/// touching `LongTermKeyVault` fails M2 and M3 closed!
+pub fn collect_frontend_globals(
+    symbols: &[(u64, String)],
+) -> Result<Vec<StaticGlobalRegion>, String> {
+    let mut globals = collect_steady_state_globals(symbols)?;
+    globals.retain(|g| g.name != "LIVE_TLS_CFG");
+    Ok(globals)
+}
+
+/// Discover static `.data`/`.bss` globals mapped on Vault Core `2p + 1` under `--features pod-vault`:
+/// includes `LIVE_TLS_CFG`, `LIVE_DRBG`, `LIVE_BUDDY_STATE`, and CPU/timer/buddy flags while
+/// **strictly omitting** `LIVE_NET.*`, `BUFFERS.*`, `{RX,TX}_QUEUE_MEM`, `SG_TX_HDRS`,
+/// `OUTBOUND_RNG_SEQ`, `LAST_TLS_HANDSHAKES_STARTED`, and `LAST_UNIX_SECS`!
+pub fn collect_pod_vault_globals(
+    symbols: &[(u64, String)],
+) -> Result<Vec<StaticGlobalRegion>, String> {
+    let mut globals = collect_steady_state_globals(symbols)?;
+    globals.retain(|g| {
+        matches!(
+            g.name,
+            "LIVE_TLS_CFG"
+                | "LIVE_DRBG"
+                | "EPHEMERAL_RNG_COUNTER"
+                | "CPU_RNG_CAPS"
+                | "CPU_SIMD_CAPS"
+                | "TLS_SIMD_CAPS"
+                | "LAPIC_ACTIVE"
+                | "CORE0_CTRL_ACTIVE"
+                | "BUDDY_SLABS_ACTIVE"
+                | "LIVE_BUDDY_STATE"
+                | "POD_VAULT_SCRUB_ROLE"
+        )
+    });
     Ok(globals)
 }
 
@@ -1528,6 +1575,367 @@ pub fn build_serve_loop_safety_layout(
         true,
         uws_ct_dag::dag::abs_word_from_node(not_after_node),
     );
+    Ok((layout, ret_addr_node))
+}
+
+/// Build the Root A (`--features pod-vault`) `OwnedSteadyStateLayout` rooted at
+/// `frontend_serve_loop(nic: &mut VirtioNet, content: &Content<'static>, not_after_unix: u64) -> !`.
+/// `frontend_globals` MUST omit `LIVE_TLS_CFG`, proving zero instructions reachable from
+/// `frontend_serve_loop` can access `LongTermKeyVault`.
+pub fn build_frontend_serve_loop_safety_layout(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    sentinel_rip: u64,
+    frontend_globals: &[StaticGlobalRegion],
+    placement: SteadyStatePlacement,
+) -> Result<(OwnedSteadyStateLayout, u16), String> {
+    if frontend_globals.iter().any(|g| g.name == "LIVE_TLS_CFG") {
+        return Err(
+            "pod-vault Root A layout error: LIVE_TLS_CFG must be omitted from frontend_globals"
+                .to_string(),
+        );
+    }
+    let (mut layout, ret_addr_node) =
+        build_steady_state_layout(pe, symbols, sentinel_rip, frontend_globals, placement)?;
+    let frontend_rip = find_symbol_vma(symbols, "19frontend_serve_loop")?;
+    layout.run_network_rip = frontend_rip;
+    layout.entry_core.rip = frontend_rip;
+    let not_after_var = layout.num_func_vars;
+    layout.num_func_vars = not_after_var
+        .checked_add(1)
+        .ok_or_else(|| "func_vars overflow for frontend_serve_loop not_after_unix".to_string())?;
+    let not_after_node = layout.func_nodes.len() as u16;
+    layout.func_nodes.push(SymNode::Var(not_after_var));
+    write_reg_local(
+        &mut layout.entry_core.regs,
+        uws_ct_dag::dag::REG_R8,
+        Width::W64,
+        true,
+        uws_ct_dag::dag::abs_word_from_node(not_after_node),
+    );
+    // Lock `POD_VAULT_SCRUB_ROLE` read-only with constant `1` (`POD_VAULT_ROLE_FRONTEND`) so
+    // `scrub_live_secrets()` statically dispatches ONLY to `scrub_frontend_secrets()` and proves
+    // zero accesses to unmapped `LIVE_TLS_CFG` even on fatal RDRAND/fault paths.
+    if let Some(pv_g) = frontend_globals
+        .iter()
+        .find(|g| g.name == "POD_VAULT_SCRUB_ROLE")
+    {
+        if let Some((ridx, reg)) = layout.regions.iter_mut().enumerate().find(|(_, r)| {
+            layout.func_nodes.get(r.base_node as usize) == Some(&SymNode::Const(pv_g.base))
+                && layout.func_nodes.get(r.len_node as usize) == Some(&SymNode::Const(pv_g.len))
+        }) {
+            reg.kind = RegionKind::StackArgRo;
+            reg.is_sink = false;
+            reg.is_dma = false;
+            let bytes = 1u64.to_le_bytes();
+            for (k, &bv) in bytes.iter().enumerate() {
+                layout.entry_overrides.push(TrackedMemByte {
+                    region_idx: ridx as u8,
+                    off: k as u32,
+                    val: AbsByte::Const(bv),
+                });
+            }
+        }
+    }
+    Ok((layout, ret_addr_node))
+}
+
+/// Build the Root B (`--features pod-vault`) `OwnedSteadyStateLayout` rooted at
+/// `pod_vault_worker_loop(content: &Content<'static>) -> !`.
+/// Includes `LIVE_TLS_CFG`, `LIVE_DRBG`, `BUDDY_TX_*`, `BUDDY_RX_*`, `CORE0_CTRL_READ`,
+/// `BOOT_SEED`, `MMIO_LAPIC`, `LIVE_CONTENT`, and `.rdata`, while **strictly omitting**
+/// `LIVE_NIC`, `LIVE_NET.*`, `BUFFERS.*`, `{RX,TX}_QUEUE_MEM`, `SG_TX_HDRS`,
+/// `MMIO_NOTIFY_BASE`, `MMIO_ISR_BASE`, and `CORE0_CTRL_WRITE_BASE`.
+pub fn build_pod_vault_safety_layout(
+    pe: &PeSections,
+    symbols: &[(u64, String)],
+    sentinel_rip: u64,
+    vault_globals: &[StaticGlobalRegion],
+    placement: SteadyStatePlacement,
+) -> Result<(OwnedSteadyStateLayout, u16), String> {
+    for forbidden in [
+        "LIVE_NET.tls",
+        "LIVE_NET.tcp",
+        "LIVE_NET.meta",
+        "RX_QUEUE_MEM",
+        "TX_QUEUE_MEM",
+        "BUFFERS.rx",
+        "BUFFERS.tx",
+        "SG_TX_HDRS",
+    ] {
+        if vault_globals.iter().any(|g| g.name == forbidden) {
+            return Err(format!(
+                "pod-vault Root B layout error: `{forbidden}` must be omitted from vault_globals"
+            ));
+        }
+    }
+    let vault_rip = find_symbol_vma(symbols, "21pod_vault_worker_loop")?;
+    let isr_entry_rip = find_symbol_vma(symbols, "uws_irq_eoi_isr")?;
+    let (content_blob_vma, content_blob_len) = find_content_blob_slice(pe, symbols)?;
+
+    let mut dag = SymDag::new(0);
+    let _c0 = dag.const_u64(0);
+    let _c1 = dag.const_u64(1);
+    let ret_addr_node = dag.const_u64(sentinel_rip);
+
+    let non_isr_floor = placement.non_isr_stack_floor();
+    let frame_base = dag.const_u64(non_isr_floor);
+    let frame_len = dag.const_u64(placement.stack_top - 8 - non_isr_floor);
+    let ret_slot_base = dag.const_u64(placement.stack_top - 8);
+    let ret_slot_len = dag.const_u64(8);
+    let rdata_base = dag.const_u64(pe.rdata_base);
+    let rdata_len = dag.const_u64(pe.rdata.len() as u64);
+
+    let mut regions = vec![
+        MemRegionSpec {
+            kind: RegionKind::StackFrame,
+            base_node: frame_base,
+            len_node: frame_len,
+            default_class: RegionDefault::PubUnknown,
+            is_sink: false,
+            is_dma: false,
+        },
+        MemRegionSpec {
+            kind: RegionKind::StackRetAddr {
+                ret_node: ret_addr_node,
+            },
+            base_node: ret_slot_base,
+            len_node: ret_slot_len,
+            default_class: RegionDefault::Secret,
+            is_sink: false,
+            is_dma: false,
+        },
+        MemRegionSpec {
+            kind: RegionKind::ImageRdata,
+            base_node: rdata_base,
+            len_node: rdata_len,
+            default_class: RegionDefault::Secret,
+            is_sink: false,
+            is_dma: false,
+        },
+    ];
+
+    let mut pv_role_ridx: Option<u8> = None;
+    for g in vault_globals {
+        let b = dag.const_u64(g.base);
+        let l = dag.const_u64(g.len);
+        let is_role = g.name == "POD_VAULT_SCRUB_ROLE";
+        if is_role {
+            pv_role_ridx = Some(regions.len() as u8);
+        }
+        regions.push(MemRegionSpec {
+            kind: if is_role {
+                RegionKind::StackArgRo
+            } else {
+                RegionKind::BufferRw
+            },
+            base_node: b,
+            len_node: l,
+            default_class: RegionDefault::PubUnknown,
+            is_sink: if is_role { false } else { g.is_sink },
+            is_dma: if is_role { false } else { g.is_dma },
+        });
+    }
+
+    // Fixed VMAs mapped on Vault Core `2p + 1` (NO `MMIO_NOTIFY_BASE`, NO `MMIO_ISR_BASE`,
+    // NO `CORE0_CTRL_WRITE_BASE`).
+    let lapic_b = dag.const_u64(MMIO_LAPIC_BASE);
+    let lapic_l = dag.const_u64(MMIO_LAPIC_LEN);
+    regions.push(MemRegionSpec {
+        kind: RegionKind::BufferRw,
+        base_node: lapic_b,
+        len_node: lapic_l,
+        default_class: RegionDefault::PubUnknown,
+        is_sink: false,
+        is_dma: true,
+    });
+    let seed_b = dag.const_u64(BOOT_SEED_BASE);
+    let seed_l = dag.const_u64(BOOT_SEED_LEN);
+    regions.push(MemRegionSpec {
+        kind: RegionKind::StackArgRo,
+        base_node: seed_b,
+        len_node: seed_l,
+        default_class: RegionDefault::PubUnknown,
+        is_sink: false,
+        is_dma: false,
+    });
+    let ctrl_r_b = dag.const_u64(CORE0_CTRL_READ_BASE);
+    let ctrl_r_l = dag.const_u64(CORE0_CTRL_READ_LEN);
+    regions.push(MemRegionSpec {
+        kind: RegionKind::StackArgRo,
+        base_node: ctrl_r_b,
+        len_node: ctrl_r_l,
+        default_class: RegionDefault::PubUnknown,
+        is_sink: false,
+        is_dma: true,
+    });
+
+    for (base, len, kind, is_dma) in [
+        (
+            BUDDY_TX_PUB_BASE,
+            BUDDY_TX_PUB_LEN,
+            RegionKind::BufferRw,
+            false,
+        ),
+        (
+            BUDDY_TX_SEC_BASE,
+            BUDDY_TX_SEC_LEN,
+            RegionKind::BufferRw,
+            false,
+        ),
+        (
+            BUDDY_TX_CT_BASE,
+            BUDDY_TX_CT_LEN,
+            RegionKind::BufferRw,
+            false,
+        ),
+        (
+            BUDDY_RX_PUB_BASE,
+            BUDDY_RX_PUB_LEN,
+            RegionKind::StackArgRo,
+            true,
+        ),
+        (
+            BUDDY_RX_SEC_BASE,
+            BUDDY_RX_SEC_LEN,
+            RegionKind::StackArgRo,
+            false,
+        ),
+        (
+            BUDDY_RX_CT_BASE,
+            BUDDY_RX_CT_LEN,
+            RegionKind::StackArgRo,
+            true,
+        ),
+    ] {
+        let bn = dag.const_u64(base);
+        let ln = dag.const_u64(len);
+        regions.push(MemRegionSpec {
+            kind,
+            base_node: bn,
+            len_node: ln,
+            default_class: RegionDefault::PubUnknown,
+            is_sink: false,
+            is_dma,
+        });
+    }
+
+    // `content: &Content<'static>` (`RCX`), with concrete `(ptr, len, count)` overrides.
+    let content_ridx = regions.len() as u8;
+    let content_b = dag.const_u64(placement.content_base);
+    let content_l = dag.const_u64(CONTENT_REF_LEN);
+    regions.push(MemRegionSpec {
+        kind: RegionKind::StackArgRo,
+        base_node: content_b,
+        len_node: content_l,
+        default_class: RegionDefault::PubUnknown,
+        is_sink: false,
+        is_dma: false,
+    });
+
+    // `StackCallerHome`: 32-byte Win64 caller shadow space `[stack_top .. stack_top + 32)`.
+    let caller_home_b = dag.const_u64(placement.stack_top);
+    let caller_home_l = dag.const_u64(32);
+    regions.push(MemRegionSpec {
+        kind: RegionKind::BufferRw,
+        base_node: caller_home_b,
+        len_node: caller_home_l,
+        default_class: RegionDefault::PubUnknown,
+        is_sink: false,
+        is_dma: false,
+    });
+
+    let _rsp_plus_8 = dag.addr_offset(ret_slot_base, 8);
+    let _stack_top_c = dag.const_u64(placement.stack_top);
+
+    // Entry registers: `RCX = content`, `RSP = stack_top - 8`, all others unconstrained.
+    let mut regs = [AbsByte::Secret; 128];
+    write_reg_local(
+        &mut regs,
+        REG_RCX,
+        Width::W64,
+        true,
+        abs_word_const(placement.content_base),
+    );
+    write_reg_local(
+        &mut regs,
+        REG_RSP,
+        Width::W64,
+        true,
+        abs_word_const(placement.stack_top - 8),
+    );
+
+    let entry_core = SymCoreState {
+        regs,
+        flags: SymFlags {
+            cf: AbsFlag::Secret,
+            pf: AbsFlag::Secret,
+            af: AbsFlag::Secret,
+            zf: AbsFlag::Secret,
+            sf: AbsFlag::Secret,
+            of: AbsFlag::Secret,
+            df: AbsFlag::Const(false),
+            if_flag: AbsFlag::Const(false),
+        },
+        rip: vault_rip,
+    };
+
+    let content_blob_off = (content_blob_vma - pe.rdata_base) as usize;
+    let content_count: u64 = if content_blob_off + 12 <= pe.rdata.len() {
+        u32::from_le_bytes([
+            pe.rdata[content_blob_off + 8],
+            pe.rdata[content_blob_off + 9],
+            pe.rdata[content_blob_off + 10],
+            pe.rdata[content_blob_off + 11],
+        ]) as u64
+    } else {
+        0
+    };
+    let mut entry_overrides = Vec::with_capacity(32);
+    if let Some(ridx) = pv_role_ridx {
+        for (k, &bv) in 2u64.to_le_bytes().iter().enumerate() {
+            entry_overrides.push(TrackedMemByte {
+                region_idx: ridx,
+                off: k as u32,
+                val: AbsByte::Const(bv),
+            });
+        }
+    }
+    for k in 0u8..8u8 {
+        entry_overrides.push(TrackedMemByte {
+            region_idx: content_ridx,
+            off: k as u32,
+            val: AbsByte::Const(((content_blob_vma >> (8 * (k as usize))) & 0xff) as u8),
+        });
+    }
+    for k in 0u8..8u8 {
+        entry_overrides.push(TrackedMemByte {
+            region_idx: content_ridx,
+            off: 8 + (k as u32),
+            val: AbsByte::Const(((content_blob_len >> (8 * (k as usize))) & 0xff) as u8),
+        });
+    }
+    for k in 0u8..8u8 {
+        entry_overrides.push(TrackedMemByte {
+            region_idx: content_ridx,
+            off: 16 + (k as u32),
+            val: AbsByte::Const(((content_count >> (8 * (k as usize))) & 0xff) as u8),
+        });
+    }
+
+    let layout = OwnedSteadyStateLayout {
+        stack_top: placement.stack_top,
+        run_network_rip: vault_rip,
+        isr_entry_rip,
+        sentinel_rip,
+        num_func_vars: dag.num_vars,
+        func_nodes: dag.nodes,
+        preconditions: Vec::new(),
+        regions,
+        region_invs: Vec::new(),
+        entry_core,
+        entry_overrides,
+    };
     Ok((layout, ret_addr_node))
 }
 
