@@ -5,6 +5,7 @@ pub(super) const ARENA_BASE: u64 = 0x4000_0000;
 pub(super) const SENTINEL_RIP: u64 = 0xDEAD_0000;
 
 mod concrete;
+mod isa_formal_corners;
 mod safety_cfi;
 mod secrecy;
 mod symbolic;
