@@ -15,7 +15,7 @@ use vstd::prelude::*;
 use crate::aead::{
     spec_aes128_ctr_stream_byte, spec_aes128_expand_key, spec_chacha20_stream_byte,
     spec_ghash_update_padded, spec_poly1305_blocks, spec_poly1305_eval5, spec_poly1305_p,
-    spec_read_u64_be,
+    spec_poly1305_r_from_sched, spec_poly1305_r4_sched_wf, spec_read_u64_be,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -1307,6 +1307,257 @@ core::arch::global_asm!(
     "pop rbp",
     "pop rbx",
     "ret",
+    // =========================================================================
+    // 6. uws_poly1305_blocks_avx2(
+    //        h: *mut u64, r_sched: *const u8, data: *const u8, data_len: usize,
+    //    )
+    //    MS x64 ABI: rcx=h, rdx=r_sched (288 B), r8=data, r9=data_len
+    //    Zero-secret-spill 4-way AVX2 Poly1305 over floor(data_len/64)*64 B
+    //    with hibi = 0x0100_0000 (2^128 per 16 B block).
+    //    Stack frame: push rsi (8 B) + sub rsp, 160 -> [rsp+0..160] saves ONLY
+    //    Win64 non-volatile xmm6..xmm15; zero secret bytes ever touch the stack.
+    // =========================================================================
+    ".macro UWS_POLY1305_AVX2_UNPACK_ADD d0, d1, d2, d3, d4",
+    "vmovdqu ymm10, ymmword ptr [r8 + 0]",
+    "vmovdqu ymm11, ymmword ptr [r8 + 32]",
+    "vpunpcklqdq ymm12, ymm10, ymm11",
+    "vpunpckhqdq ymm13, ymm10, ymm11",
+    "vpermq ymm10, ymm12, 0xd8",
+    "vpermq ymm11, ymm13, 0xd8",
+    "vpand ymm12, ymm10, ymm14",
+    "vpaddq \\d0, \\d0, ymm12",
+    "vpsrlq ymm12, ymm10, 26",
+    "vpand ymm12, ymm12, ymm14",
+    "vpaddq \\d1, \\d1, ymm12",
+    "vpsrlq ymm12, ymm10, 52",
+    "vpsllq ymm13, ymm11, 12",
+    "vpor ymm12, ymm12, ymm13",
+    "vpand ymm12, ymm12, ymm14",
+    "vpaddq \\d2, \\d2, ymm12",
+    "vpsrlq ymm12, ymm11, 14",
+    "vpand ymm12, ymm12, ymm14",
+    "vpaddq \\d3, \\d3, ymm12",
+    "vpsrlq ymm12, ymm11, 40",
+    "vpor ymm12, ymm12, ymm15",
+    "vpaddq \\d4, \\d4, ymm12",
+    ".endm",
+    ".macro UWS_POLY1305_AVX2_MUL5 load_op, ptr_type",
+    "\\load_op ymm10, \\ptr_type ptr [rdx + 0]",
+    "vpmuludq ymm5, ymm0, ymm10",
+    "vpmuludq ymm6, ymm1, ymm10",
+    "vpmuludq ymm7, ymm2, ymm10",
+    "vpmuludq ymm8, ymm3, ymm10",
+    "vpmuludq ymm9, ymm4, ymm10",
+    "\\load_op ymm10, \\ptr_type ptr [rdx + 32]",
+    "\\load_op ymm11, \\ptr_type ptr [rdx + 160]",
+    "vpmuludq ymm12, ymm4, ymm11",
+    "vpaddq ymm5, ymm5, ymm12",
+    "vpmuludq ymm12, ymm0, ymm10",
+    "vpaddq ymm6, ymm6, ymm12",
+    "vpmuludq ymm12, ymm1, ymm10",
+    "vpaddq ymm7, ymm7, ymm12",
+    "vpmuludq ymm12, ymm2, ymm10",
+    "vpaddq ymm8, ymm8, ymm12",
+    "vpmuludq ymm12, ymm3, ymm10",
+    "vpaddq ymm9, ymm9, ymm12",
+    "\\load_op ymm10, \\ptr_type ptr [rdx + 64]",
+    "\\load_op ymm11, \\ptr_type ptr [rdx + 192]",
+    "vpmuludq ymm12, ymm3, ymm11",
+    "vpaddq ymm5, ymm5, ymm12",
+    "vpmuludq ymm12, ymm4, ymm11",
+    "vpaddq ymm6, ymm6, ymm12",
+    "vpmuludq ymm12, ymm0, ymm10",
+    "vpaddq ymm7, ymm7, ymm12",
+    "vpmuludq ymm12, ymm1, ymm10",
+    "vpaddq ymm8, ymm8, ymm12",
+    "vpmuludq ymm12, ymm2, ymm10",
+    "vpaddq ymm9, ymm9, ymm12",
+    "\\load_op ymm10, \\ptr_type ptr [rdx + 96]",
+    "\\load_op ymm11, \\ptr_type ptr [rdx + 224]",
+    "vpmuludq ymm12, ymm2, ymm11",
+    "vpaddq ymm5, ymm5, ymm12",
+    "vpmuludq ymm12, ymm3, ymm11",
+    "vpaddq ymm6, ymm6, ymm12",
+    "vpmuludq ymm12, ymm4, ymm11",
+    "vpaddq ymm7, ymm7, ymm12",
+    "vpmuludq ymm12, ymm0, ymm10",
+    "vpaddq ymm8, ymm8, ymm12",
+    "vpmuludq ymm12, ymm1, ymm10",
+    "vpaddq ymm9, ymm9, ymm12",
+    "\\load_op ymm10, \\ptr_type ptr [rdx + 128]",
+    "\\load_op ymm11, \\ptr_type ptr [rdx + 256]",
+    "vpmuludq ymm12, ymm1, ymm11",
+    "vpaddq ymm5, ymm5, ymm12",
+    "vpmuludq ymm12, ymm2, ymm11",
+    "vpaddq ymm6, ymm6, ymm12",
+    "vpmuludq ymm12, ymm3, ymm11",
+    "vpaddq ymm7, ymm7, ymm12",
+    "vpmuludq ymm12, ymm4, ymm11",
+    "vpaddq ymm8, ymm8, ymm12",
+    "vpmuludq ymm12, ymm0, ymm10",
+    "vpaddq ymm9, ymm9, ymm12",
+    ".endm",
+    ".macro UWS_POLY1305_AVX2_HSUM dst_gpr, src_ymm, src_xmm",
+    "vextracti128 xmm0, \\src_ymm, 1",
+    "vpaddq xmm0, \\src_xmm, xmm0",
+    "vpshufd xmm1, xmm0, 0x4e",
+    "vpaddq xmm0, xmm0, xmm1",
+    "vmovq \\dst_gpr, xmm0",
+    ".endm",
+    ".text",
+    ".p2align 4",
+    ".global uws_poly1305_blocks_avx2",
+    "uws_poly1305_blocks_avx2:",
+    "push rsi",
+    "sub rsp, 160",
+    "vmovdqu xmmword ptr [rsp + 0], xmm6",
+    "vmovdqu xmmword ptr [rsp + 16], xmm7",
+    "vmovdqu xmmword ptr [rsp + 32], xmm8",
+    "vmovdqu xmmword ptr [rsp + 48], xmm9",
+    "vmovdqu xmmword ptr [rsp + 64], xmm10",
+    "vmovdqu xmmword ptr [rsp + 80], xmm11",
+    "vmovdqu xmmword ptr [rsp + 96], xmm12",
+    "vmovdqu xmmword ptr [rsp + 112], xmm13",
+    "vmovdqu xmmword ptr [rsp + 128], xmm14",
+    "vmovdqu xmmword ptr [rsp + 144], xmm15",
+    "cmp r9, 64",
+    "jb .Lpoly_avx2_done",
+    // Constants: ymm14 = [0x03ff_ffff; 4], ymm15 = [0x0100_0000; 4].
+    "mov eax, 0x03ffffff",
+    "vmovd xmm14, eax",
+    "vpbroadcastq ymm14, xmm14",
+    "mov eax, 0x01000000",
+    "vmovd xmm15, eax",
+    "vpbroadcastq ymm15, xmm15",
+    // Prime: load h[0..5] into lane 0 (zeroing lanes 1..3), add first 64 B.
+    "vmovq xmm0, qword ptr [rcx + 0]",
+    "vmovq xmm1, qword ptr [rcx + 8]",
+    "vmovq xmm2, qword ptr [rcx + 16]",
+    "vmovq xmm3, qword ptr [rcx + 24]",
+    "vmovq xmm4, qword ptr [rcx + 32]",
+    "UWS_POLY1305_AVX2_UNPACK_ADD ymm0, ymm1, ymm2, ymm3, ymm4",
+    "add r8, 64",
+    "sub r9, 64",
+    "cmp r9, 64",
+    "jb .Lpoly_avx2_final",
+    // Steady-state 4-way loop (r9 >= 64): multiply by r^4, add next 64 B, lazy carry.
+    ".Lpoly_avx2_loop:",
+    "UWS_POLY1305_AVX2_MUL5 vpbroadcastq, qword",
+    "UWS_POLY1305_AVX2_UNPACK_ADD ymm5, ymm6, ymm7, ymm8, ymm9",
+    "vpsrlq ymm10, ymm5, 26",
+    "vpand ymm0, ymm5, ymm14",
+    "vpaddq ymm6, ymm6, ymm10",
+    "vpsrlq ymm10, ymm6, 26",
+    "vpand ymm1, ymm6, ymm14",
+    "vpaddq ymm7, ymm7, ymm10",
+    "vpsrlq ymm10, ymm7, 26",
+    "vpand ymm2, ymm7, ymm14",
+    "vpaddq ymm8, ymm8, ymm10",
+    "vpsrlq ymm10, ymm8, 26",
+    "vpand ymm3, ymm8, ymm14",
+    "vpaddq ymm9, ymm9, ymm10",
+    "vpsrlq ymm10, ymm9, 26",
+    "vpand ymm4, ymm9, ymm14",
+    "vpsllq ymm11, ymm10, 2",
+    "vpaddq ymm10, ymm10, ymm11",
+    "vpaddq ymm0, ymm0, ymm10",
+    "vpsrlq ymm10, ymm0, 26",
+    "vpand ymm0, ymm0, ymm14",
+    "vpaddq ymm1, ymm1, ymm10",
+    "add r8, 64",
+    "sub r9, 64",
+    "cmp r9, 64",
+    "jae .Lpoly_avx2_loop",
+    // Final 4-lane heterogeneous fold: [r^4, r^3, r^2, r^1] + horizontal sum + canonical carry.
+    ".Lpoly_avx2_final:",
+    "UWS_POLY1305_AVX2_MUL5 vmovdqu, ymmword",
+    "UWS_POLY1305_AVX2_HSUM r8, ymm5, xmm5",
+    "UWS_POLY1305_AVX2_HSUM r9, ymm6, xmm6",
+    "UWS_POLY1305_AVX2_HSUM r10, ymm7, xmm7",
+    "UWS_POLY1305_AVX2_HSUM r11, ymm8, xmm8",
+    "UWS_POLY1305_AVX2_HSUM rsi, ymm9, xmm9",
+    // Canonical scalar GPR carry chain: 4 -> 0..4 -> 0..4 -> 0 (all 5 outputs < 2^26).
+    "mov edx, 0x03ffffff",
+    "mov rax, rsi",
+    "shr rax, 26",
+    "and rsi, rdx",
+    "lea rax, [rax + rax*4]",
+    "add r8, rax",
+    "mov rax, r8",
+    "shr rax, 26",
+    "and r8, rdx",
+    "add r9, rax",
+    "mov rax, r9",
+    "shr rax, 26",
+    "and r9, rdx",
+    "add r10, rax",
+    "mov rax, r10",
+    "shr rax, 26",
+    "and r10, rdx",
+    "add r11, rax",
+    "mov rax, r11",
+    "shr rax, 26",
+    "and r11, rdx",
+    "add rsi, rax",
+    "mov rax, rsi",
+    "shr rax, 26",
+    "and rsi, rdx",
+    "lea rax, [rax + rax*4]",
+    "add r8, rax",
+    "mov rax, r8",
+    "shr rax, 26",
+    "and r8, rdx",
+    "add r9, rax",
+    "mov rax, r9",
+    "shr rax, 26",
+    "and r9, rdx",
+    "add r10, rax",
+    "mov rax, r10",
+    "shr rax, 26",
+    "and r10, rdx",
+    "add r11, rax",
+    "mov rax, r11",
+    "shr rax, 26",
+    "and r11, rdx",
+    "add rsi, rax",
+    "mov rax, rsi",
+    "shr rax, 26",
+    "and rsi, rdx",
+    "lea rax, [rax + rax*4]",
+    "add r8, rax",
+    "mov qword ptr [rcx + 0], r8",
+    "mov qword ptr [rcx + 8], r9",
+    "mov qword ptr [rcx + 16], r10",
+    "mov qword ptr [rcx + 24], r11",
+    "mov qword ptr [rcx + 32], rsi",
+    ".Lpoly_avx2_done:",
+    "vmovdqu xmm6, xmmword ptr [rsp + 0]",
+    "vmovdqu xmm7, xmmword ptr [rsp + 16]",
+    "vmovdqu xmm8, xmmword ptr [rsp + 32]",
+    "vmovdqu xmm9, xmmword ptr [rsp + 48]",
+    "vmovdqu xmm10, xmmword ptr [rsp + 64]",
+    "vmovdqu xmm11, xmmword ptr [rsp + 80]",
+    "vmovdqu xmm12, xmmword ptr [rsp + 96]",
+    "vmovdqu xmm13, xmmword ptr [rsp + 112]",
+    "vmovdqu xmm14, xmmword ptr [rsp + 128]",
+    "vmovdqu xmm15, xmmword ptr [rsp + 144]",
+    "vpxor xmm0, xmm0, xmm0",
+    "vpxor xmm1, xmm1, xmm1",
+    "vpxor xmm2, xmm2, xmm2",
+    "vpxor xmm3, xmm3, xmm3",
+    "vpxor xmm4, xmm4, xmm4",
+    "vpxor xmm5, xmm5, xmm5",
+    "vzeroupper",
+    "xor eax, eax",
+    "xor ecx, ecx",
+    "xor edx, edx",
+    "xor r8d, r8d",
+    "xor r9d, r9d",
+    "xor r10d, r10d",
+    "xor r11d, r11d",
+    "add rsp, 160",
+    "pop rsi",
+    "ret",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -1345,6 +1596,7 @@ unsafe extern "win64" {
         len: usize,
         hibi: u64,
     );
+    fn uws_poly1305_blocks_avx2(h: *mut u64, r_sched: *const u8, data: *const u8, data_len: usize);
 }
 
 verus! {
@@ -1652,6 +1904,93 @@ pub fn poly1305_blocks_fast_x86(
         sh[4] %= 0x0400_0000u64;
         sh[0] += c4b * 5;
         *h = sh;
+    }
+}
+
+/// Hardware 4-way `AVX2` Poly1305 bulk block kernel over `floor(data.len() / 64) * 64` bytes
+/// with `hibi = 0x0100_0000` (`2^128` per 16-byte block) and zero secret stack spills.
+///
+/// Output limbs are strictly `< 2^26` (`0x0400_0000`) and mathematically congruent
+/// modulo `2^130 - 5` to `spec_poly1305_blocks(old(h), r, data[..bulk_len], 0x0100_0000)`.
+#[verifier::external_body]
+#[inline(always)]
+pub fn poly1305_blocks_avx2(
+    h: &mut [u64; 5],
+    r_sched: &[u8; 288],
+    data: &[u8],
+)
+    requires
+        old(h)@[0] < 0x0400_0000u64,
+        old(h)@[1] < 0x0400_0000u64,
+        old(h)@[2] < 0x0400_0000u64,
+        old(h)@[3] < 0x0400_0000u64,
+        old(h)@[4] < 0x0400_0000u64,
+        spec_poly1305_r4_sched_wf(r_sched@),
+    ensures
+        final(h)@[0] < 0x0400_0000u64,
+        final(h)@[1] < 0x0400_0000u64,
+        final(h)@[2] < 0x0400_0000u64,
+        final(h)@[3] < 0x0400_0000u64,
+        final(h)@[4] < 0x0400_0000u64,
+        ({
+            let bulk_len = (data@.len() / 64) * 64;
+            let spec_h = spec_poly1305_blocks(
+                old(h)@,
+                spec_poly1305_r_from_sched(r_sched@),
+                data@.subrange(0, bulk_len as int),
+                0x0100_0000u64,
+            );
+            spec_poly1305_eval5(
+                final(h)@[0] as int,
+                final(h)@[1] as int,
+                final(h)@[2] as int,
+                final(h)@[3] as int,
+                final(h)@[4] as int,
+            ) % (spec_poly1305_p() as int)
+                == spec_poly1305_eval5(
+                    spec_h[0] as int,
+                    spec_h[1] as int,
+                    spec_h[2] as int,
+                    spec_h[3] as int,
+                    spec_h[4] as int,
+                ) % (spec_poly1305_p() as int)
+        }),
+{
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: `h` is 5 x `u64` (40 B), `r_sched` is 288 B, `data` is `data.len()` B,
+        // non-aliasing by Rust borrows. Caller gates dispatch on `AVX2`.
+        unsafe {
+            uws_poly1305_blocks_avx2(
+                h.as_mut_ptr(),
+                r_sched.as_ptr(),
+                data.as_ptr(),
+                data.len(),
+            );
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let bulk_len = (data.len() / 64) * 64;
+        if bulk_len >= 64 {
+            let mut r = [0u64; 5];
+            let mut i = 0usize;
+            while i < 5 {
+                let off = i * 32 + 24;
+                r[i] = u64::from_le_bytes([
+                    r_sched[off],
+                    r_sched[off + 1],
+                    r_sched[off + 2],
+                    r_sched[off + 3],
+                    r_sched[off + 4],
+                    r_sched[off + 5],
+                    r_sched[off + 6],
+                    r_sched[off + 7],
+                ]);
+                i += 1;
+            }
+            poly1305_blocks_fast_x86(h, &r, &data[..bulk_len], 0x0100_0000u64);
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 //! Verus-verified post-link `x86_64` machine-code functional equivalence proofs
-//! for `uws`'s 12 Tier-3 `global_asm!` crypto kernels directly over `uws-x86-ct`.
+//! for `uws`'s 13 Tier-3 `global_asm!` crypto kernels directly over `uws-x86-ct`.
 
 #[cfg(verus_only)]
 pub mod aes_ctr;
@@ -39,6 +39,10 @@ pub mod p384_math;
 pub mod p384_mont;
 #[cfg(verus_only)]
 pub mod poly1305;
+#[cfg(verus_only)]
+pub mod poly1305_avx2;
+#[cfg(verus_only)]
+pub mod poly1305_avx2_math;
 #[cfg(verus_only)]
 pub mod poly1305_math;
 #[cfg(verus_only)]

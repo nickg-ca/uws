@@ -7828,9 +7828,9 @@ fn verify_proved_asm_kernels_in_pe(
 /// matches the linked `BOOTX64.EFI` `.text` bytes byte-for-byte with zero relocations.
 pub fn verify_proved_asm_kernels_match_efi(efi_path: &Path, map_path: &Path) -> Result<usize> {
     let kernels = uws_asm_equiv::kernel_bytes::ALL_PROVED_KERNELS;
-    if kernels.len() != 13 {
+    if kernels.len() != 14 {
         return Err(format!(
-            "expected 13 Tier-3 proved asm kernels in ALL_PROVED_KERNELS, found {}",
+            "expected 14 Tier-3 proved asm kernels in ALL_PROVED_KERNELS, found {}",
             kernels.len()
         ));
     }
@@ -8161,7 +8161,7 @@ mod tests {
         let efi_path = target_dir().join("x86_64-unknown-uefi/release/uws-kernel.efi");
         let map_path = build_dir().join("uws-kernel.map");
         let total = verify_proved_asm_kernels_match_efi(&efi_path, &map_path)
-            .expect("12/12 proved Tier-3 asm kernels must match uws-kernel.efi byte-for-byte");
+            .expect("14/14 proved Tier-3 asm kernels must match uws-kernel.efi byte-for-byte");
         assert!(total > 10_000);
 
         // Negative tamper check: flipping 1 byte of a proved kernel in .text must fail closed.

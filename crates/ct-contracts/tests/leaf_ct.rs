@@ -455,8 +455,8 @@ fn neg_reloc_overlap_rejected_and_relocated_base_passes() {
 fn test_collect_all_m1_specs_resolve() {
     let (pe, symbols) = load_built_kernel();
     let specs = collect_all_leaf_ct_specs(&pe, &symbols, TEST_SENTINEL_RIP)
-        .expect("all 90 M1 entry specs should resolve in built kernel");
-    assert_eq!(specs.len(), 90);
+        .expect("all 92 M1 entry specs should resolve in built kernel");
+    assert_eq!(specs.len(), 92);
 }
 
 #[test]
@@ -465,7 +465,7 @@ fn test_m1_certs_on_built_efi() {
         let (pe, symbols) = load_built_kernel();
         let count = verify_all_leaf_ct_certificates(&pe, &symbols, TEST_SENTINEL_RIP, true)
             .expect("all M1 certificates should pass");
-        assert_eq!(count, 90);
+        assert_eq!(count, 92);
     });
 }
 

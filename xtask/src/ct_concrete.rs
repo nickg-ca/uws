@@ -570,6 +570,23 @@ pub(crate) fn verify_bootx64_machine_code_ct(
     }
 
     {
+        let vma = symbols
+            .iter()
+            .find(|(_, name)| name == "uws_poly1305_blocks_avx2")
+            .map(|(addr, _)| *addr)
+            .ok_or("symbol `uws_poly1305_blocks_avx2` not found in map")?;
+        h.reset(vma);
+        let acc = h.alloc_rw(40);
+        let r_sched = h.alloc_ro(288);
+        let data = h.alloc_ro(192);
+        h.set_reg_pub(1, acc);
+        h.set_reg_pub(2, r_sched);
+        h.set_reg_pub(8, data);
+        h.set_reg_pub(9, 192);
+        h.verify("uws_poly1305_blocks_avx2", 100_000, &[])?;
+    }
+
+    {
         let vma = find_tls_symbol(&symbols, "aead", "poly1305_finalize")?;
         h.reset(vma);
         let sret = h.alloc_rw(16);

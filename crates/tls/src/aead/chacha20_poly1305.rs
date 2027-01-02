@@ -111,8 +111,643 @@ pub fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize)
 }
 
 pub use crate::primitives::observe_zeroized_u32_16;
-use crate::primitives::{SIMD_CAP_AVX2, SIMD_CAP_BMI2_ADX, tls_simd_caps};
-use crate::simd_aead::{chacha20_xor_avx2, poly1305_blocks_fast_x86};
+use crate::primitives::{SIMD_CAP_AVX2, SIMD_CAP_BMI2_ADX, SIMD_CAP_PROBED, tls_simd_caps};
+use crate::simd_aead::{chacha20_xor_avx2, poly1305_blocks_avx2, poly1305_blocks_fast_x86};
+
+/// CPU-safe gate for `uws_poly1305_blocks_fast_x86` (baseline x86_64 `mul`/`add`/`adc`/`shrd`,
+/// zero BMI2/ADX instructions; `caps == 0` stays on pure-Rust scalar `poly1305_blocks`).
+#[inline(always)]
+fn has_poly1305_fast_x86() -> bool {
+    (tls_simd_caps() & (SIMD_CAP_PROBED | SIMD_CAP_BMI2_ADX | SIMD_CAP_AVX2)) != 0
+}
+
+pub open spec fn spec_u64_le_byte(v: u64, idx: int) -> u8 {
+    if idx == 0 {
+        (v & 0xffu64) as u8
+    } else if idx == 1 {
+        ((v >> 8u64) & 0xffu64) as u8
+    } else if idx == 2 {
+        ((v >> 16u64) & 0xffu64) as u8
+    } else if idx == 3 {
+        ((v >> 24u64) & 0xffu64) as u8
+    } else if idx == 4 {
+        ((v >> 32u64) & 0xffu64) as u8
+    } else if idx == 5 {
+        ((v >> 40u64) & 0xffu64) as u8
+    } else if idx == 6 {
+        ((v >> 48u64) & 0xffu64) as u8
+    } else {
+        ((v >> 56u64) & 0xffu64) as u8
+    }
+}
+
+#[verifier::opaque]
+pub open spec fn spec_read_u64_le(b: Seq<u8>, off: int) -> u64 {
+    (b[off] as u64)
+        | ((b[off + 1] as u64) << 8u64)
+        | ((b[off + 2] as u64) << 16u64)
+        | ((b[off + 3] as u64) << 24u64)
+        | ((b[off + 4] as u64) << 32u64)
+        | ((b[off + 5] as u64) << 40u64)
+        | ((b[off + 6] as u64) << 48u64)
+        | ((b[off + 7] as u64) << 56u64)
+}
+
+proof fn lemma_read_write_u64_le_bv(v: u64)
+    ensures
+        ((spec_u64_le_byte(v, 0) as u64)
+            | ((spec_u64_le_byte(v, 1) as u64) << 8u64)
+            | ((spec_u64_le_byte(v, 2) as u64) << 16u64)
+            | ((spec_u64_le_byte(v, 3) as u64) << 24u64)
+            | ((spec_u64_le_byte(v, 4) as u64) << 32u64)
+            | ((spec_u64_le_byte(v, 5) as u64) << 40u64)
+            | ((spec_u64_le_byte(v, 6) as u64) << 48u64)
+            | ((spec_u64_le_byte(v, 7) as u64) << 56u64)) == v,
+{
+    let b0 = (v & 0xffu64) as u8;
+    let b1 = ((v >> 8u64) & 0xffu64) as u8;
+    let b2 = ((v >> 16u64) & 0xffu64) as u8;
+    let b3 = ((v >> 24u64) & 0xffu64) as u8;
+    let b4 = ((v >> 32u64) & 0xffu64) as u8;
+    let b5 = ((v >> 40u64) & 0xffu64) as u8;
+    let b6 = ((v >> 48u64) & 0xffu64) as u8;
+    let b7 = ((v >> 56u64) & 0xffu64) as u8;
+    assert(
+        ((b0 as u64)
+            | ((b1 as u64) << 8u64)
+            | ((b2 as u64) << 16u64)
+            | ((b3 as u64) << 24u64)
+            | ((b4 as u64) << 32u64)
+            | ((b5 as u64) << 40u64)
+            | ((b6 as u64) << 48u64)
+            | ((b7 as u64) << 56u64)) == v
+    ) by (bit_vector)
+        requires
+            b0 == (v & 0xffu64) as u8,
+            b1 == ((v >> 8u64) & 0xffu64) as u8,
+            b2 == ((v >> 16u64) & 0xffu64) as u8,
+            b3 == ((v >> 24u64) & 0xffu64) as u8,
+            b4 == ((v >> 32u64) & 0xffu64) as u8,
+            b5 == ((v >> 40u64) & 0xffu64) as u8,
+            b6 == ((v >> 48u64) & 0xffu64) as u8,
+            b7 == ((v >> 56u64) & 0xffu64) as u8;
+}
+
+#[inline(always)]
+pub fn write_u64_le(b: &mut [u8], off: usize, v: u64)
+    requires
+        off + 8 <= old(b)@.len(),
+    ensures
+        final(b)@.len() == old(b)@.len(),
+        spec_read_u64_le(final(b)@, off as int) == v,
+        forall|k: int| 0 <= k < 8 ==> final(b)@[(off as int) + k] == spec_u64_le_byte(v, k),
+        forall|k: int|
+            0 <= k < final(b)@.len() && (k < off || k >= off + 8)
+                ==> final(b)@[k] == old(b)@[k],
+        forall|other: int|
+            0 <= other && other + 8 <= final(b)@.len() && (other + 8 <= off || off + 8 <= other)
+                ==> #[trigger] spec_read_u64_le(final(b)@, other) == spec_read_u64_le(old(b)@, other),
+{
+    b[off] = (v & 0xff) as u8;
+    b[off + 1] = ((v >> 8) & 0xff) as u8;
+    b[off + 2] = ((v >> 16) & 0xff) as u8;
+    b[off + 3] = ((v >> 24) & 0xff) as u8;
+    b[off + 4] = ((v >> 32) & 0xff) as u8;
+    b[off + 5] = ((v >> 40) & 0xff) as u8;
+    b[off + 6] = ((v >> 48) & 0xff) as u8;
+    b[off + 7] = ((v >> 56) & 0xff) as u8;
+    proof {
+        assert(spec_read_u64_le(b@, off as int) == v) by {
+            reveal(spec_read_u64_le);
+            lemma_read_write_u64_le_bv(v);
+        };
+        assert forall|other: int|
+            0 <= other && other + 8 <= b@.len() && (other + 8 <= off || off + 8 <= other)
+            implies #[trigger] spec_read_u64_le(b@, other) == spec_read_u64_le(old(b)@, other)
+        by {
+            reveal(spec_read_u64_le);
+        };
+    }
+}
+
+/// Extract the base 5x26-bit key `r^1` from lane 3 (qword offset +24) of `r_sched`.
+pub open spec fn spec_poly1305_r_from_sched(r_sched: Seq<u8>) -> Seq<u64> {
+    seq![
+        spec_read_u64_le(r_sched, 24),
+        spec_read_u64_le(r_sched, 56),
+        spec_read_u64_le(r_sched, 88),
+        spec_read_u64_le(r_sched, 120),
+        spec_read_u64_le(r_sched, 152),
+    ]
+}
+
+/// Well-formedness of the unified 288-byte 4-way AVX2 Poly1305 key schedule:
+/// - `+0x000..0x0a0`: `R_vec[i] = [r4[i], r3[i], r2[i], r1[i]]` (`i in 0..5`), all `< 2^26`
+/// - `+0x0a0..0x120`: `S_vec[j] = [5*r4[j], 5*r3[j], 5*r2[j], 5*r1[j]]` (`j in 1..5`)
+/// - `eval5(r^k) == eval5(r^1)^k (mod 2^130 - 5)` for `k in {2, 3, 4}`.
+pub open spec fn spec_poly1305_r4_sched_wf(r_sched: Seq<u8>) -> bool {
+    let p = spec_poly1305_p() as int;
+    let r1_val = spec_poly1305_eval5(
+        spec_read_u64_le(r_sched, 24) as int,
+        spec_read_u64_le(r_sched, 56) as int,
+        spec_read_u64_le(r_sched, 88) as int,
+        spec_read_u64_le(r_sched, 120) as int,
+        spec_read_u64_le(r_sched, 152) as int,
+    );
+    let r2_val = spec_poly1305_eval5(
+        spec_read_u64_le(r_sched, 16) as int,
+        spec_read_u64_le(r_sched, 48) as int,
+        spec_read_u64_le(r_sched, 80) as int,
+        spec_read_u64_le(r_sched, 112) as int,
+        spec_read_u64_le(r_sched, 144) as int,
+    );
+    let r3_val = spec_poly1305_eval5(
+        spec_read_u64_le(r_sched, 8) as int,
+        spec_read_u64_le(r_sched, 40) as int,
+        spec_read_u64_le(r_sched, 72) as int,
+        spec_read_u64_le(r_sched, 104) as int,
+        spec_read_u64_le(r_sched, 136) as int,
+    );
+    let r4_val = spec_poly1305_eval5(
+        spec_read_u64_le(r_sched, 0) as int,
+        spec_read_u64_le(r_sched, 32) as int,
+        spec_read_u64_le(r_sched, 64) as int,
+        spec_read_u64_le(r_sched, 96) as int,
+        spec_read_u64_le(r_sched, 128) as int,
+    );
+    &&& r_sched.len() == 288
+    &&& (forall|i: int, q: int|
+        0 <= i < 5 && 0 <= q < 4
+            ==> #[trigger] spec_read_u64_le(r_sched, i * 32 + q * 8) < 0x0400_0000u64)
+    &&& (forall|j: int, q: int|
+        1 <= j < 5 && 0 <= q < 4
+            ==> #[trigger] spec_read_u64_le(r_sched, 160 + (j - 1) * 32 + q * 8)
+                == spec_read_u64_le(r_sched, j * 32 + q * 8) * 5u64)
+    &&& r2_val % p == (r1_val * r1_val) % p
+    &&& r3_val % p == (r1_val * r1_val * r1_val) % p
+    &&& r4_val % p == (r1_val * r1_val * r1_val * r1_val) % p
+}
+
+/// Canonical carry reduction `4 -> 0..4 -> 0..4 -> 0` for any five `< 2^60` sums:
+/// proves zero `u64` overflow, all five outputs strictly `< 2^26`, and exact congruence mod `2^130 - 5`.
+#[verifier::spinoff_prover]
+pub proof fn lemma_poly1305_carry_4_04_04_0(
+    d0: u64,
+    d1: u64,
+    d2: u64,
+    d3: u64,
+    d4: u64,
+)
+    requires
+        d0 < 0x1000_0000_0000_0000u64,
+        d1 < 0x1000_0000_0000_0000u64,
+        d2 < 0x1000_0000_0000_0000u64,
+        d3 < 0x1000_0000_0000_0000u64,
+        d4 < 0x1000_0000_0000_0000u64,
+    ensures
+        ({
+            let m = 0x03ff_ffffu64;
+            let c4_a = d4 >> 26u64;
+            let l4_a = d4 & m;
+            let t0_a = (d0 as int) + (c4_a as int) * 5;
+            let c0_a = t0_a / 0x0400_0000;
+            let l0_a = t0_a % 0x0400_0000;
+            let t1_a = (d1 as int) + c0_a;
+            let c1_a = t1_a / 0x0400_0000;
+            let l1_a = t1_a % 0x0400_0000;
+            let t2_a = (d2 as int) + c1_a;
+            let c2_a = t2_a / 0x0400_0000;
+            let l2_a = t2_a % 0x0400_0000;
+            let t3_a = (d3 as int) + c2_a;
+            let c3_a = t3_a / 0x0400_0000;
+            let l3_a = t3_a % 0x0400_0000;
+            let t4_a = (l4_a as int) + c3_a;
+
+            let c4_b = t4_a / 0x0400_0000;
+            let l4_b = t4_a % 0x0400_0000;
+            let t0_b = l0_a + c4_b * 5;
+            let c0_b = t0_b / 0x0400_0000;
+            let l0_b = t0_b % 0x0400_0000;
+            let t1_b = l1_a + c0_b;
+            let c1_b = t1_b / 0x0400_0000;
+            let l1_b = t1_b % 0x0400_0000;
+            let t2_b = l2_a + c1_b;
+            let c2_b = t2_b / 0x0400_0000;
+            let l2_b = t2_b % 0x0400_0000;
+            let t3_b = l3_a + c2_b;
+            let c3_b = t3_b / 0x0400_0000;
+            let l3_b = t3_b % 0x0400_0000;
+            let t4_b = l4_b + c3_b;
+
+            let c4_c = t4_b / 0x0400_0000;
+            let l4_c = t4_b % 0x0400_0000;
+            let l0_c = l0_b + c4_c * 5;
+
+            &&& t0_a < 0x2000_0000_0000_0000int
+            &&& t1_a < 0x2000_0000_0000_0000int
+            &&& t2_a < 0x2000_0000_0000_0000int
+            &&& t3_a < 0x2000_0000_0000_0000int
+            &&& t4_a < 0x0010_0000_0000int
+            &&& t0_b < 0x0400_2000int
+            &&& t1_b <= 0x0400_0000int
+            &&& t2_b <= 0x0400_0000int
+            &&& t3_b <= 0x0400_0000int
+            &&& t4_b <= 0x0400_0000int
+            &&& 0 <= l0_c && l0_c < 0x0400_0000int
+            &&& 0 <= l1_b && l1_b < 0x0400_0000int
+            &&& 0 <= l2_b && l2_b < 0x0400_0000int
+            &&& 0 <= l3_b && l3_b < 0x0400_0000int
+            &&& 0 <= l4_c && l4_c < 0x0400_0000int
+            &&& spec_poly1305_eval5(l0_c, l1_b, l2_b, l3_b, l4_c) % (spec_poly1305_p() as int)
+                == spec_poly1305_eval5(d0 as int, d1 as int, d2 as int, d3 as int, d4 as int)
+                    % (spec_poly1305_p() as int)
+        }),
+{
+    let b1 = 0x0400_0000int;
+    let p = spec_poly1305_p() as int;
+    let m = 0x03ff_ffffu64;
+    let c4_a = d4 >> 26u64;
+    let l4_a = d4 & m;
+    assert(c4_a == d4 / 0x0400_0000u64 && l4_a == d4 % 0x0400_0000u64) by (bit_vector)
+        requires c4_a == (d4 >> 26u64), l4_a == (d4 & 0x03ff_ffffu64);
+
+    let t0_a = (d0 as int) + (c4_a as int) * 5;
+    let c0_a = t0_a / b1;
+    let l0_a = t0_a % b1;
+    let t1_a = (d1 as int) + c0_a;
+    let c1_a = t1_a / b1;
+    let l1_a = t1_a % b1;
+    let t2_a = (d2 as int) + c1_a;
+    let c2_a = t2_a / b1;
+    let l2_a = t2_a % b1;
+    let t3_a = (d3 as int) + c2_a;
+    let c3_a = t3_a / b1;
+    let l3_a = t3_a % b1;
+    let t4_a = (l4_a as int) + c3_a;
+
+    let c4_b = t4_a / b1;
+    let l4_b = t4_a % b1;
+    let t0_b = l0_a + c4_b * 5;
+    let c0_b = t0_b / b1;
+    let l0_b = t0_b % b1;
+    let t1_b = l1_a + c0_b;
+    let c1_b = t1_b / b1;
+    let l1_b = t1_b % b1;
+    let t2_b = l2_a + c1_b;
+    let c2_b = t2_b / b1;
+    let l2_b = t2_b % b1;
+    let t3_b = l3_a + c2_b;
+    let c3_b = t3_b / b1;
+    let l3_b = t3_b % b1;
+    let t4_b = l4_b + c3_b;
+
+    let c4_c = t4_b / b1;
+    let l4_c = t4_b % b1;
+    let l0_c = l0_b + c4_c * 5;
+
+    lemma_mod_div_decomp_int(d4 as int, b1);
+    lemma_mod_div_decomp_int(t0_a, b1);
+    lemma_mod_div_decomp_int(t1_a, b1);
+    lemma_mod_div_decomp_int(t2_a, b1);
+    lemma_mod_div_decomp_int(t3_a, b1);
+    lemma_mod_div_decomp_int(t4_a, b1);
+    lemma_mod_div_decomp_int(t0_b, b1);
+    lemma_mod_div_decomp_int(t1_b, b1);
+    lemma_mod_div_decomp_int(t2_b, b1);
+    lemma_mod_div_decomp_int(t3_b, b1);
+    lemma_mod_div_decomp_int(t4_b, b1);
+
+    assert(0 <= c4_a < 0x0004_0000_0000u64);
+    assert(t0_a < 0x2000_0000_0000_0000int);
+    assert(c0_a < 0x0008_0000_0000int);
+    assert(t1_a < 0x2000_0000_0000_0000int);
+    assert(c1_a < 0x0008_0000_0000int);
+    assert(t2_a < 0x2000_0000_0000_0000int);
+    assert(c2_a < 0x0008_0000_0000int);
+    assert(t3_a < 0x2000_0000_0000_0000int);
+    assert(c3_a < 0x0008_0000_0000int);
+    assert(t4_a < 0x0010_0000_0000int);
+    assert(0 <= c4_b && c4_b <= 1024);
+    assert(t0_b < b1 + 5125);
+    assert(0 <= c0_b && c0_b <= 1);
+    if c0_b == 1 {
+        assert(l0_b < 5125);
+    }
+    assert(t1_b <= b1 && 0 <= c1_b && c1_b <= 1);
+    assert(t2_b <= b1 && 0 <= c2_b && c2_b <= 1);
+    assert(t3_b <= b1 && 0 <= c3_b && c3_b <= 1);
+    assert(t4_b <= b1 && 0 <= c4_c && c4_c <= 1);
+    if c4_c == 1 {
+        assert(c3_b == 1 && c2_b == 1 && c1_b == 1 && c0_b == 1);
+        assert(l0_b < 5125);
+        assert(l0_c < 5130);
+    }
+    assert(0 <= l0_c && l0_c < b1);
+    assert(
+        spec_poly1305_eval5(d0 as int, d1 as int, d2 as int, d3 as int, d4 as int)
+            - spec_poly1305_eval5(l0_c, l1_b, l2_b, l3_b, l4_c)
+            == ((c4_a as int) + c4_b + c4_c) * p
+    );
+    lemma_mod_congruent_eq(
+        spec_poly1305_eval5(l0_c, l1_b, l2_b, l3_b, l4_c),
+        spec_poly1305_eval5(d0 as int, d1 as int, d2 as int, d3 as int, d4 as int),
+        (c4_a as int) + c4_b + c4_c,
+        p,
+    );
+}
+
+#[inline(always)]
+#[verifier::rlimit(40)]
+#[verifier::spinoff_prover]
+fn poly1305_mul_limbs_mod(a: &[u64; 5], b: &[u64; 5]) -> (out: [u64; 5])
+    requires
+        a@[0] < 0x0400_0000u64 && a@[1] < 0x0400_0000u64 && a@[2] < 0x0400_0000u64
+            && a@[3] < 0x0400_0000u64 && a@[4] < 0x0400_0000u64,
+        b@[0] < 0x0400_0000u64 && b@[1] < 0x0400_0000u64 && b@[2] < 0x0400_0000u64
+            && b@[3] < 0x0400_0000u64 && b@[4] < 0x0400_0000u64,
+    ensures
+        out@[0] < 0x0400_0000u64 && out@[1] < 0x0400_0000u64 && out@[2] < 0x0400_0000u64
+            && out@[3] < 0x0400_0000u64 && out@[4] < 0x0400_0000u64,
+        spec_poly1305_eval5(
+            out@[0] as int, out@[1] as int, out@[2] as int, out@[3] as int, out@[4] as int,
+        ) % (spec_poly1305_p() as int)
+            == (spec_poly1305_eval5(
+                a@[0] as int, a@[1] as int, a@[2] as int, a@[3] as int, a@[4] as int,
+            ) * spec_poly1305_eval5(
+                b@[0] as int, b@[1] as int, b@[2] as int, b@[3] as int, b@[4] as int,
+            )) % (spec_poly1305_p() as int),
+{
+    let a0 = a[0];
+    let a1 = a[1];
+    let a2 = a[2];
+    let a3 = a[3];
+    let a4 = a[4];
+    let b0 = b[0];
+    let b1 = b[1];
+    let b2 = b[2];
+    let b3 = b[3];
+    let b4 = b[4];
+    let s1 = b1 * 5;
+    let s2 = b2 * 5;
+    let s3 = b3 * 5;
+    let s4 = b4 * 5;
+
+    let d0 = mul_limb(a0, b0) + mul_limb(a1, s4) + mul_limb(a2, s3) + mul_limb(a3, s2) + mul_limb(a4, s1);
+    let d1 = mul_limb(a0, b1) + mul_limb(a1, b0) + mul_limb(a2, s4) + mul_limb(a3, s3) + mul_limb(a4, s2);
+    let d2 = mul_limb(a0, b2) + mul_limb(a1, b1) + mul_limb(a2, b0) + mul_limb(a3, s4) + mul_limb(a4, s3);
+    let d3 = mul_limb(a0, b3) + mul_limb(a1, b2) + mul_limb(a2, b1) + mul_limb(a3, b0) + mul_limb(a4, s4);
+    let d4 = mul_limb(a0, b4) + mul_limb(a1, b3) + mul_limb(a2, b2) + mul_limb(a3, b1) + mul_limb(a4, b0);
+
+    proof {
+        assert(d0 < 0x1000_0000_0000_0000u64);
+        assert(d1 < 0x1000_0000_0000_0000u64);
+        assert(d2 < 0x1000_0000_0000_0000u64);
+        assert(d3 < 0x1000_0000_0000_0000u64);
+        assert(d4 < 0x1000_0000_0000_0000u64);
+        lemma_poly1305_carry_4_04_04_0(d0, d1, d2, d3, d4);
+        lemma_poly1305_mul_reduce_identity(
+            a0 as int, a1 as int, a2 as int, a3 as int, a4 as int,
+            b0 as int, b1 as int, b2 as int, b3 as int, b4 as int,
+        );
+        let p = spec_poly1305_p() as int;
+        let hi = ((a1 as int) * (b4 as int) + (a2 as int) * (b3 as int) + (a3 as int) * (b2 as int) + (a4 as int) * (b1 as int))
+            + ((a2 as int) * (b4 as int) + (a3 as int) * (b3 as int) + (a4 as int) * (b2 as int)) * spec_poly1305_b1()
+            + ((a3 as int) * (b4 as int) + (a4 as int) * (b3 as int)) * spec_poly1305_b2()
+            + ((a4 as int) * (b4 as int)) * spec_poly1305_b3();
+        lemma_mod_congruent_eq(
+            spec_poly1305_eval5(d0 as int, d1 as int, d2 as int, d3 as int, d4 as int),
+            spec_poly1305_eval5(a0 as int, a1 as int, a2 as int, a3 as int, a4 as int)
+                * spec_poly1305_eval5(b0 as int, b1 as int, b2 as int, b3 as int, b4 as int),
+            hi,
+            p,
+        );
+    }
+
+    let c4a = d4 / 0x0400_0000u64;
+    let mut l4 = d4 % 0x0400_0000u64;
+    let mut l0 = d0 + c4a * 5;
+    let c0a = l0 / 0x0400_0000u64;
+    l0 = l0 % 0x0400_0000u64;
+    let mut l1 = d1 + c0a;
+    let c1a = l1 / 0x0400_0000u64;
+    l1 = l1 % 0x0400_0000u64;
+    let mut l2 = d2 + c1a;
+    let c2a = l2 / 0x0400_0000u64;
+    l2 = l2 % 0x0400_0000u64;
+    let mut l3 = d3 + c2a;
+    let c3a = l3 / 0x0400_0000u64;
+    l3 = l3 % 0x0400_0000u64;
+    l4 = l4 + c3a;
+
+    let c4b = l4 / 0x0400_0000u64;
+    l4 = l4 % 0x0400_0000u64;
+    l0 = l0 + c4b * 5;
+    let c0b = l0 / 0x0400_0000u64;
+    l0 = l0 % 0x0400_0000u64;
+    l1 = l1 + c0b;
+    let c1b = l1 / 0x0400_0000u64;
+    l1 = l1 % 0x0400_0000u64;
+    l2 = l2 + c1b;
+    let c2b = l2 / 0x0400_0000u64;
+    l2 = l2 % 0x0400_0000u64;
+    l3 = l3 + c2b;
+    let c3b = l3 / 0x0400_0000u64;
+    l3 = l3 % 0x0400_0000u64;
+    l4 = l4 + c3b;
+
+    let c4c = l4 / 0x0400_0000u64;
+    l4 = l4 % 0x0400_0000u64;
+    l0 = l0 + c4c * 5;
+    proof {
+        assert((d4 >> 26u64) == d4 / 0x0400_0000u64 && (d4 & 0x03ff_ffffu64) == d4 % 0x0400_0000u64)
+            by (bit_vector);
+    }
+    [l0, l1, l2, l3, l4]
+}
+
+/// Precompute the unified 288-byte 4-way AVX2 Poly1305 key schedule `[r^4, r^3, r^2, r^1]`
+/// and `[5*r^4, 5*r^3, 5*r^2, 5*r^1]` in pure Verus-verified Rust (`9 x 32 B` YMM vectors).
+#[verifier::spinoff_prover]
+#[inline(never)]
+pub fn poly1305_precompute_r4_sched(r1: &[u64; 5]) -> (sched: [u8; 288])
+    requires
+        r1@[0] < 0x0400_0000u64 && r1@[1] < 0x0400_0000u64 && r1@[2] < 0x0400_0000u64
+            && r1@[3] < 0x0400_0000u64 && r1@[4] < 0x0400_0000u64,
+    ensures
+        spec_poly1305_r4_sched_wf(sched@),
+        spec_poly1305_r_from_sched(sched@) == r1@,
+{
+    let r2 = poly1305_mul_limbs_mod(r1, r1);
+    let r3 = poly1305_mul_limbs_mod(&r2, r1);
+    let r4 = poly1305_mul_limbs_mod(&r2, &r2);
+
+    let mut sched = [0u8; 288];
+    let mut i: usize = 0;
+    while i < 5
+        invariant
+            0 <= i <= 5,
+            forall|k: int| 0 <= k < 5 ==> r1@[k] < 0x0400_0000u64
+                && r2@[k] < 0x0400_0000u64 && r3@[k] < 0x0400_0000u64 && r4@[k] < 0x0400_0000u64,
+            forall|m: int| 0 <= m < i ==>
+                spec_read_u64_le(sched@, m * 32) == r4@[m]
+                && spec_read_u64_le(sched@, m * 32 + 8) == r3@[m]
+                && spec_read_u64_le(sched@, m * 32 + 16) == r2@[m]
+                && spec_read_u64_le(sched@, m * 32 + 24) == r1@[m],
+        decreases 5 - i,
+    {
+        let base = i * 32;
+        write_u64_le(&mut sched, base, r4[i]);
+        write_u64_le(&mut sched, base + 8, r3[i]);
+        write_u64_le(&mut sched, base + 16, r2[i]);
+        write_u64_le(&mut sched, base + 24, r1[i]);
+        i += 1;
+    }
+
+    let mut j: usize = 1;
+    while j < 5
+        invariant
+            1 <= j <= 5,
+            forall|k: int| 0 <= k < 5 ==> r1@[k] < 0x0400_0000u64
+                && r2@[k] < 0x0400_0000u64 && r3@[k] < 0x0400_0000u64 && r4@[k] < 0x0400_0000u64,
+            forall|m: int| 0 <= m < 5 ==>
+                spec_read_u64_le(sched@, m * 32) == r4@[m]
+                && spec_read_u64_le(sched@, m * 32 + 8) == r3@[m]
+                && spec_read_u64_le(sched@, m * 32 + 16) == r2@[m]
+                && spec_read_u64_le(sched@, m * 32 + 24) == r1@[m],
+            forall|m: int| 1 <= m < j ==>
+                spec_read_u64_le(sched@, 160 + (m - 1) * 32) == r4@[m] * 5u64
+                && spec_read_u64_le(sched@, 160 + (m - 1) * 32 + 8) == r3@[m] * 5u64
+                && spec_read_u64_le(sched@, 160 + (m - 1) * 32 + 16) == r2@[m] * 5u64
+                && spec_read_u64_le(sched@, 160 + (m - 1) * 32 + 24) == r1@[m] * 5u64,
+        decreases 5 - j,
+    {
+        let base = 160 + (j - 1) * 32;
+        write_u64_le(&mut sched, base, r4[j] * 5);
+        write_u64_le(&mut sched, base + 8, r3[j] * 5);
+        write_u64_le(&mut sched, base + 16, r2[j] * 5);
+        write_u64_le(&mut sched, base + 24, r1[j] * 5);
+        j += 1;
+    }
+
+    proof {
+        let p = spec_poly1305_p() as int;
+        let v1 = spec_poly1305_eval5(r1@[0] as int, r1@[1] as int, r1@[2] as int, r1@[3] as int, r1@[4] as int);
+        let v2 = spec_poly1305_eval5(r2@[0] as int, r2@[1] as int, r2@[2] as int, r2@[3] as int, r2@[4] as int);
+        let v3 = spec_poly1305_eval5(r3@[0] as int, r3@[1] as int, r3@[2] as int, r3@[3] as int, r3@[4] as int);
+        let v4 = spec_poly1305_eval5(r4@[0] as int, r4@[1] as int, r4@[2] as int, r4@[3] as int, r4@[4] as int);
+        lemma_mod_mul_int(v2, v1 * v1, v1, v1, p);
+        assert(v3 % p == (v1 * v1 * v1) % p);
+        lemma_mod_mul_int(v2, v1 * v1, v2, v1 * v1, p);
+        assert((v1 * v1) * (v1 * v1) == v1 * v1 * v1 * v1) by (nonlinear_arith);
+        assert(v4 % p == (v1 * v1 * v1 * v1) % p);
+        assert(spec_poly1305_r_from_sched(sched@) =~= r1@);
+        assert forall|m: int, q: int| 0 <= m < 5 && 0 <= q < 4
+            implies #[trigger] spec_read_u64_le(sched@, m * 32 + q * 8) < 0x0400_0000u64 by {
+            if q == 0 { assert(spec_read_u64_le(sched@, m * 32) == r4@[m]); }
+            else if q == 1 { assert(spec_read_u64_le(sched@, m * 32 + 8) == r3@[m]); }
+            else if q == 2 { assert(spec_read_u64_le(sched@, m * 32 + 16) == r2@[m]); }
+            else { assert(spec_read_u64_le(sched@, m * 32 + 24) == r1@[m]); }
+        };
+        assert forall|m: int, q: int| 1 <= m < 5 && 0 <= q < 4
+            implies #[trigger] spec_read_u64_le(sched@, 160 + (m - 1) * 32 + q * 8)
+                == spec_read_u64_le(sched@, m * 32 + q * 8) * 5u64 by {
+            if q == 0 { assert(spec_read_u64_le(sched@, m * 32) == r4@[m]); }
+            else if q == 1 { assert(spec_read_u64_le(sched@, m * 32 + 8) == r3@[m]); }
+            else if q == 2 { assert(spec_read_u64_le(sched@, m * 32 + 16) == r2@[m]); }
+            else { assert(spec_read_u64_le(sched@, m * 32 + 24) == r1@[m]); }
+        };
+    }
+    sched
+}
+
+#[verifier::rlimit(40)]
+#[verifier::spinoff_prover]
+proof fn lemma_poly1305_split_bulk_tail_equiv(
+    h_start: Seq<u64>,
+    h_mid: Seq<u64>,
+    h_end: Seq<u64>,
+    r: Seq<u64>,
+    data: Seq<u8>,
+    bulk_len: nat,
+)
+    requires
+        h_start.len() == 5 && h_mid.len() == 5 && h_end.len() == 5 && r.len() == 5,
+        bulk_len <= data.len(),
+        bulk_len % 64 == 0,
+        r[0] < 0x0400_0000u64 && r[1] < 0x0400_0000u64 && r[2] < 0x0400_0000u64
+            && r[3] < 0x0400_0000u64 && r[4] < 0x0400_0000u64,
+        h_start[0] < 0x0400_0000u64 && h_start[1] < 0x0400_0000u64 && h_start[2] < 0x0400_0000u64
+            && h_start[3] < 0x0400_0000u64 && h_start[4] < 0x0400_0000u64,
+        h_mid[0] < 0x0400_0000u64 && h_mid[1] < 0x0400_0000u64 && h_mid[2] < 0x0400_0000u64
+            && h_mid[3] < 0x0400_0000u64 && h_mid[4] < 0x0400_0000u64,
+        h_end[0] < 0x0400_0000u64 && h_end[1] < 0x0400_0000u64 && h_end[2] < 0x0400_0000u64
+            && h_end[3] < 0x0400_0000u64 && h_end[4] < 0x0400_0000u64,
+        ({
+            let spec_m = spec_poly1305_blocks(h_start, r, data.subrange(0, bulk_len as int), 0x0100_0000u64);
+            spec_poly1305_eval5(h_mid[0] as int, h_mid[1] as int, h_mid[2] as int, h_mid[3] as int, h_mid[4] as int) % (spec_poly1305_p() as int)
+                == spec_poly1305_eval5(spec_m[0] as int, spec_m[1] as int, spec_m[2] as int, spec_m[3] as int, spec_m[4] as int) % (spec_poly1305_p() as int)
+        }),
+        ({
+            let tail = data.subrange(bulk_len as int, data.len() as int);
+            if bulk_len < data.len() {
+                let spec_e = spec_poly1305_blocks(h_mid, r, tail, 0x0100_0000u64);
+                spec_poly1305_eval5(h_end[0] as int, h_end[1] as int, h_end[2] as int, h_end[3] as int, h_end[4] as int) % (spec_poly1305_p() as int)
+                    == spec_poly1305_eval5(spec_e[0] as int, spec_e[1] as int, spec_e[2] as int, spec_e[3] as int, spec_e[4] as int) % (spec_poly1305_p() as int)
+            } else {
+                h_end == h_mid
+            }
+        }),
+    ensures
+        ({
+            let spec_all = spec_poly1305_blocks(h_start, r, data, 0x0100_0000u64);
+            spec_poly1305_eval5(h_end[0] as int, h_end[1] as int, h_end[2] as int, h_end[3] as int, h_end[4] as int) % (spec_poly1305_p() as int)
+                == spec_poly1305_eval5(spec_all[0] as int, spec_all[1] as int, spec_all[2] as int, spec_all[3] as int, spec_all[4] as int) % (spec_poly1305_p() as int)
+        }),
+{
+    lemma_poly1305_constants();
+    let p = spec_poly1305_p() as int;
+    let bulk = data.subrange(0, bulk_len as int);
+    let tail = data.subrange(bulk_len as int, data.len() as int);
+    assert((r[0] as int) % 0x0400_0000 == r[0] as int) by { lemma_mod_small_int(r[0] as int, 0x0400_0000); };
+    assert((r[1] as int) % 0x0400_0000 == r[1] as int) by { lemma_mod_small_int(r[1] as int, 0x0400_0000); };
+    assert((r[2] as int) % 0x0400_0000 == r[2] as int) by { lemma_mod_small_int(r[2] as int, 0x0400_0000); };
+    assert((r[3] as int) % 0x0400_0000 == r[3] as int) by { lemma_mod_small_int(r[3] as int, 0x0400_0000); };
+    assert((r[4] as int) % 0x0400_0000 == r[4] as int) by { lemma_mod_small_int(r[4] as int, 0x0400_0000); };
+    let r_val = spec_poly1305_eval5(r[0] as int, r[1] as int, r[2] as int, r[3] as int, r[4] as int) as nat;
+    let a0 = (spec_poly1305_eval5(
+        h_start[0] as int, h_start[1] as int, h_start[2] as int, h_start[3] as int, h_start[4] as int,
+    ) % p) as nat;
+    lemma_poly1305_blocks_mod_step(h_start, h_mid, r, r[0], r[1], r[2], r[3], r[4], bulk, a0);
+    assert(spec_pad16(bulk.len()) =~= Seq::<u8>::empty());
+    assert(bulk + spec_pad16(bulk.len()) =~= bulk);
+    let a1 = spec_rfc8439_poly1305_acc_from(a0, r_val, bulk, 0);
+    if bulk_len < data.len() {
+        lemma_poly1305_blocks_mod_step(h_mid, h_end, r, r[0], r[1], r[2], r[3], r[4], tail, a1);
+        let tail_p = tail + spec_pad16(tail.len());
+        assert(data.len() % 16 == tail.len() % 16);
+        assert(spec_pad16(data.len()) =~= spec_pad16(tail.len()));
+        assert(data + spec_pad16(data.len()) =~= bulk + tail_p);
+        lemma_rfc8439_acc_concat(a0, r_val, bulk, tail_p);
+    } else {
+        assert(bulk =~= data);
+        assert(data + spec_pad16(data.len()) =~= bulk);
+    }
+    let spec_all = spec_poly1305_blocks(h_start, r, data, 0x0100_0000u64);
+    let h_t = (h_start[0], h_start[1], h_start[2], h_start[3], h_start[4]);
+    assert(spec_all == {
+        let fin = spec_poly1305_blocks_from(h_t, r[0], r[1], r[2], r[3], r[4], data, 0x0100_0000u64, 0);
+        seq![fin.0, fin.1, fin.2, fin.3, fin.4]
+    }) by {
+        reveal(spec_poly1305_blocks);
+        lemma_mod_small_int(h_start[0] as int, 0x0800_0000);
+        lemma_mod_small_int(h_start[1] as int, 0x0800_0000);
+        lemma_mod_small_int(h_start[2] as int, 0x0800_0000);
+        lemma_mod_small_int(h_start[3] as int, 0x0800_0000);
+        lemma_mod_small_int(h_start[4] as int, 0x0800_0000);
+    };
+    lemma_poly1305_blocks_from_full_mod(h_t, r[0], r[1], r[2], r[3], r[4], data, 0);
+    assert(data.subrange(0, data.len() as int) =~= data);
+}
 
 proof fn lemma_zero_xor_u8_cc(x: u8)
     ensures
@@ -1418,11 +2053,47 @@ pub fn chacha20_poly1305_compute_tag(
     let s2 = read_u32_le(&otk, 24) as u64;
     let s3 = read_u32_le(&otk, 28) as u64;
 
-    if (tls_simd_caps() & SIMD_CAP_BMI2_ADX) != 0 {
+    if has_poly1305_fast_x86() {
         let ghost h_init = h@;
         poly1305_blocks_fast_x86(&mut h, &r, aad, 0x0100_0000u64);
         let ghost h_after_aad = h@;
-        poly1305_blocks_fast_x86(&mut h, &r, ciphertext, 0x0100_0000u64);
+        if (tls_simd_caps() & SIMD_CAP_AVX2) != 0 && ct_len >= 64 {
+            let tail_len = ct_len & 63usize;
+            proof {
+                assert((ct_len & 63usize) == ct_len % 64usize
+                    && (ct_len & 63usize) <= ct_len) by (bit_vector);
+            }
+            let bulk_len = ct_len - (ct_barrier_u64(tail_len as u64) as usize);
+            proof {
+                assert(bulk_len == (ct_len / 64usize) * 64usize
+                    && bulk_len <= ct_len
+                    && bulk_len % 64usize == 0usize);
+                assert(r0 < 0x0400_0000u64 && r1 < 0x0400_0000u64 && r2 < 0x0400_0000u64
+                    && r3 < 0x0400_0000u64 && r4 < 0x0400_0000u64) by (bit_vector)
+                    requires
+                        r0 == (t0 & 0x03ff_ffffu64),
+                        r1 == (((t0 >> 26u64) | (t1 << 6u64)) & 0x03ff_ff03u64),
+                        r2 == (((t1 >> 20u64) | (t2 << 12u64)) & 0x03ff_c0ffu64),
+                        r3 == (((t2 >> 14u64) | (t3 << 18u64)) & 0x03f0_3fffu64),
+                        r4 == ((t3 >> 8u64) & 0x000f_ffffu64);
+            }
+            let mut r_sched = poly1305_precompute_r4_sched(&r);
+            poly1305_blocks_avx2(&mut h, &r_sched, &ciphertext[..bulk_len]);
+            let ghost h_after_bulk = h@;
+            zeroize_slice(&mut r_sched);
+            if tail_len > 0 {
+                poly1305_blocks_fast_x86(&mut h, &r, &ciphertext[bulk_len..], 0x0100_0000u64);
+            }
+            proof {
+                assert((ciphertext@.subrange(0, bulk_len as int)).subrange(0, bulk_len as int)
+                    =~= ciphertext@.subrange(0, bulk_len as int));
+                lemma_poly1305_split_bulk_tail_equiv(
+                    h_after_aad, h_after_bulk, h@, r@, ciphertext@, bulk_len as nat,
+                );
+            }
+        } else {
+            poly1305_blocks_fast_x86(&mut h, &r, ciphertext, 0x0100_0000u64);
+        }
         let ghost h_after_ct = h@;
         poly1305_blocks_fast_x86(&mut h, &r, &lens, 0x0100_0000u64);
         let tag = poly1305_finalize(&h, s0, s1, s2, s3);
@@ -3378,6 +4049,8 @@ proof fn lemma_pack_le16_bytes(v0: u32, v1: u32, v2: u32, v3: u32)
 /// End-to-end equivalence theorem: the 5x26-bit limb `spec_poly1305_mac(msg, key)` equals
 /// the transparent RFC 8439 §2.5 mathematical specification `spec_rfc8439_poly1305_mac(key, msg)`
 /// over `Z/(2^130 - 5)Z` for every message `msg` and every 32-byte key `key`.
+#[verifier::rlimit(30)]
+#[verifier::spinoff_prover]
 pub proof fn lemma_poly1305_mac_rfc8439_equiv(msg: Seq<u8>, key: Seq<u8>)
     requires
         key.len() == 32,

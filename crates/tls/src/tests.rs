@@ -5238,3 +5238,104 @@ fn test_hs_simd_kats_and_diff() {
 
     set_tls_simd_caps(prev_caps);
 }
+
+#[test]
+fn poly1305_avx2_and_haswell_differential_sweep() {
+    use crate::aead::{
+        chacha20_poly1305_compute_tag, poly1305_blocks, poly1305_finalize,
+        poly1305_precompute_r4_sched,
+    };
+    use crate::primitives::{
+        SIMD_CAP_AESNI_PCLMUL, SIMD_CAP_AVX2, SIMD_CAP_BMI2_ADX, SIMD_CAP_PROBED,
+        set_tls_simd_caps, tls_simd_caps,
+    };
+    use crate::simd_aead::{poly1305_blocks_avx2, poly1305_blocks_fast_x86};
+
+    let prev_caps = tls_simd_caps();
+    let haswell_caps = SIMD_CAP_PROBED | SIMD_CAP_AVX2;
+    let all_caps = SIMD_CAP_PROBED | SIMD_CAP_BMI2_ADX | SIMD_CAP_AESNI_PCLMUL | SIMD_CAP_AVX2;
+
+    // 1. RFC 8439 §2.8.2 vector across scalar, Haswell (PROBED|AVX2, no ADX), and full caps.
+    let key: [u8; 32] = [
+        0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e,
+        0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d,
+        0x9e, 0x9f,
+    ];
+    let nonce: [u8; 12] = [
+        0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+    ];
+    let aad: [u8; 12] = [
+        0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
+    ];
+    let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    let expected_tag: [u8; 16] = [
+        0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a, 0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60, 0x06,
+        0x91,
+    ];
+    for &caps in &[0u64, SIMD_CAP_PROBED, haswell_caps, all_caps] {
+        set_tls_simd_caps(caps);
+        let mut ct = [0u8; 130];
+        let clen = chacha20_poly1305_encrypt(&key, &nonce, &aad, pt, &mut ct);
+        assert_eq!(clen, pt.len() + 16);
+        assert_eq!(&ct[pt.len()..clen], &expected_tag);
+        let mut dec = [0u8; 130];
+        let dlen = chacha20_poly1305_decrypt(&key, &nonce, &aad, &ct[..clen], &mut dec).unwrap();
+        assert_eq!(&dec[..dlen], pt);
+    }
+
+    // 2. Direct `poly1305_precompute_r4_sched` + `poly1305_blocks_avx2` + tail vs scalar
+    //    over every length `0..=512` plus TLS record sizes `1338` and `16238`.
+    let mut data = [0u8; 16384];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(173).wrapping_add(i >> 3).wrapping_add(29)) as u8;
+    }
+    let max_r: [u64; 5] = [
+        0x03ff_ffff,
+        0x03ff_ff03,
+        0x03ff_c0ff,
+        0x03f0_3fff,
+        0x000f_ffff,
+    ];
+    let r_sched = poly1305_precompute_r4_sched(&max_r);
+
+    let extra_lens = [1338usize, 16238usize];
+    for len in (0..=512usize).chain(extra_lens.iter().copied()) {
+        // Direct kernel differential (bulk + fast tail vs scalar)
+        let init_h = [
+            0x03ff_fffbu64,
+            0x03ff_ffff,
+            0x03ff_ffff,
+            0x03ff_ffff,
+            0x03ff_ffff,
+        ];
+        let mut h_sc = init_h;
+        poly1305_blocks(&mut h_sc, &max_r, &data[..len], 0x0100_0000);
+        let mut h_avx = init_h;
+        let bulk = (len / 64) * 64;
+        poly1305_blocks_avx2(&mut h_avx, &r_sched, &data[..len]);
+        assert!(h_avx.iter().all(|&x| x < 0x0400_0000));
+        if bulk < len {
+            poly1305_blocks_fast_x86(&mut h_avx, &max_r, &data[bulk..len], 0x0100_0000);
+        }
+        assert!(h_avx.iter().all(|&x| x < 0x0400_0000));
+        assert_eq!(
+            poly1305_finalize(&h_sc, 0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888),
+            poly1305_finalize(&h_avx, 0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888),
+            "poly1305_blocks_avx2 mismatch at len={len}"
+        );
+
+        // Full AEAD tag differential: scalar (0) vs Haswell (PROBED|AVX2) vs full caps
+        if len <= 256 || len % 64 == 0 || len % 64 == 1 || len % 64 == 63 || len >= 1000 {
+            set_tls_simd_caps(0);
+            let tag_sc = chacha20_poly1305_compute_tag(&key, &nonce, &aad, &data[..len]);
+            set_tls_simd_caps(haswell_caps);
+            let tag_hsw = chacha20_poly1305_compute_tag(&key, &nonce, &aad, &data[..len]);
+            set_tls_simd_caps(all_caps);
+            let tag_all = chacha20_poly1305_compute_tag(&key, &nonce, &aad, &data[..len]);
+            assert_eq!(tag_hsw, tag_sc, "Haswell tag mismatch at len={len}");
+            assert_eq!(tag_all, tag_sc, "All-caps tag mismatch at len={len}");
+        }
+    }
+
+    set_tls_simd_caps(prev_caps);
+}

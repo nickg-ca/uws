@@ -1024,8 +1024,8 @@ fn m1_all_88_entries_non_vacuous_and_reach_sentinel() {
         .expect("collect_all_leaf_ct_specs");
     assert_eq!(
         specs.len(),
-        90,
-        "expected exactly 90 inductive M1 certificates"
+        92,
+        "expected exactly 92 inductive M1 certificates"
     );
 
     let mut with_secret_inputs = 0usize;

@@ -290,7 +290,7 @@ jobs:
       matrix:
         include:
           - shard: core
-            args: --verify-module kernel_bytes --verify-module decode_lemmas --verify-module exec_proof --verify-module x25519_math --verify-module x25519_sq --verify-module x25519_mul --verify-module p384_math --verify-module p384_mont --verify-module poly1305_math --verify-module poly1305
+            args: --verify-module kernel_bytes --verify-module decode_lemmas --verify-module exec_proof --verify-module x25519_math --verify-module x25519_sq --verify-module x25519_mul --verify-module p384_math --verify-module p384_mont --verify-module poly1305_math --verify-module poly1305 --verify-module poly1305_avx2_math --verify-module poly1305_avx2
           - shard: hs_avx2
             args: --verify-module simd_exec_hs --verify-module mlkem_ntt --verify-module mlkem_invntt --verify-module mlkem_basemul --verify-module keccak_x4
           - shard: aead

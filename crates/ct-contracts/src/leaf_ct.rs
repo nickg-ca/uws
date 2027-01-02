@@ -612,6 +612,26 @@ pub fn collect_all_leaf_ct_specs(
         push_leaf_ct_spec(&mut specs, label, vma, b);
     }
 
+    // 24b. `uws_poly1305_blocks_avx2` — 4-way AVX2 Poly1305 bulk kernel over ALL `data_len`!
+    {
+        let vma = symbols
+            .iter()
+            .find(|(_, name)| name == "uws_poly1305_blocks_avx2")
+            .map(|(addr, _)| *addr)
+            .ok_or_else(|| "symbol `uws_poly1305_blocks_avx2` not found in map".to_string())?;
+        let mut b = mk_root();
+        let (_, acc) = b.alloc_region_const(RegionKind::BufferRw, 40);
+        let (_, r_sched) = b.alloc_region_const(RegionKind::SecretRo, 288);
+        let v_dlen = b.alloc_scalar_var();
+        let (_, data) = b.alloc_region_node(RegionKind::SecretRo, v_dlen);
+        b.set_reg_node(1, acc);
+        b.set_reg_node(2, r_sched);
+        b.set_reg_node(8, data);
+        b.set_reg_node(9, v_dlen);
+        let label = "uws_poly1305_blocks_avx2(all data_len)";
+        push_leaf_ct_spec(&mut specs, label, vma, b);
+    }
+
     // 25. `aead::poly1305_finalize`
     {
         let vma = find_tls_symbol(symbols, "aead", "poly1305_finalize")?;
